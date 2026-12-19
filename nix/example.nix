@@ -1,3 +1,6 @@
+# Legacy static deployment: each Agent is declared here.
+# Web-managed instances and bootstrap-only installation are not implemented yet.
+# See ../docs/legacy-nixos-deployment.md.
 # Import alongside inputs.agentcluster.nixosModules.default in your host flake.
 {
   services.agentcluster = {

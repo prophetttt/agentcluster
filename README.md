@@ -11,6 +11,16 @@ Rust（Tokio + Axum + Reqwest）实现的 LLM 流式网关与 worker，使用 Ni
 
 网关支持按请求轮询及 `X-Agent-ID` 指定 Agent；HTTP 响应体直接流式转发，保留供应商状态码和数据帧。没有上游配置时返回 mock 响应。`/healthz` 是进程存活检查，`/agents` 列出网关路由。请求体上限 4 MiB，连接超时 10 秒，上游读取空闲超时 120 秒；流开始后不重试。
 
+## 实现状态
+
+| 能力 | 当前状态 |
+| --- | --- |
+| Rust 流式代理、worker、只读状态面板 | 已实现 |
+| Nix 软件/skill 打包与旧静态容器模块 | 已实现；静态模块需逐个填写 Agent |
+| 网页创建/删除、配置库、导入/导出 | 仅设计，尚未实现 |
+| HOST 默认的动态容器驱动与 TUN | 仅设计；当前静态模块仍使用独立网络 |
+| 仅安装控制面的 Nix bootstrap / 初始化导入 | 尚未实现 |
+
 ## 动态管理目标
 
 更新后的 [网页动态管理设计](docs/dynamic-agent-management.md) 采用 HOST 默认网络，支持计划中的 Agent 配置创建/删除、导入/导出；配置项覆盖 Rust LLM API / Built-in、HOST/TUN、文件系统、环境变量与跨系统后端。Nix 用于软件与 rootfs 打包，实例配置不固化在 NixOS service。当前代码仍是静态、只读管理原型；动态管理、TUN 和其他系统驱动尚未实现。可移植配置示例在 `examples/`，不是现有 API 已支持的输入。
@@ -29,7 +39,9 @@ Rust（Tokio + Axum + Reqwest）实现的 LLM 流式网关与 worker，使用 Ni
 
 “配置已加载”反映已经部署的 manifest，而不是 Nix 构建任务进度；当前未接入构建队列。软件清单来自 manifest 声明，不验证工具执行结果。旧版 worker 不支持 `/status` 时会显示不可达，需要更新 runtime。面板与 API 同源，直接双击 HTML 只能查看页面布局，实时数据需通过 Rust 服务访问。远程使用时沿用网关的认证与 TLS 反向代理。
 
-## 本地运行
+## 当前原型：手动运行
+
+以下命令显式启动 worker 并填写路由，仅用于当前原型演示，不代表已有网页动态管理。
 
 需要启用 Nix 的 `nix-command flakes`。在项目目录执行 `nix develop path:.`，然后分别启动：
 
@@ -60,38 +72,19 @@ nix build path:.#douyin-agent
 
 当前抖音包包含 curl/jq 和采集 skill，**没有实现抖音 API 客户端或自动工具执行循环**。软件存在于容器不代表 LLM 已能调用它们；后续需实现工具适配器、执行权限和任务持久化。完整分发设计见 [docs/distribution.md](docs/distribution.md)。
 
-## NixOS 部署
+## 部署边界与目标安装方式
 
-宿主机 flake 添加本项目 input，然后在目标主机的 `modules` 中导入：
+**当前没有支持网页创建 Agent 的部署方式。** 现有 `nixosModules.default` 是旧版静态容器部署模块，仍要求非空的 Agent 列表；它不是只安装控制服务的 bootstrap 模块。若现在启用它，仍需手动填写 Agent；完整说明已移至 [旧版静态部署](docs/legacy-nixos-deployment.md)。
 
-```nix
-inputs.agentcluster.nixosModules.default
-({ ... }: {
-  services.agentcluster = {
-    enable = true;
-    externalInterface = "ens3"; # 修改为实际出口网卡
-    agents.dy-1 = {
-      hostAddress = "10.231.1.1";
-      address = "10.231.1.2";
-      profile = inputs.agentcluster.packages.${system}.douyin-agent;
-      environmentFile = "/etc/agentcluster/dy-1.env";
-    };
-  };
-})
-```
+目标部署分工为：
 
-这里 `system` 是宿主机 flake 中定义的平台，例如 `aarch64-linux`。网段需避免冲突。更多基础配置见 [nix/example.nix](nix/example.nix)。不设置 profile 时保持普通 worker 行为。
+1. Nix 一次性安装 Rust 控制面、模型代理和运行后端，可选配置开机启动与管理入口。
+2. 网页创建、修改、启动、停止、删除 Agent，并导入/导出配置。
+3. Agent 配置持久化在同一个配置库，运行时驱动负责实例生命周期；增删实例无需重新构建宿主 NixOS。
 
-运行时环境文件（宿主机 root 所有，0600）示例：
+可选的 Nix 初始化清单将通过同一导入流程一次性写入配置库；之后由网页管理，不会每次启动重新覆盖、恢复已删除 Agent，或维护另一份固定容器列表。该初始化入口也尚未实现，不能在当前模块填写假定的 bootstrap/seed 选项。
 
-```dotenv
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_API_KEY=replace-at-runtime
-```
-
-密钥不放进 Nix 表达式、skill、Git 或 store。环境文件只读挂载进容器，修改后重启容器中的 worker。宿主机网关默认监听 `0.0.0.0`；启用 NixOS 模块后默认放行网关端口；设置 `services.agentcluster.openFirewall = false` 可关闭自动放行。通过反向代理接入时配置认证与 TLS，并禁用代理响应缓冲。容器通过 NAT 出网，工作目录 `/var/lib/agentcluster` 持久保存；NixOS 容器共享内核。
-
-先用 `nixos-rebuild build --flake <宿主机flake>#<主机名>` 检查，审核后由管理员部署。检查状态：`nixos-container list`、`nixos-container status dy-1`、`journalctl -u agentcluster`。
+Nix 软件包构建与 skill 打包已可使用；它们与网页实例管理是不同能力。当前需要尝试原型时，使用上文的手动运行示例，或明确选择旧静态模块。
 
 ## 验证
 
@@ -109,4 +102,4 @@ Cargo.lock 与 flake.lock 一起固定 Rust 和 Nix 依赖。支持 `aarch64-lin
 sudo nixos-firewall-tool open tcp 8080
 ```
 
-临时规则会在防火墙重载或系统重启后失效。持久放行需要在宿主机 NixOS 配置中加入 `networking.firewall.allowedTCPPorts = [ 8080 ];` 并部署配置，或部署上述 Agentcluster 模块。
+临时规则会在防火墙重载或系统重启后失效。持久放行需要在宿主机 NixOS 配置中加入 `networking.firewall.allowedTCPPorts = [ 8080 ];` 并部署配置，或明确选择部署旧版静态 Agentcluster 模块。
