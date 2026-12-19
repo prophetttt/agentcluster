@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light"><title>Agentcluster · 集群面板</title>
+  <link rel="stylesheet" href="./dashboard.css"><script src="./dashboard.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Agentcluster 首页"><span class="mark">a<span>c</span></span>agentcluster<span class="edition">CONSOLE</span></a>
+    <div class="nav-label">工作空间</div>
+    <nav><a class="nav-item active" href="#overview"><span>◈</span>集群概览</a><a class="nav-item" href="#agents"><span>▦</span>Agent 环境</a><a class="nav-item" href="#routing"><span>⇄</span>分流 API</a></nav>
+    <div class="sidebar-bottom"><span class="live-dot"></span>NixOS · Rust runtime<small>可复现环境，独立运行</small></div>
+  </aside>
+  <main id="overview">
+    <header class="topbar"><span>工作空间 <span class="slash">/</span> 集群概览</span><span class="local-tag">LOCAL CLUSTER</span></header>
+    <section class="heading"><div><div class="eyebrow">CLUSTER OVERVIEW</div><h1>集群控制台<span class="title-dot">.</span></h1><p>查看请求分流与 Agent 运行环境的实时状态。</p></div><div class="actions"><label class="auto"><input id="auto-refresh" type="checkbox" checked> 自动刷新</label><button id="refresh" type="button">↻ <span>刷新状态</span></button></div></section>
+    <div id="notice" class="notice" role="status" aria-live="polite">正在连接集群…</div>
+    <section class="metrics" aria-label="集群指标">
+      <article class="metric"><span>分流 API</span><strong id="api-state">连接中</strong><small id="api-detail">等待网关响应</small></article>
+      <article class="metric"><span>在线 Agent</span><strong><span id="online-count">—</span><em id="total-count"> / —</em></strong><small>最近一次探测结果</small></article>
+      <article class="metric"><span>配置已加载</span><strong id="profile-count">—</strong><small>已加载提示词与 skill 的实例</small></article>
+      <article class="metric"><span>分流请求</span><strong id="request-count">—</strong><small>当前网关进程累计接收</small></article>
+    </section>
+    <section class="panel" id="agents"><div class="panel-heading"><div><h2>Agent 运行环境 <span class="label">LIVE</span></h2><p>容器连通性、配置版本与已声明的构造组件</p></div><span id="updated" class="muted">尚未更新</span></div><div id="agent-list" class="agent-grid"><div class="empty">正在读取 Agent 列表…</div></div><footer class="panel-footer"><span class="live-dot"></span>每 10 秒探测一次 · 配置加载状态来自 worker，软件清单来自构建 manifest</footer></section>
+    <section class="bottom-grid" id="routing">
+      <article class="panel"><div class="panel-heading"><div><h2>分流 API</h2><p>OpenAI 兼容的流式请求入口</p></div><span class="method">POST</span></div><div class="api-content"><code id="endpoint">/v1/chat/completions</code><dl class="facts"><div><dt>分配策略</dt><dd>请求轮询 / 指定 Agent</dd></div><div><dt>指定路由</dt><dd><code>X-Agent-ID</code></dd></div><div><dt>响应方式</dt><dd>SSE 流式转发</dd></div><div><dt>网关运行时间</dt><dd id="uptime">—</dd></div></dl><p class="hint">连通探测不会调用 LLM，也不会消耗模型额度。</p></div></article>
+      <article class="panel"><div class="panel-heading"><div><h2>Agent 构造流程</h2><p>Nix 定义到运行实例</p></div><span class="muted">NIX BUNDLE</span></div><ol class="pipeline"><li><span class="step">01</span><div><strong>声明配置</strong><small>软件依赖 + skill + 系统提示词</small></div><code>agent.nix</code></li><li><span class="step">02</span><div><strong>构建分发包</strong><small>由 Nix 构建，版本随 manifest 分发</small></div><code>mkAgent</code></li><li><span class="step">03</span><div><strong>加载运行环境</strong><small>容器中的 Rust worker 读取配置</small></div><code>worker</code></li></ol><p class="hint construction-note">当前显示已部署配置的加载状态。构建队列与构建进度尚未接入；软件清单不代表工具已执行。</p></article>
+    </section>
+    <footer class="page-footer"><span>agentcluster <span class="slash">/</span> 基础管理面板</span><span>HTML · CSS · JavaScript</span></footer>
+  </main>
+  <template id="agent-template"><article class="agent-card"><div class="agent-top"><div class="agent-icon">⌘</div><span class="badge"></span></div><h3></h3><p class="agent-address"></p><dl class="agent-facts"></dl><div class="component-label">SKILLS & SOFTWARE</div><div class="components"></div><p class="agent-note"></p></article></template>
+</body>
+</html>

@@ -6,6 +6,7 @@ let
 in {
   options.services.agentcluster = {
     enable = lib.mkEnableOption "agentcluster";
+    openFirewall = lib.mkOption { type = lib.types.bool; default = true; description = "Open the gateway TCP port in the host firewall."; };
     port = lib.mkOption { type = lib.types.port; default = 8080; };
     externalInterface = lib.mkOption { type = lib.types.str; example = "ens3"; description = "Host interface used for container outbound NAT."; };
     agents = lib.mkOption {
@@ -14,6 +15,7 @@ in {
         options = {
           address = lib.mkOption { type = lib.types.str; example = "10.231.1.2"; };
           hostAddress = lib.mkOption { type = lib.types.str; example = "10.231.1.1"; };
+          profile = lib.mkOption { type = lib.types.nullOr lib.types.package; default = null; description = "Agent bundle built with lib.mkAgent."; };
           environmentFile = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Host runtime env file with LLM_BASE_URL and LLM_API_KEY; null enables mock mode."; };
         };
       });
@@ -23,13 +25,14 @@ in {
     assertions = [ { assertion = cfg.agents != {}; message = "agentcluster needs at least one agent"; }
       { assertion = builtins.all (name: builtins.match "[a-z][a-z0-9-]{0,10}" name != null) (builtins.attrNames cfg.agents); message = "Agent names must be 1–11 lowercase letters/digits/hyphens, starting with a letter."; }
     ];
+    networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [ cfg.port ];
     networking.nat = { enable = true; externalInterface = cfg.externalInterface; internalInterfaces = [ "ve-+" ]; };
     systemd.services.agentcluster = {
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
       environment.AGENTCLUSTER_AGENTS = builtins.toJSON routes;
       serviceConfig = {
-        ExecStart = "${package}/bin/agentcluster gateway --port ${toString cfg.port}";
+        ExecStart = "${package}/bin/agentcluster gateway --host 0.0.0.0 --port ${toString cfg.port}";
         DynamicUser = true;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
@@ -50,12 +53,15 @@ in {
         networking.firewall.allowedTCPPorts = [ 8081 ];
         networking.useHostResolvConf = lib.mkForce false;
         services.resolved.enable = true;
-        environment.systemPackages = [ pkgs.git pkgs.curl pkgs.python3 ];
+        environment.systemPackages = [ pkgs.git pkgs.curl ] ++ lib.optional (agent.profile != null) agent.profile;
         systemd.services.agentcluster-worker = {
           wantedBy = [ "multi-user.target" ];
           after = [ "network-online.target" ];
           wants = [ "network-online.target" ];
-          environment.AGENT_ID = name;
+          path = lib.optional (agent.profile != null) agent.profile;
+          environment = { AGENT_ID = name; } // lib.optionalAttrs (agent.profile != null) {
+            AGENT_PROFILE = "${agent.profile}/share/agentcluster/manifest.json";
+          };
           serviceConfig = {
             ExecStart = "${package}/bin/agentcluster worker --host 0.0.0.0 --port 8081";
             EnvironmentFile = lib.optional (agent.environmentFile != null) "/run/agentcluster.env";

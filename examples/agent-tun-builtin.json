@@ -1,0 +1,34 @@
+{
+  "apiVersion": "agentcluster/v1alpha1",
+  "kind": "Agent",
+  "name": "native-coding-agent",
+  "spec": {
+    "desiredState": "stopped",
+    "runtime": {
+      "backend": "nixos-container",
+      "os": "nixos",
+      "artifactRef": "native-coding-bundle@release-revision"
+    },
+    "model": {
+      "mode": "builtin",
+      "clientRef": "approved-native-client",
+      "credentialBindingRef": "native-client-login",
+      "usageSource": "unknown"
+    },
+    "network": {
+      "mode": "tun",
+      "proxyProfileRef": "coding-egress",
+      "dnsProfileRef": "proxy-dns",
+      "onProxyFailure": "block-business-egress",
+      "ipv6": "disabled"
+    },
+    "filesystem": {
+      "workspace": { "kind": "managed", "retainOnDelete": true },
+      "home": { "kind": "managed", "retainOnDelete": true },
+      "mounts": []
+    },
+    "env": { "LANG": "C.UTF-8" },
+    "secretEnv": {},
+    "skills": []
+  }
+}

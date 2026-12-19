@@ -1,26 +1,57 @@
 {
-  description = "NixOS agent containers with an LLM streaming gateway";
+  description = "Rust streaming gateway and distributable NixOS Agent bundles";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }: let
     systems = [ "x86_64-linux" "aarch64-linux" ];
     eachSystem = nixpkgs.lib.genAttrs systems;
   in {
-    packages = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in {
-      default = pkgs.writeShellApplication {
-        name = "agentcluster";
-        runtimeInputs = [ pkgs.python3 ];
-        text = ''exec python3 ${./agentcluster/server.py} "$@"'';
+    lib.mkAgent = import ./nix/mk-agent.nix;
+    packages = eachSystem (system: let
+      pkgs = import nixpkgs { inherit system; };
+      runtime = pkgs.rustPlatform.buildRustPackage {
+        pname = "agentcluster";
+        version = "0.2.0";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ./index.html ./dashboard.css ./dashboard.js ];
+        };
+        cargoLock.lockFile = ./Cargo.lock;
+        # HTTP integration tests use only loopback, including in Nix's sandbox.
+        doCheck = true;
       };
+    in {
+      default = runtime;
+      agentcluster = runtime;
+      douyin-agent = self.lib.mkAgent { inherit pkgs runtime; }
+        (import ./agents/douyin/agent.nix { inherit pkgs; });
     });
     devShells = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in {
-      default = pkgs.mkShell { packages = [ pkgs.python3 pkgs.curl ]; };
+      default = pkgs.mkShell {
+        packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.curl pkgs.git ];
+      };
     });
-    checks = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in {
-      integration = pkgs.runCommand "agentcluster-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-        cp -r ${self} source
-        chmod -R u+w source
-        cd source
-        python3 -m unittest discover -s tests -v
+    checks = eachSystem (system: let
+      pkgs = import nixpkgs { inherit system; };
+      bundle = self.packages.${system}.douyin-agent;
+    in {
+      runtime = self.packages.${system}.agentcluster;
+      bundle = pkgs.runCommand "agent-bundle-smoke" {
+        nativeBuildInputs = [ pkgs.curl pkgs.jq ];
+      } ''
+        test -x ${bundle}/bin/curl
+        test -x ${bundle}/bin/jq
+        jq -e '.schemaVersion == 1 and .skills[0].name == "douyin-data"' ${bundle}/share/agentcluster/manifest.json
+        ${bundle}/bin/douyin-agent --port 18081 >worker.log 2>&1 &
+        worker_pid=$!
+        trap 'kill "$worker_pid"; wait "$worker_pid" || true' EXIT
+        for attempt in $(seq 1 100); do
+          if curl --noproxy '*' -fsS http://127.0.0.1:18081/healthz >health.json; then break; fi
+          sleep 0.1
+        done
+        jq -e '.profile.name == "douyin-agent" and .role == "worker"' health.json
+        curl --noproxy '*' -fsS http://127.0.0.1:18081/v1/chat/completions \
+          -H 'Content-Type: application/json' -d '{"messages":[],"stream":true}' >response.txt
+        grep -q 'data: \[DONE\]' response.txt
         touch $out
       '';
     });
