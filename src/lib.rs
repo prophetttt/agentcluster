@@ -1,3 +1,5 @@
+pub mod executor_adapter;
+
 use axum::{
     Router,
     body::{Body, Bytes},

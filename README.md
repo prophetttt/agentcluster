@@ -1,5 +1,9 @@
 # agentcluster
 
+## 项目管理入口（早期实现）
+
+设置 `AGENTCLUSTER_ADMIN_TOKEN` 后可运行 `cargo run -- control --host 127.0.0.1`，打开 `/projects` 创建与查看项目。`AGENTCLUSTER_DB` 可指定 SQLite 文件位置，默认写入当前目录的 `agentcluster.sqlite3`。管理员令牌只保存在当前浏览器标签页。旧的 `gateway`/`worker` 行为保持原样；给网关配置同一令牌时也会增加 `/projects` 入口。这一入口目前只管理项目记录，不创建 Agent 或容器。
+
 Rust（Tokio + Axum + Reqwest）实现的 LLM 流式网关与 worker，使用 NixOS 原生 `nixos-container` 提供工作环境。
 
 ```text
