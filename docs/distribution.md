@@ -4,7 +4,7 @@
 
 ## 最新目标：软件包与网页运行配置分开
 
-本文下面的宿主机 Flake/NixOS 模块示例描述当前静态原型。用户更新后的目标是 [网页动态管理](dynamic-agent-management.md)：Nix 构建并发布软件/skill/rootfs，网页导入或导出运行配置并调用 driver 创建和删除实例；轻量容器默认 HOST，不需要每增删一个 Agent 就修改宿主机 NixOS 服务。配置导出只含引用和普通配置，不打包 Token、workspace 或 VM 磁盘。原型兼容路径保留到动态 driver 通过验收后再迁移。
+本文下面的宿主机 Flake/NixOS 模块示例描述当前静态原型。用户更新后的目标是 [网页动态管理](dynamic-agent-management.md)：Nix 构建并发布软件/skill/rootfs，网页导入或导出运行配置并调用 driver 创建和删除实例；轻量容器默认 HOST，不需要每增删一个 Agent 就修改宿主机 NixOS 服务。配置导出只含引用和普通配置，不打包 Token、workspace 或 VM 磁盘。
 
 ## 三个层次
 
@@ -18,11 +18,10 @@
 
 ## 当前项目已实现
 
-- `lib.mkAgent { pkgs; runtime; } definition` 生成 Agent 包。
+- `lib.mkAgent { pkgs; } definition` 生成 Agent 包。
 - `agents/douyin/agent.nix` 声明 curl、jq、skill、提示词、版本。
-- 包中 `share/agentcluster/manifest.json` 可检查；包装入口设置 `AGENT_PROFILE` 并启动 Rust worker。
-- NixOS Agent 实例的 `profile` 选项选择包，worker 启动时加载 manifest，将 skill 注入 LLM 提示词。容器的服务 PATH 包含所声明的软件。
-- `environmentFile` 仅在部署时挂载，未进入 Nix store。每个实例有独立工作目录与容器网络。
+- 包中 `share/agentcluster/manifest.json` 可检查，软件位于 Nix 闭包。运行 Agent 的容器驱动和 runtime 尚未实现。
+- LLM API 配置由独立模型网关从 SQLite 读取；Agent 包尚未接入模型请求。
 
 ## 专业 Agent 与副本路由
 

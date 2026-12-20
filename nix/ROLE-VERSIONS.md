@@ -1,6 +1,6 @@
 # Role package software versions
 
-The role manifest records the resolved Nix package version for each software dependency in `softwareVersions`, plus the locked nixpkgs revision in `nixpkgsRev`. It does not contain personal credentials. The `software` name list remains available to existing workers.
+The role manifest records the resolved Nix package version for each software dependency in `softwareVersions`, plus the locked nixpkgs revision in `nixpkgsRev`. It does not contain personal credentials. The `software` name list describes the bundle contents.
 
 Projects may declare exact versions in their `AGENTS.md`.
 

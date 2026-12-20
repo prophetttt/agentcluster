@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent 导入 · Agentcluster</title><link rel="stylesheet" href="/manage.css"><script src="/manage.js" defer></script></head>
+<body data-page="agent-import"><div class="shell">
+  <header class="top"><a class="brand" href="/">agent<span>cluster</span></a><nav class="nav" aria-label="主导航"><a href="/">概览</a><a href="/projects">项目</a><a href="/sources">LLM Sources</a><a class="active" href="/agent-import">Agent 导入</a></nav></header>
+  <section class="hero"><div class="eyebrow">AGENT BLUEPRINTS</div><h1>导入 Agent 构建草稿</h1><p>导入包含 skill、软件和 stream loop engine 的 Nix 文件，再选择模型连接与资源。保存只创建草稿；不会执行 Nix、挂载宿主目录或启动 Agent。</p></section>
+  <div class="grid"><section class="panel full"><h2>管理连接</h2><div class="row"><div class="field"><label for="token">管理员令牌</label><input id="token" type="password" autocomplete="off"></div><div class="actions"><button class="button secondary" id="connect" type="button">连接并刷新</button></div></div><div id="status" class="status" role="status"></div></section>
+  <section class="panel"><h2>数据库资产</h2><p>先登记资产的符号引用。这里不保存连接密码，也不会自动授权访问。</p><form id="asset-form" class="stack"><div class="row"><div class="field"><label for="asset-name">名称</label><input id="asset-name" required maxlength="100" placeholder="项目数据库"></div><div class="field"><label for="asset-kind">类型</label><select id="asset-kind"><option value="sqlite">SQLite</option><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option></select></div></div><div class="field"><label for="asset-ref">连接引用</label><input id="asset-ref" required maxlength="64" pattern="[A-Za-z0-9._-]+" placeholder="project-db"></div><button class="button" type="submit">登记资产</button></form><div id="asset-list" class="list" style="margin-top:18px"></div></section>
+  <section class="panel"><h2>导入 Nix 文件</h2><p>文件上限 256 KiB。请使用固定版本的依赖引用，并检查文件内容后再保存。</p><form id="blueprint-form" class="stack">
+    <div class="field"><label for="blueprint-name">Agent 名称</label><input id="blueprint-name" required maxlength="100" placeholder="research-agent"></div>
+    <div class="field"><label for="nix-file">构建脚本（.nix）</label><input id="nix-file" type="file" accept=".nix" required></div>
+    <div class="field"><label for="stream-engine">Stream loop engine</label><input id="stream-engine" required maxlength="100" placeholder="rust-worker 或包内 engine 引用"></div>
+    <div class="field"><label for="blueprint-source">LLM Source</label><select id="blueprint-source"><option value="">暂不绑定</option></select></div>
+    <div class="row"><div class="field"><label for="network-mode">网络模式</label><select id="network-mode"><option value="bridge">Bridge</option><option value="host">Host</option></select></div><div class="field"><label for="filesystem-mode">文件系统访问</label><select id="filesystem-mode"><option value="isolated">独立工作目录</option><option value="read-only">已登记目录 · 只读</option><option value="read-write">已登记目录 · 读写</option></select></div></div>
+    <div class="field"><label for="filesystem-ref">目录引用（只读/读写模式必填）</label><input id="filesystem-ref" maxlength="64" pattern="[A-Za-z0-9._-]*" placeholder="projects"></div>
+    <div class="field"><label for="blueprint-asset">数据库资产</label><select id="blueprint-asset"><option value="">不绑定</option></select></div>
+    <div class="notice-box">这些选择保存为配置意图。当前尚无执行导入脚本、创建容器或授予目录与数据库权限的 driver。</div>
+    <button class="button" type="submit">保存 Agent 草稿</button>
+  </form></section>
+  <section class="panel full"><h2>已导入草稿</h2><p>点击查看可检查原始 Nix 内容。删除草稿不会删除 Source 或数据库资产。</p><div id="blueprint-list" class="list"></div><div id="blueprint-detail" hidden><h2 style="margin-top:24px">Nix 文件内容</h2><pre id="blueprint-code" class="preview"></pre></div></section></div>
+</div></body></html>

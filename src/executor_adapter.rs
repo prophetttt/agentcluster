@@ -1,6 +1,6 @@
 //! Contract for a specialist execution process.
 //!
-//! This module is intentionally independent of the current HTTP worker. The
+//! This module is independent of the HTTP model gateway. The
 //! `MemoryExecutor` exercises orchestration behavior only. It never calls a
 //! model, MCP server, shell, or the user's planned Codex fork.
 

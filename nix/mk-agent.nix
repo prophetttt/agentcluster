@@ -1,4 +1,4 @@
-{ pkgs, runtime, nixpkgsRev ? null }:
+{ pkgs, nixpkgsRev ? null }:
 { name, version, systemPrompt, skills ? [], software ? [] }:
 assert pkgs.lib.assertMsg (builtins.match "[a-zA-Z0-9][a-zA-Z0-9_-]*" name != null) "Agent name must be a valid executable name";
 let
@@ -16,13 +16,5 @@ let
 in pkgs.symlinkJoin {
   name = "${name}-${version}";
   paths = [ manifest ] ++ software;
-  nativeBuildInputs = [ pkgs.makeWrapper ];
-  postBuild = ''
-    mkdir -p $out/bin
-    makeWrapper ${runtime}/bin/agentcluster $out/bin/${name} \
-      --set AGENT_PROFILE ${manifest}/share/agentcluster/manifest.json \
-      ${pkgs.lib.optionalString (software != []) "--prefix PATH : ${pkgs.lib.escapeShellArg (pkgs.lib.makeBinPath software)}"} \
-      --add-flags worker
-  '';
   passthru = { inherit manifest; };
 }

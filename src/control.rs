@@ -1,18 +1,23 @@
+use agentcluster::{
+    gateway_store::{GatewayStore, UsageSummary},
+    source_store::{self, SourceInput, SourceSummary},
+};
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode, header},
     routing::get,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 struct Control {
     db: Mutex<Connection>,
+    db_path: PathBuf,
     token: String,
 }
 
@@ -34,10 +39,13 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+    GatewayStore::open(path)?;
     let db = Connection::open(path)?;
-    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);")?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);")?;
     let state = Arc::new(Control {
         db: Mutex::new(db),
+        db_path: path.to_path_buf(),
         token,
     });
     Ok(Router::new()
@@ -46,6 +54,54 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             get(|| async { axum::response::Html(include_str!("../projects.html")) }),
         )
         .route("/api/v1/projects", get(list).post(create))
+        .route(
+            "/sources",
+            get(|| async { axum::response::Html(include_str!("../sources.html")) }),
+        )
+        .route(
+            "/agent-import",
+            get(|| async { axum::response::Html(include_str!("../agent-import.html")) }),
+        )
+        .route(
+            "/manage.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css")],
+                    include_str!("../manage.css"),
+                )
+            }),
+        )
+        .route(
+            "/manage.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../manage.js"),
+                )
+            }),
+        )
+        .route("/api/v1/llm-sources", get(list_sources).post(save_source))
+        .route(
+            "/api/v1/llm-sources/{id}",
+            axum::routing::delete(delete_source),
+        )
+        .route("/api/v1/usage/summary", get(usage_summary))
+        .route(
+            "/api/v1/database-assets",
+            get(list_assets).post(create_asset),
+        )
+        .route(
+            "/api/v1/database-assets/{id}",
+            axum::routing::delete(delete_asset),
+        )
+        .route(
+            "/api/v1/agent-blueprints",
+            get(list_blueprints).post(create_blueprint),
+        )
+        .route(
+            "/api/v1/agent-blueprints/{id}",
+            get(get_blueprint).delete(delete_blueprint),
+        )
         .with_state(state))
 }
 
@@ -132,6 +188,370 @@ async fn create(
     ))
 }
 
+async fn list_sources(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SourceSummary>>, StatusCode> {
+    authorized(&headers, &state, false)?;
+    source_store::list(&state.db_path)
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn save_source(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+    Json(input): Json<SourceInput>,
+) -> Result<Json<SourceSummary>, StatusCode> {
+    authorized(&headers, &state, true)?;
+    if !source_store::valid_id(&input.id)
+        || input.name.trim().is_empty()
+        || input.name.chars().count() > 100
+        || input.protocol != "openai-chat"
+        || input
+            .provider_key
+            .as_ref()
+            .is_some_and(|key| key.len() > 8192)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    source_store::save(&state.db_path, input)
+        .map(Json)
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+async fn delete_source(
+    State(state): State<Arc<Control>>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorized(&headers, &state, true)?;
+    if !source_store::valid_id(&id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let bindings: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM agent_blueprints WHERE llm_source_id = ?1",
+            params![format!("source:{id}")],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(db);
+    if bindings > 0 {
+        return Err(StatusCode::CONFLICT);
+    }
+    match source_store::delete(&state.db_path, &id) {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::CONFLICT),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageFilter {
+    agent_id: Option<String>,
+    task_id: Option<String>,
+}
+
+async fn usage_summary(
+    State(state): State<Arc<Control>>,
+    Query(filter): Query<UsageFilter>,
+    headers: HeaderMap,
+) -> Result<Json<UsageSummary>, StatusCode> {
+    authorized(&headers, &state, false)?;
+    if filter
+        .agent_id
+        .as_deref()
+        .is_some_and(|id| !valid_context_id(id))
+        || filter
+            .task_id
+            .as_deref()
+            .is_some_and(|id| !valid_context_id(id))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    GatewayStore::open(&state.db_path)
+        .and_then(|mut store| {
+            Ok(store.usage_summary(filter.agent_id.as_deref(), filter.task_id.as_deref())?)
+        })
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn valid_context_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseAsset {
+    id: i64,
+    name: String,
+    kind: String,
+    connection_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewDatabaseAsset {
+    name: String,
+    kind: String,
+    connection_ref: String,
+}
+
+async fn list_assets(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DatabaseAsset>>, StatusCode> {
+    authorized(&headers, &state, false)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut query = db
+        .prepare("SELECT id, name, kind, connection_ref FROM database_assets ORDER BY name")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = query
+        .query_map([], |row| {
+            Ok(DatabaseAsset {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                connection_ref: row.get(3)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn create_asset(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+    Json(input): Json<NewDatabaseAsset>,
+) -> Result<(StatusCode, Json<DatabaseAsset>), StatusCode> {
+    authorized(&headers, &state, true)?;
+    if input.name.trim().is_empty()
+        || input.name.chars().count() > 100
+        || !["sqlite", "postgres", "mysql"].contains(&input.kind.as_str())
+        || !source_store::valid_id(&input.connection_ref)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.execute(
+        "INSERT INTO database_assets (name, kind, connection_ref) VALUES (?1, ?2, ?3)",
+        params![input.name.trim(), input.kind, input.connection_ref],
+    )
+    .map_err(|_| StatusCode::CONFLICT)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(DatabaseAsset {
+            id: db.last_insert_rowid(),
+            name: input.name.trim().to_owned(),
+            kind: input.kind,
+            connection_ref: input.connection_ref,
+        }),
+    ))
+}
+
+async fn delete_asset(
+    State(state): State<Arc<Control>>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorized(&headers, &state, true)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match db.execute("DELETE FROM database_assets WHERE id = ?1", params![id]) {
+        Ok(0) => Err(StatusCode::NOT_FOUND),
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(_) => Err(StatusCode::CONFLICT),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewBlueprint {
+    name: String,
+    nix_file_name: String,
+    nix_source: String,
+    stream_loop_engine: String,
+    llm_source_id: Option<String>,
+    network_mode: String,
+    filesystem_mode: String,
+    filesystem_ref: Option<String>,
+    database_asset_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Blueprint {
+    id: i64,
+    name: String,
+    nix_file_name: String,
+    nix_source: String,
+    stream_loop_engine: String,
+    llm_source_id: Option<String>,
+    network_mode: String,
+    filesystem_mode: String,
+    filesystem_ref: Option<String>,
+    database_asset_id: Option<i64>,
+    created_at: String,
+}
+
+fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
+    let profile_id: Option<String> = row.get(5)?;
+    Ok(Blueprint {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        nix_file_name: row.get(2)?,
+        nix_source: row.get(3)?,
+        stream_loop_engine: row.get(4)?,
+        llm_source_id: profile_id.map(|id| id.trim_start_matches("source:").to_owned()),
+        network_mode: row.get(6)?,
+        filesystem_mode: row.get(7)?,
+        filesystem_ref: row.get(8)?,
+        database_asset_id: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id, created_at";
+
+async fn list_blueprints(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Blueprint>>, StatusCode> {
+    authorized(&headers, &state, false)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut query = db
+        .prepare(&format!(
+            "SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints ORDER BY id DESC"
+        ))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = query
+        .query_map([], blueprint_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn get_blueprint(
+    State(state): State<Arc<Control>>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+) -> Result<Json<Blueprint>, StatusCode> {
+    authorized(&headers, &state, false)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.query_row(
+        &format!("SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints WHERE id = ?1"),
+        params![id],
+        blueprint_row,
+    )
+    .map(Json)
+    .map_err(|err| {
+        if matches!(err, rusqlite::Error::QueryReturnedNoRows) {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })
+}
+
+async fn create_blueprint(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+    Json(input): Json<NewBlueprint>,
+) -> Result<(StatusCode, Json<Blueprint>), StatusCode> {
+    authorized(&headers, &state, true)?;
+    if input.name.trim().is_empty()
+        || input.name.chars().count() > 100
+        || input.nix_file_name.len() > 128
+        || !input.nix_file_name.ends_with(".nix")
+        || input.nix_file_name.contains(['/', '\\'])
+        || input.nix_source.is_empty()
+        || input.nix_source.len() > 256 * 1024
+        || input.nix_source.contains('\0')
+        || input.stream_loop_engine.trim().is_empty()
+        || input.stream_loop_engine.len() > 100
+        || !["host", "bridge"].contains(&input.network_mode.as_str())
+        || !["isolated", "read-only", "read-write"].contains(&input.filesystem_mode.as_str())
+        || input
+            .llm_source_id
+            .as_deref()
+            .is_some_and(|id| !source_store::valid_id(id))
+        || input
+            .filesystem_ref
+            .as_deref()
+            .is_some_and(|id| !source_store::valid_id(id))
+        || (input.filesystem_mode != "isolated" && input.filesystem_ref.is_none())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let source_id = input
+        .llm_source_id
+        .as_ref()
+        .map(|id| format!("source:{id}"));
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.execute("INSERT INTO agent_blueprints (name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![input.name.trim(), input.nix_file_name, input.nix_source, input.stream_loop_engine.trim(), source_id, input.network_mode, input.filesystem_mode, input.filesystem_ref, input.database_asset_id])
+        .map_err(|_| StatusCode::CONFLICT)?;
+    let id = db.last_insert_rowid();
+    let blueprint = db
+        .query_row(
+            &format!("SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints WHERE id = ?1"),
+            params![id],
+            blueprint_row,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(blueprint)))
+}
+
+async fn delete_blueprint(
+    State(state): State<Arc<Control>>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorized(&headers, &state, true)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match db.execute("DELETE FROM agent_blueprints WHERE id = ?1", params![id]) {
+        Ok(0) => Err(StatusCode::NOT_FOUND),
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +566,7 @@ mod tests {
         let _app = router(&path, "secret".into()).unwrap();
         let state = Arc::new(Control {
             db: Mutex::new(Connection::open(&path).unwrap()),
+            db_path: path.clone(),
             token: "secret".into(),
         });
         assert_eq!(
@@ -199,10 +620,111 @@ mod tests {
         .0;
         let reopened = Arc::new(Control {
             db: Mutex::new(Connection::open(&path).unwrap()),
+            db_path: path.clone(),
             token: "secret".into(),
         });
         let items = list(State(reopened), headers).await.unwrap().0;
         assert!(items.iter().any(|p| p.id == created.id && p.name == "Demo"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn blueprint_import_keeps_source_and_asset_bindings() {
+        let dir =
+            std::env::temp_dir().join(format!("agentcluster-blueprint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite3");
+        let _app = router(&path, "secret".into()).unwrap();
+        source_store::save(
+            &path,
+            SourceInput {
+                id: "primary".into(),
+                name: "Primary".into(),
+                protocol: "openai-chat".into(),
+                upstream_base: "https://provider.example/v1".into(),
+                provider_key: Some("private".into()),
+            },
+        )
+        .unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let state = Arc::new(Control {
+            db: Mutex::new(db),
+            db_path: path.clone(),
+            token: "secret".into(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
+        let asset = create_asset(
+            State(state.clone()),
+            headers.clone(),
+            Json(NewDatabaseAsset {
+                name: "Project DB".into(),
+                kind: "postgres".into(),
+                connection_ref: "project-db".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .1
+        .0;
+        let created = create_blueprint(
+            State(state.clone()),
+            headers.clone(),
+            Json(NewBlueprint {
+                name: "Research".into(),
+                nix_file_name: "agent.nix".into(),
+                nix_source: "{ pkgs }: { software = [ pkgs.curl ]; }".into(),
+                stream_loop_engine: "rust-worker".into(),
+                llm_source_id: Some("primary".into()),
+                network_mode: "bridge".into(),
+                filesystem_mode: "isolated".into(),
+                filesystem_ref: None,
+                database_asset_id: Some(asset.id),
+            }),
+        )
+        .await
+        .unwrap()
+        .1
+        .0;
+        assert_eq!(created.llm_source_id.as_deref(), Some("primary"));
+        assert_eq!(
+            get_blueprint(State(state.clone()), RoutePath(created.id), headers.clone())
+                .await
+                .unwrap()
+                .0
+                .nix_source,
+            created.nix_source
+        );
+        assert_eq!(
+            delete_asset(State(state.clone()), RoutePath(asset.id), headers.clone())
+                .await
+                .err(),
+            Some(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            delete_source(
+                State(state.clone()),
+                RoutePath("primary".into()),
+                headers.clone()
+            )
+            .await
+            .err(),
+            Some(StatusCode::CONFLICT)
+        );
+        delete_blueprint(State(state.clone()), RoutePath(created.id), headers.clone())
+            .await
+            .unwrap();
+        delete_asset(State(state.clone()), RoutePath(asset.id), headers.clone())
+            .await
+            .unwrap();
+        delete_source(State(state.clone()), RoutePath("primary".into()), headers)
+            .await
+            .unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

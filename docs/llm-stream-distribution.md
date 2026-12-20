@@ -15,7 +15,7 @@ LLM 的同一条生成流不能按 token 轮询分给不同容器。容器缺少
 | 本地模型网关 | Agent 归属、模型路由、供应商凭证、调用并发、原生流转发、usage 与费用估算 | SQLite 历史，进程内并发/短期状态 |
 | 静态 Panel | 展示环境构造、分流、请求与用量；查询上述服务 | 浏览器筛选条件；不持有供应商凭证 |
 
-当前 worker 只是 LLM 代理适配器，没有上述完整工具循环。当前 gateway 的 `/v1/chat/completions` 是“客户端 → worker”兼容入口，也不是已经实现的独立模型网关。
+当前已实现独立模型网关；Agent runtime 与工具循环尚未实现。
 
 参考文档里的 Sub2API Go 后端路径在本仓库不存在，不能声称已经检查或裁剪。根据用户更新的偏好，默认目标为 Rust 模型代理；Go 服务只作为可选 HTTP 兼容集成，不作为必需依赖。当前单一 Chat Completions 代理还不等于完整多平台实现。Builtin 模式的登录、TUN 与可观测性边界见动态管理设计。
 
@@ -83,7 +83,7 @@ Agent 配置保存于数据库，由网页动态创建/删除及导入/导出；
 
 第三方客户端只能设置 API Key 时，可将本地标记映射到 Agent。显式 Agent ID 优先；标记与显式 ID 冲突时拒绝并记录原因。网关不会把本地标记当成供应商 key，也不会向供应商透传这些头。
 
-当前旧入口使用 `X-Agent-ID` 选择 worker；HTTP 头不区分大小写，因此它与新契约 `X-Agent-Id` 是同一个字段。**旧入口仅在 cluster 的 8080 上维持兼容语义，新模型网关的 8787 上该字段仅作归属**。新任务调度使用独立的 `agentSelector`/`instanceId` 参数，不能在同一入口把归属静默变成路由选择。
+模型网关上的 `X-Agent-ID` 只表示用量归属。新任务调度使用独立的 `agentSelector`/`instanceId` 参数。
 
 ### 4.2 平台协议与路由
 
@@ -98,7 +98,7 @@ Agent 配置保存于数据库，由网页动态创建/删除及导入/导出；
 
 模型 ID 与可用能力由运行时配置声明，不在文档硬编码某个价格或“最新模型”。路由键是 `(protocol, requested_model, optional_route)`；得到显式候选 `provider_profile` 列表，每个候选指定实际模型、可信 endpoint、凭证引用、并发限制与优先级。
 
-不允许调用方提交任意上游 URL。凭证来自网关受限运行时文件；转发前移除调用归属、本地标记及客户端认证信息，由平台适配器重建供应商认证和允许的协议头；不转发 hop-by-hop 头，不跟随未经配置的重定向。请求体仅在声明的模型别名映射、协议要求及明确的 usage 选项策略下修改。
+不允许调用方提交任意上游 URL。当前 OpenAI Chat Source 与供应商凭证保存在受限 SQLite；转发前移除调用归属、本地标记及客户端认证信息，由平台适配器重建供应商认证和允许的协议头；不转发 hop-by-hop 头，不跟随未经配置的重定向。请求体仅在声明的模型别名映射、协议要求及明确的 usage 选项策略下修改。
 
 ### 4.3 两级调度
 
@@ -194,17 +194,23 @@ Agent 取消或连接断开 → 网关 cancellation token → 停止读取/关�
 
 费用采用整数 micro-USD（或记录明确定点 scale 与币种），单次尝试绑定不可变 price_version，使用版本化价格规则计算。部分已知类别可给出“已知部分估算”，总费用保持不完整；不能把部分值作为精确总额。展示失败尝试的已知用量与 unknown 次数，费用不承诺等于供应商账单。
 
-### 8.2 最小表与索引
+### 8.2 已落地的表与索引
+
+迁移脚本见 [`migrations/`](../migrations/)，由控制服务和独立模型网关启动时运行，版本记录在 `schema_migrations`。表结构参考了 sub2api 的 `accounts`、`account_groups`、`usage_logs`：保留供应商配置、模型映射、token 分类、费用与耗时这些维度；本项目把请求和上游尝试拆开，便于按 Agent、Task、Run 统计且不重复计算重试请求。
 
 | 表 | 关键字段 |
 | --- | --- |
-| agents | id PK、display_name、created_at；保留 unattributed |
-| provider_profiles | id、protocol、endpoint、credential_ref、config_revision；无明文 key |
-| requests | request_id PK、agent_id、instance/run/task/client_request_id、requested_protocol/model、started_at、ended_at、status、error_category |
-| usage_attempts | attempt_id PK、request_id FK、attempt_no、provider_profile_id、actual_model、status、时间/TTFB、归一化 usage、raw_usage、来源/完整性、cost/price_version、error_category |
+| gateway_agents | 注册的 Agent ID、名称和启停元数据；未知请求归属用 `unattributed` 文本，不自动注册 |
+| api_configs | 已有的供应商端点和密钥，仅供受限本地管理命令读写 |
+| provider_profiles | 协议、`api_config_id`、状态、并发限制、优先级、配置版本 |
+| model_routes | `(protocol, requested_model)` 到候选 profile 和实际模型的映射 |
+| llm_requests | request_id、Agent/Instance/Run/Task/client_request_id、请求协议与模型、状态和时间 |
+| llm_attempts | attempt_id、request_id、attempt_no、候选 profile 与配置版本快照、实际模型、上游请求 ID、状态、TTFB 时间、token 分类、usage/费用完整性、价格版本 |
 | schema_migrations | version、applied_at |
 
-增加 `(request_id, attempt_no)` 唯一约束，以及 requests 的 `(agent_id, started_at, request_id)`、`(started_at, request_id)` 和尝试的 request_id/provider/model 查询索引。分页使用时间+ID 游标，UTC 保存；不得直接 join 尝试后 count 请求行，必须 distinct 或分别聚合。
+`llm_attempts` 对 `(request_id, attempt_no)` 有唯一约束；`llm_requests` 按 Agent/Task/Run 与时间建立索引，尝试按请求/provider/实际模型建立索引。分页使用 UTC 时间+ID 游标；请求数从 `llm_requests` 统计，用量从 `llm_attempts` 统计，不能直接 join 尝试后 count 请求行。token 与费用列为 nullable：`NULL` 是未知，`0` 是已知为零。费用单位为整数 micro-USD，原始 usage 只允许受控 JSON 计数字段，不存模型正文。
+
+当前独立网关已对 OpenAI Chat Completions 写入请求/尝试终态，旁路读取已报告的 prompt/completion/cached/reasoning token。流中断或供应商未提供 usage 时保留未知值；重启将遗留在途记录标为 interrupted。按 Agent/Task 的基础汇总接口已实现；费用计算、其他平台协议、请求明细接口和高并发写入调度器仍待接入。
 
 SQLite 历史与 NixOS StateDirectory 持久化。WAL 允许读写并存，但仍只有一个写者，需处理 SQLITE_BUSY；采用一个写入 actor、busy timeout 和迁移版本管理。[SQLite 官方说明](https://www.sqlite.org/wal.html)
 
@@ -218,13 +224,13 @@ Nix 继续打包 software、skill、默认提示词与 NixOS rootfs；网页保�
 
 完整配置契约与实例管理流程见 [动态管理设计](dynamic-agent-management.md)，示例见 [HOST + Rust 代理](../examples/agent-host-gateway.json)、[TUN + Built-in](../examples/agent-tun-builtin.json)。示例为拟议格式，尚不能直接提交当前 HTTP 服务。
 
-Rust 模型代理凭证保留在代理侧；builtin 原生客户端凭证按实例绑定，不自动转成共享 API key。宿主基础进程可选择 systemd 自启动；每个 Agent 的创建/停止/删除通过受限 driver 与 transient 运行资源完成，不固化在 NixOS service 声明。当前 `nix/module.nix` 是旧原型的兼容部署路径，不是动态管理的目标配置源。
+Rust 模型代理凭证保留在代理侧；builtin 原生客户端凭证按实例绑定，不自动转成共享 API key。宿主基础进程可选择 systemd 自启动；每个 Agent 的创建/停止/删除通过受限 driver 与 transient 运行资源完成，不固化在 NixOS service 声明。
 
 软件构建、rootfs 准备和网络/挂载操作分层执行；长期作业返回 job_id。Nix store 不保存密钥、SQLite、workspace 或登录状态，配置回退不撤销文件系统和外部工具副作用。
 
 ## 10. Panel 与接口演进
 
-保留现有 `/api/status` 和环境状态面板语义，不把进程累计接收计数称为账务请求数。新增模型网关管理面接口遵循参考文档：
+模型网关管理面接口遵循参考文档；账务请求数来自数据库记录：
 
 | 接口 | 数据来源及口径 |
 | --- | --- |
@@ -233,11 +239,11 @@ Rust 模型代理凭证保留在代理侧；builtin 原生客户端凭证按实�
 | `GET /local/api/usage/requests` | 游标分页，单个 request 附各 attempts 与实际模型 |
 | `GET /local/api/health` | 进程、存储、队列、记录失败、拒绝和在途数 |
 
-实例健康、Agent 包已加载、上游已配置、供应商实际响应成功是四个不同指标。构建状态来自将来的构建任务系统，不根据“能探测到 worker”推断 Nix 构建已成功。Run 事件接口另由 cluster 提供，模型 gateway 的统计事件不混进 LLM 字节流。
+实例健康、Agent 包已加载、Source 已配置、供应商实际响应成功是四个不同指标。构建状态来自将来的构建任务系统，不根据草稿已保存推断 Nix 构建已成功。Run 事件接口另由 cluster 提供，模型 gateway 的统计事件不混进 LLM 字节流。
 
 ## 11. Rust 侧模块边界
 
-建议按阶段拆分现有 `src/lib.rs`，避免一次性重构：
+后续 Agent runtime 可按阶段实现：
 
 ```text
 config/         schema、配置版本、导入导出、绑定解析
@@ -257,7 +263,7 @@ panel/          当前静态资源及状态查询
 | 阶段 | 交付内容 | 必须通过 |
 | --- | --- | --- |
 | 0：动态配置与 HOST | SQLite 配置、网页 CRUD/导入导出、nspawn HOST driver、挂载/env 与动态端口 | 两实例独立创建/删除/恢复，无需 nixos-rebuild；TUN/VM 等未实现选项明确禁用 |
-| A：打通归属链路 | 共享调用上下文、Agent 注册、独立网关入口、容器到宿主机链路 | 两个容器调用同模型，request_id/Agent/Run 可关联；归属头不传上游；旧入口语义不变 |
+| A：打通归属链路 | 共享调用上下文、Agent 注册、独立网关入口、容器到宿主机链路 | 两个容器调用同模型，request_id/Agent/Run 可关联；归属头不传上游 |
 | B：完成一个协议 | 先做已有 OpenAI Chat Completions，旁路 usage、SQLite、取消收尾 | 首块提前返回；随机拆分 SSE/UTF-8；正常/取消/流内错误/缺 usage；重复 usage 不累加；重启保留历史 |
 | C：扩展原生协议 | 接入已验收 Go 适配器，或分别实现 Claude/Responses/Gemini | 至少两个平台；普通与流式结果一致；工具参数跨帧；累计 usage；结束语义与错误分类正确 |
 | D：受控分流 | 并发、公平排队、显式 provider fallback、attempt 记录 | 慢 Agent 不堵其他 Agent；队列满拒绝；首个下游响应提交后不重放；每次尝试用量可见 |

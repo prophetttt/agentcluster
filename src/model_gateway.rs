@@ -1,3 +1,8 @@
+use agentcluster::{
+    gateway_store::{ExchangeStart, GatewayStore},
+    source_store,
+    stream_usage::{TrackedStream, Tracking},
+};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -7,13 +12,14 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub struct Config {
     pub upstream_base: String,
     pub provider_key: String,
     pub client_token: String,
+    pub database_path: Option<PathBuf>,
 }
 
 struct App {
@@ -21,14 +27,15 @@ struct App {
     upstream: reqwest::Url,
     provider_key: String,
     client_token: String,
+    database_path: Option<PathBuf>,
 }
 
 pub fn router(config: Config) -> Result<Router, String> {
     if config.client_token.is_empty() {
-        return Err("MODEL_GATEWAY_CLIENT_TOKEN is required".into());
+        return Err("model gateway client token is required".into());
     }
     let upstream =
-        reqwest::Url::parse(&config.upstream_base).map_err(|_| "invalid MODEL_GATEWAY_UPSTREAM")?;
+        reqwest::Url::parse(&config.upstream_base).map_err(|_| "invalid model gateway upstream")?;
     if !matches!(upstream.scheme(), "http" | "https")
         || upstream.host_str().is_none()
         || !upstream.username().is_empty()
@@ -50,6 +57,7 @@ pub fn router(config: Config) -> Result<Router, String> {
         upstream,
         provider_key: config.provider_key,
         client_token: config.client_token,
+        database_path: config.database_path,
     });
     Ok(Router::new()
         .route(
@@ -63,6 +71,27 @@ pub fn router(config: Config) -> Result<Router, String> {
 
 fn error(status: StatusCode, message: &'static str) -> Response {
     (status, axum::Json(json!({"error":message}))).into_response()
+}
+
+fn context_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>, Response> {
+    let Some(value) = headers.get(name) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid context ID"))?;
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid context ID"));
+    }
+    Ok(Some(value))
 }
 
 async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -85,9 +114,84 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     {
         return error(StatusCode::BAD_REQUEST, "invalid agent ID");
     }
-    let mut url = app.upstream.clone();
+    let source_id = match context_header(&headers, "x-llm-source-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let task_id = match context_header(&headers, "x-task-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let run_id = match context_header(&headers, "x-run-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let instance_id = match context_header(&headers, "x-instance-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let client_request_id = match context_header(&headers, "x-client-request-id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let selected = match source_id {
+        Some(source_id) => {
+            let Some(path) = &app.database_path else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "LLM sources unavailable");
+            };
+            match source_store::resolve(path, source_id) {
+                Ok(Some(config)) => Some(config),
+                Ok(None) => return error(StatusCode::NOT_FOUND, "LLM source not found"),
+                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "LLM source unavailable"),
+            }
+        }
+        None => None,
+    };
+    let (mut url, provider_key) = match &selected {
+        Some(config) => {
+            let Ok(url) = reqwest::Url::parse(&config.config.upstream_base) else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "invalid LLM source");
+            };
+            (url, config.config.provider_key.as_str())
+        }
+        None => (app.upstream.clone(), app.provider_key.as_str()),
+    };
     let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
     url.set_path(&path);
+    let body_json = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    let requested_model = body_json
+        .as_ref()
+        .and_then(|value| value.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let is_stream = body_json
+        .as_ref()
+        .and_then(|value| value.get("stream"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let mut tracking = if let Some(db_path) = &app.database_path {
+        let mut store = match GatewayStore::open(db_path) {
+            Ok(store) => store,
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "usage storage unavailable"),
+        };
+        let profile_id = source_id.map(|id| format!("source:{id}"));
+        let ids = match store.start_exchange(ExchangeStart {
+            agent_id,
+            instance_id,
+            run_id,
+            task_id,
+            client_request_id,
+            requested_model,
+            provider_profile_id: profile_id.as_deref(),
+            provider_config_revision: selected.as_ref().map(|source| source.config_revision),
+        }) {
+            Ok(ids) => ids,
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "usage storage unavailable"),
+        };
+        Some(Tracking::new(db_path.clone(), ids.0, ids.1))
+    } else {
+        None
+    };
     // Construct provider headers from trusted configuration. Incoming attribution and
     // client authorization are deliberately not copied to the upstream request.
     let mut request = app
@@ -96,16 +200,29 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         .header(header::ACCEPT_ENCODING, "identity")
         .header(header::CONTENT_TYPE, "application/json")
         .body(body);
-    if !app.provider_key.is_empty() {
-        request = request.bearer_auth(&app.provider_key);
+    if !provider_key.is_empty() {
+        request = request.bearer_auth(provider_key);
     }
     let upstream = match request.send().await {
         Ok(response) => response,
-        Err(_) => return error(StatusCode::BAD_GATEWAY, "upstream unavailable"),
+        Err(_) => {
+            if let Some(tracking) = tracking.take() {
+                tracking.transport_error();
+            }
+            return error(StatusCode::BAD_GATEWAY, "upstream unavailable");
+        }
     };
     let status = upstream.status();
     let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    if let Some(tracking) = tracking.as_mut() {
+        tracking.set_http_status(status.as_u16());
+    }
+    let mut response = Response::new(Body::from_stream(TrackedStream::new(
+        upstream.bytes_stream(),
+        tracking,
+        status.is_success(),
+        is_stream,
+    )));
     *response.status_mut() = status;
     if let Some(value) = content_type {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
@@ -146,8 +263,9 @@ mod tests {
                     )),
                     1 => {
                         tokio::time::sleep(Duration::from_millis(250)).await;
-                        Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), 2))
+                        Some((Ok(Bytes::from_static(b"data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n")), 2))
                     }
+                    2 => Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), 3)),
                     _ => None,
                 }
             });
@@ -167,10 +285,26 @@ mod tests {
             .await
             .unwrap();
         });
+        let dir =
+            std::env::temp_dir().join(format!("agentcluster-model-gateway-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("gateway.sqlite3");
+        source_store::save(
+            &db_path,
+            source_store::SourceInput {
+                id: "primary".into(),
+                name: "Primary".into(),
+                protocol: "openai-chat".into(),
+                upstream_base: format!("http://{provider_addr}/v1"),
+                provider_key: Some("provider-secret".into()),
+            },
+        )
+        .unwrap();
         let gateway = router(Config {
             upstream_base: format!("http://{provider_addr}/v1"),
             provider_key: "provider-secret".into(),
             client_token: "local-secret".into(),
+            database_path: Some(db_path.clone()),
         })
         .unwrap();
         let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -184,6 +318,9 @@ mod tests {
             .post(&url)
             .bearer_auth("local-secret")
             .header("x-agent-id", "agent-1")
+            .header("x-task-id", "task-1")
+            .header("x-run-id", "run-1")
+            .header("x-llm-source-id", "primary")
             .body(r#"{"model":"test","stream":true}"#)
             .send()
             .await
@@ -196,6 +333,38 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(first, Bytes::from_static(b"data: first\n\n"));
-        assert_eq!(response.text().await.unwrap(), "data: [DONE]\n\n");
+        assert_eq!(
+            response.text().await.unwrap(),
+            "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\ndata: [DONE]\n\n"
+        );
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let request: (String, String, String) = db
+            .query_row(
+                "SELECT agent_id, task_id, status FROM llm_requests",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            request,
+            ("agent-1".into(), "task-1".into(), "succeeded".into())
+        );
+        let attempt: (String, i64, i64, i64) = db.query_row("SELECT provider_profile_id, input_tokens, cache_read_tokens, output_tokens FROM llm_attempts", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
+        assert_eq!(attempt, ("source:primary".into(), 12, 3, 4));
+        drop(db);
+        assert!(source_store::delete(&db_path, "primary").unwrap());
+        assert!(
+            source_store::resolve(&db_path, "primary")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            agentcluster::api_config::load(&db_path, "source:primary")
+                .unwrap()
+                .unwrap()
+                .provider_key,
+            ""
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

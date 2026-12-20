@@ -2,9 +2,11 @@
 name = "agentcluster"
 version = "0.2.0"
 edition = "2024"
+default-run = "agentcluster"
 
 [dependencies]
 axum = "0.8"
+diesel = { version = "2.2", features = ["sqlite"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

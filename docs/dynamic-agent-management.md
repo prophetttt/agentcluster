@@ -1,6 +1,6 @@
 # 动态 Agent 环境与网页配置
 
-状态：更新后的目标设计，尚未实现。本文优先于旧方案中“每个 Agent 写入 NixOS services/containers 配置”和“默认独立桥网络”的建议。当前静态面板仍为只读；本文中的创建 API、实例管理器和 TUN 后端均为待实施能力。
+状态：目标设计，部分配置入口已实现。当前页面支持 LLM Source、数据库资产登记和 Agent Nix 草稿导入；草稿中的 bridge/host 与文件访问选择尚未由运行时执行。本文中的实例创建 API、生命周期管理器和 TUN 后端均为待实施能力。
 
 ## 1. 配置模型
 
@@ -14,7 +14,7 @@
 
 初始化默认仅在空配置库中、用户显式选择时执行，记录 seed 的 digest、对象 ID 和导入结果；重复启动不重复导入。网页编辑或删除后，不从旧 seed 自动覆盖或复活实例。以后再次应用清单是一次显式导入：先预览 ID 冲突和差异，再按用户指定的创建/更新策略操作，不依赖名称猜测覆盖。
 
-因此目标可以同时支持“Nix 安装/首次导入”和“网页运行期管理”，但不是两套并行拥有同一实例的配置系统。当前 `nix/module.nix` 仍为静态原型，bootstrap/seed 和 SQLite 导入都尚未实现；不能把本节目标理解为当前可用选项。
+因此目标可以同时支持“Nix 安装/首次导入”和“网页运行期管理”，但不是两套并行拥有同一实例的配置系统。当前网页只保存 Nix 文件草稿，完整版本化导入和 bootstrap/seed 尚未实现。
 
 用户选择拆成独立维度，避免“装 Ubuntu 就必须使用某个模型或代理”：
 
@@ -156,7 +156,7 @@ UI 先查询 `/api/v1/capabilities`，根据当前主机架构、后端安装、
 6. 环境变量：普通变量、secret 引用、GitHub 等配置组。
 7. 预检：显示真实解析后的后端/网络、资源变更、端口、缺失 secret/目录/镜像和可导出配置，再创建。
 
-保存配置只写 desired spec；创建/启动由异步 job 执行。状态至少区分 `draft → validating → preparing → starting → running`，以及 stopped、failed、deleting、deleted。构建中展示实际构建 job 日志与产物，不从 worker 健康推断成功。
+保存配置只写 desired spec；创建/启动由异步 job 执行。状态至少区分 `draft → validating → preparing → starting → running`，以及 stopped、failed、deleting、deleted。构建中展示实际构建 job 日志与产物，不从草稿已保存推断成功。
 
 每次保存递增 generation，用 ETag/If-Match 防止多个网页覆盖修改；同 Agent 的生命周期操作串行化。提交 job 用 Idempotency-Key 防止重复点击产生两个实例，区别于模型请求的 client_request_id。
 
@@ -178,7 +178,7 @@ UI 先查询 `/api/v1/capabilities`，根据当前主机架构、后端安装、
 
 ## 8. 管理 API 与持久化
 
-拟议接口全部为新能力，当前 `/api/status` 保持兼容：
+拟议接口尚未实现：
 
 | API | 行为 |
 | --- | --- |

@@ -13,7 +13,7 @@
         version = "0.2.0";
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ./index.html ./projects.html ./dashboard.css ./dashboard.js ];
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ./projects.html ./sources.html ./agent-import.html ./manage.css ./manage.js ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         # HTTP integration tests use only loopback, including in Nix's sandbox.
@@ -22,7 +22,7 @@
     in {
       default = runtime;
       agentcluster = runtime;
-      douyin-agent = self.lib.mkAgent { inherit pkgs runtime; nixpkgsRev = nixpkgs.rev; }
+      douyin-agent = self.lib.mkAgent { inherit pkgs; nixpkgsRev = nixpkgs.rev; }
         (import ./agents/douyin/agent.nix { inherit pkgs; });
     });
     devShells = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in {
@@ -46,20 +46,8 @@
           "$(jq -r '.softwareVersions.curl' ${bundle}/share/agentcluster/manifest.json)" \
           "$(jq -r '.softwareVersions.jq' ${bundle}/share/agentcluster/manifest.json)" >AGENTS.md
         python3 ${./nix/check-software-versions.py} ${bundle}/share/agentcluster/manifest.json AGENTS.md
-        ${bundle}/bin/douyin-agent --port 18081 >worker.log 2>&1 &
-        worker_pid=$!
-        trap 'kill "$worker_pid"; wait "$worker_pid" || true' EXIT
-        for attempt in $(seq 1 100); do
-          if curl --noproxy '*' -fsS http://127.0.0.1:18081/healthz >health.json; then break; fi
-          sleep 0.1
-        done
-        jq -e '.profile.name == "douyin-agent" and .role == "worker"' health.json
-        curl --noproxy '*' -fsS http://127.0.0.1:18081/v1/chat/completions \
-          -H 'Content-Type: application/json' -d '{"messages":[],"stream":true}' >response.txt
-        grep -q 'data: \[DONE\]' response.txt
         touch $out
       '';
     });
-    nixosModules.default = import ./nix/module.nix self;
   };
 }
