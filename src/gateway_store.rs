@@ -229,6 +229,14 @@ impl GatewayStore {
                 "0004_agent_blueprints",
                 include_str!("../migrations/0004_agent_blueprints.sql"),
             ),
+            (
+                "0005_agent_credentials",
+                include_str!("../migrations/0005_agent_credentials.sql"),
+            ),
+            (
+                "0006_run_scheduling",
+                include_str!("../migrations/0006_run_scheduling.sql"),
+            ),
         ] {
             if !applied.iter().any(|row| row.version == version) {
                 db.transaction::<(), diesel::result::Error, _>(|db| {
@@ -422,15 +430,16 @@ impl GatewayStore {
         &mut self,
         agent: Option<&str>,
         task: Option<&str>,
+        user: Option<&str>,
     ) -> Result<UsageSummary, diesel::result::Error> {
         use diesel::sql_types::Nullable;
-        let requests = sql_query("SELECT COUNT(*) AS request_count FROM llm_requests WHERE (?1 IS NULL OR agent_id = ?1) AND (?2 IS NULL OR task_id = ?2)")
+        let requests = sql_query("SELECT COUNT(*) AS request_count FROM llm_requests WHERE (?1 IS NULL OR agent_id = ?1) AND (?2 IS NULL OR task_id = ?2) AND (?3 IS NULL OR user_id=?3)")
             .bind::<Nullable<Text>, _>(agent)
-            .bind::<Nullable<Text>, _>(task)
+            .bind::<Nullable<Text>, _>(task).bind::<Nullable<Text>, _>(user)
             .get_result::<RequestCount>(&mut self.db)?;
-        let attempts = sql_query("SELECT COUNT(*) AS attempt_count, COALESCE(SUM(CASE WHEN a.status IN ('created', 'connecting', 'streaming') THEN 1 ELSE 0 END), 0) AS pending_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_usage_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_completeness = 'partial' THEN 1 ELSE 0 END), 0) AS partial_usage_attempts, COALESCE(SUM(a.input_tokens), 0) AS input_tokens_known, COALESCE(SUM(a.output_tokens), 0) AS output_tokens_known, COALESCE(SUM(a.cache_read_tokens), 0) AS cache_read_tokens_known, COALESCE(SUM(a.reasoning_tokens), 0) AS reasoning_tokens_known FROM llm_attempts a JOIN llm_requests r ON r.request_id = a.request_id WHERE (?1 IS NULL OR r.agent_id = ?1) AND (?2 IS NULL OR r.task_id = ?2)")
+        let attempts = sql_query("SELECT COUNT(*) AS attempt_count, COALESCE(SUM(CASE WHEN a.status IN ('created', 'connecting', 'streaming') THEN 1 ELSE 0 END), 0) AS pending_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_usage_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_completeness = 'partial' THEN 1 ELSE 0 END), 0) AS partial_usage_attempts, COALESCE(SUM(a.input_tokens), 0) AS input_tokens_known, COALESCE(SUM(a.output_tokens), 0) AS output_tokens_known, COALESCE(SUM(a.cache_read_tokens), 0) AS cache_read_tokens_known, COALESCE(SUM(a.reasoning_tokens), 0) AS reasoning_tokens_known FROM llm_attempts a JOIN llm_requests r ON r.request_id = a.request_id WHERE (?1 IS NULL OR r.agent_id = ?1) AND (?2 IS NULL OR r.task_id = ?2) AND (?3 IS NULL OR user_id=?3)")
             .bind::<Nullable<Text>, _>(agent)
-            .bind::<Nullable<Text>, _>(task)
+            .bind::<Nullable<Text>, _>(task).bind::<Nullable<Text>, _>(user)
             .get_result::<AttemptTotals>(&mut self.db)?;
         Ok(UsageSummary {
             request_count: requests.request_count,
@@ -566,7 +575,7 @@ mod tests {
                 .unwrap(),
             2
         );
-        let all = store.usage_summary(Some("agent-1"), None).unwrap();
+        let all = store.usage_summary(Some("agent-1"), None, None).unwrap();
         assert_eq!(
             (
                 all.request_count,
@@ -577,11 +586,11 @@ mod tests {
             (2, 2, 2, 0)
         );
         let task = store
-            .usage_summary(Some("agent-1"), Some("task-1"))
+            .usage_summary(Some("agent-1"), Some("task-1"), None)
             .unwrap();
         assert_eq!((task.request_count, task.attempt_count), (1, 2));
         store.recover_incomplete().unwrap();
-        let recovered = store.usage_summary(Some("agent-1"), None).unwrap();
+        let recovered = store.usage_summary(Some("agent-1"), None, None).unwrap();
         assert_eq!(
             (recovered.pending_attempts, recovered.unknown_usage_attempts),
             (0, 2)

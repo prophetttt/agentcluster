@@ -76,6 +76,8 @@ async function refreshUsage() {
   const agent = document.getElementById('usage-agent').value.trim();
   const task = document.getElementById('usage-task').value.trim();
   if (agent) params.set('agentId', agent);
+  const user = document.getElementById("usage-user").value.trim();
+  if (user) params.set("userId", user);
   if (task) params.set('taskId', task);
   const usage = await api(`/api/v1/usage/summary?${params}`);
   document.getElementById('usage-summary').textContent =
@@ -106,7 +108,7 @@ async function refreshBlueprints() {
   const list = document.getElementById('blueprint-list');
   list.replaceChildren();
   for (const blueprint of blueprints) {
-    list.append(item(blueprint.name, `${blueprint.nixFileName} · Source ${blueprint.llmSourceId || '未绑定'} · ${blueprint.networkMode} · ${blueprint.filesystemMode} · engine ${blueprint.streamLoopEngine}`, [
+    list.append(item(blueprint.name, `#${blueprint.id} · ${blueprint.agentId} · ${blueprint.instancePolicy.mode} · ${blueprint.nixFileName} · Source ${blueprint.llmSourceId || '未绑定'} · ${blueprint.networkMode} · ${blueprint.filesystemMode} · engine ${blueprint.streamLoopEngine}`, [
       button('查看 Nix', 'secondary', async () => {
         try {
           const current = await api(`/api/v1/agent-blueprints/${blueprint.id}`);
@@ -195,6 +197,13 @@ if (document.body.dataset.page === 'sources') {
         name: document.getElementById('blueprint-name').value.trim(),
         nixFileName: file.name,
         nixSource: await file.text(),
+        instancePolicy: {
+          mode: document.getElementById('policy').value,
+          maxInstances: document.getElementById('max-instances').valueAsNumber,
+          maxConcurrentTasks: document.getElementById('max-tasks').valueAsNumber,
+          idleTimeoutSeconds: document.getElementById('idle').valueAsNumber,
+          destroyOnIdle: document.getElementById('reap').checked,
+        },
         streamLoopEngine: document.getElementById('stream-engine').value.trim(),
         llmSourceId: document.getElementById('blueprint-source').value || null,
         networkMode: document.getElementById('network-mode').value,

@@ -96,9 +96,6 @@ pub(crate) fn validate(config: &ApiConfig) -> Result<(), Box<dyn Error>> {
             "upstream must be an HTTP(S) base URL without credentials/query/fragment".into(),
         );
     }
-    if config.id == "model-gateway" && config.client_token.is_empty() {
-        return Err("model gateway client token is required".into());
-    }
     Ok(())
 }
 

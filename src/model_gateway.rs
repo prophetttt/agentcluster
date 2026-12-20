@@ -14,37 +14,11 @@ use axum::{
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-#[derive(Clone)]
-pub struct Config {
-    pub upstream_base: String,
-    pub provider_key: String,
-    pub client_token: String,
-    pub database_path: Option<PathBuf>,
-}
-
 struct App {
     client: reqwest::Client,
-    upstream: reqwest::Url,
-    provider_key: String,
-    client_token: String,
-    database_path: Option<PathBuf>,
+    database_path: PathBuf,
 }
-
-pub fn router(config: Config) -> Result<Router, String> {
-    if config.client_token.is_empty() {
-        return Err("model gateway client token is required".into());
-    }
-    let upstream =
-        reqwest::Url::parse(&config.upstream_base).map_err(|_| "invalid model gateway upstream")?;
-    if !matches!(upstream.scheme(), "http" | "https")
-        || upstream.host_str().is_none()
-        || !upstream.username().is_empty()
-        || upstream.password().is_some()
-        || upstream.query().is_some()
-        || upstream.fragment().is_some()
-    {
-        return Err("upstream must be an HTTP(S) base URL without credentials".into());
-    }
+pub fn router(database_path: PathBuf) -> Result<Router, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -54,10 +28,7 @@ pub fn router(config: Config) -> Result<Router, String> {
         .map_err(|_| "cannot create HTTP client")?;
     let state = Arc::new(App {
         client,
-        upstream,
-        provider_key: config.provider_key,
-        client_token: config.client_token,
-        database_path: config.database_path,
+        database_path,
     });
     Ok(Router::new()
         .route(
@@ -95,67 +66,76 @@ fn context_header<'a>(
 }
 
 async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    let authorized = headers
+    let Some(token) = headers
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        == Some(app.client_token.as_str());
-    if !authorized {
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|t| t.len() == 64)
+    else {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let Some(agent_id) = headers.get("x-agent-id").and_then(|v| v.to_str().ok()) else {
-        return error(StatusCode::BAD_REQUEST, "X-Agent-Id required");
     };
-    if agent_id.is_empty()
-        || agent_id.len() > 128
-        || !agent_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    let path = app.database_path.clone();
+    let token = token.to_owned();
+    let identity = match tokio::task::spawn_blocking(move || {
+        agentcluster::credentials::authenticate(&path, &token)
+    })
+    .await
     {
-        return error(StatusCode::BAD_REQUEST, "invalid agent ID");
+        Ok(Ok(Some(identity))) => identity,
+        Ok(Ok(None)) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
+        _ => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential store unavailable",
+            );
+        }
+    };
+    let agent_id = identity.agent.as_str();
+    let instance_id = Some(identity.instance.as_str());
+    let source_id = identity.source.as_deref();
+    let task_id = identity.task.as_deref();
+    let run_id = identity.run.as_deref();
+    for (key, expected) in [
+        ("x-user-id", identity.user.as_deref()),
+        ("x-agent-id", Some(agent_id)),
+        ("x-instance-id", instance_id),
+        ("x-llm-source-id", source_id),
+        ("x-task-id", task_id),
+        ("x-run-id", run_id),
+    ] {
+        if headers
+            .get_all(key)
+            .iter()
+            .any(|v| Some(v.as_bytes()) != expected.map(str::as_bytes))
+        {
+            return error(StatusCode::FORBIDDEN, "credential scope mismatch");
+        }
     }
-    let source_id = match context_header(&headers, "x-llm-source-id") {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let task_id = match context_header(&headers, "x-task-id") {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let run_id = match context_header(&headers, "x-run-id") {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let instance_id = match context_header(&headers, "x-instance-id") {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
     let client_request_id = match context_header(&headers, "x-client-request-id") {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let selected = match source_id {
-        Some(source_id) => {
-            let Some(path) = &app.database_path else {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "LLM sources unavailable");
-            };
-            match source_store::resolve(path, source_id) {
-                Ok(Some(config)) => Some(config),
-                Ok(None) => return error(StatusCode::NOT_FOUND, "LLM source not found"),
-                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "LLM source unavailable"),
+    let db_path = &app.database_path;
+    let (config, revision) = match source_id {
+        Some(id) => match source_store::resolve(db_path, id) {
+            Ok(Some(source)) => (source.config, Some(source.config_revision)),
+            Ok(None) => return error(StatusCode::FORBIDDEN, "source unavailable"),
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "source unavailable"),
+        },
+        None => match agentcluster::api_config::load(db_path, "model-gateway") {
+            Ok(Some(config)) => (config, None),
+            _ => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "default source unavailable",
+                );
             }
-        }
-        None => None,
+        },
     };
-    let (mut url, provider_key) = match &selected {
-        Some(config) => {
-            let Ok(url) = reqwest::Url::parse(&config.config.upstream_base) else {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "invalid LLM source");
-            };
-            (url, config.config.provider_key.as_str())
-        }
-        None => (app.upstream.clone(), app.provider_key.as_str()),
+    let Ok(mut url) = reqwest::Url::parse(&config.upstream_base) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "invalid source");
     };
+    let provider_key = config.provider_key.as_str();
     let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
     url.set_path(&path);
     let body_json = serde_json::from_slice::<serde_json::Value>(&body).ok();
@@ -169,7 +149,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         .and_then(|value| value.get("stream"))
         .and_then(serde_json::Value::as_bool)
         == Some(true);
-    let mut tracking = if let Some(db_path) = &app.database_path {
+    let mut tracking = {
         let mut store = match GatewayStore::open(db_path) {
             Ok(store) => store,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "usage storage unavailable"),
@@ -183,14 +163,12 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
             client_request_id,
             requested_model,
             provider_profile_id: profile_id.as_deref(),
-            provider_config_revision: selected.as_ref().map(|source| source.config_revision),
+            provider_config_revision: revision,
         }) {
             Ok(ids) => ids,
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "usage storage unavailable"),
         };
         Some(Tracking::new(db_path.clone(), ids.0, ids.1))
-    } else {
-        None
     };
     // Construct provider headers from trusted configuration. Incoming attribution and
     // client authorization are deliberately not copied to the upstream request.
@@ -300,13 +278,22 @@ mod tests {
             },
         )
         .unwrap();
-        let gateway = router(Config {
-            upstream_base: format!("http://{provider_addr}/v1"),
-            provider_key: "provider-secret".into(),
-            client_token: "local-secret".into(),
-            database_path: Some(db_path.clone()),
-        })
+        use agentcluster::credentials::*;
+        let mut admin = rusqlite::Connection::open(&db_path).unwrap();
+        let issued = issue(
+            &mut admin,
+            Issue {
+                agent_id: "agent-1".into(),
+                instance_id: "instance-1".into(),
+                task_id: Some("task-1".into()),
+                run_id: Some("run-1".into()),
+                source_id: Some("primary".into()),
+                ttl_seconds: 600,
+            },
+        )
+        .ok()
         .unwrap();
+        let gateway = router(db_path.clone()).unwrap();
         let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway_addr = gateway_listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(gateway_listener, gateway).await.unwrap() });
@@ -314,13 +301,28 @@ mod tests {
         let url = format!("http://{gateway_addr}/providers/openai/v1/chat/completions");
         let unauthorized = client.post(&url).send().await.unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        for key in [
+            "x-agent-id",
+            "x-task-id",
+            "x-instance-id",
+            "x-run-id",
+            "x-llm-source-id",
+        ] {
+            assert_eq!(
+                client
+                    .post(&url)
+                    .bearer_auth(&issued.token)
+                    .header(key, "other")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
         let mut response = client
             .post(&url)
-            .bearer_auth("local-secret")
-            .header("x-agent-id", "agent-1")
-            .header("x-task-id", "task-1")
-            .header("x-run-id", "run-1")
-            .header("x-llm-source-id", "primary")
+            .bearer_auth(&issued.token)
             .body(r#"{"model":"test","stream":true}"#)
             .send()
             .await
@@ -351,6 +353,17 @@ mod tests {
         );
         let attempt: (String, i64, i64, i64) = db.query_row("SELECT provider_profile_id, input_tokens, cache_read_tokens, output_tokens FROM llm_attempts", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
         assert_eq!(attempt, ("source:primary".into(), 12, 3, 4));
+        revoke(&admin, issued.id).unwrap();
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth(&issued.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
         drop(db);
         assert!(source_store::delete(&db_path, "primary").unwrap());
         assert!(

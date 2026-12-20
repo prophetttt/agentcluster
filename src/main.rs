@@ -74,27 +74,18 @@ fn configure_api(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let config = match args.as_slice() {
-        [action, kind, upstream, key_file, token_file]
-            if action == "set" && kind == "model-gateway" =>
-        {
+        [action, kind, upstream, key_file] if action == "set" && kind == "model-gateway" => {
             ApiConfig {
                 id: "model-gateway".into(),
                 upstream_base: upstream.clone(),
                 provider_key: std::fs::read_to_string(key_file)?
                     .trim_end_matches(['\r', '\n'])
                     .into(),
-                client_token: std::fs::read_to_string(token_file)?
-                    .trim_end_matches(['\r', '\n'])
-                    .into(),
+                client_token: String::new(),
             }
         }
         _ => return Err(api_config_usage().into()),
     };
-    if config.upstream_base.is_empty()
-        || (config.id == "model-gateway" && config.client_token.is_empty())
-    {
-        return Err("invalid API configuration".into());
-    }
     api_config::save(db_path, &config)?;
     eprintln!("saved API configuration for {}", config.id);
     Ok(())
@@ -105,10 +96,9 @@ fn config_metadata(config: &ApiConfig) -> serde_json::Value {
         "id": config.id,
         "upstreamBase": config.upstream_base,
         "hasProviderKey": !config.provider_key.is_empty(),
-        "hasClientToken": !config.client_token.is_empty(),
     })
 }
 
 fn api_config_usage() -> &'static str {
-    "usage: agentcluster api-config list | get|delete model-gateway | set model-gateway UPSTREAM KEY_FILE TOKEN_FILE"
+    "usage: agentcluster api-config list | get|delete model-gateway | set model-gateway UPSTREAM KEY_FILE"
 }

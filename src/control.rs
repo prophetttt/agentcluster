@@ -48,7 +48,21 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         db_path: path.to_path_buf(),
         token,
     });
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            timer.tick().await;
+            let Some(state) = weak.upgrade() else { break };
+            if let Ok(db) = state.db.lock() {
+                if scheduler::reap(&db).is_err() {
+                    eprintln!("instance cleanup failed")
+                }
+            }
+        }
+    });
     Ok(Router::new()
+        .route("/api/v1/runs", axum::routing::post(start_run))
         .route(
             "/projects",
             get(|| async { axum::response::Html(include_str!("../projects.html")) }),
@@ -102,7 +116,67 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             "/api/v1/agent-blueprints/{id}",
             get(get_blueprint).delete(delete_blueprint),
         )
+        .route(
+            "/api/v1/agent-credentials",
+            axum::routing::post(issue_credential),
+        )
+        .route(
+            "/api/v1/agent-credentials/{id}",
+            axum::routing::delete(revoke_credential),
+        )
         .with_state(state))
+}
+
+use agentcluster::{credentials, scheduler};
+async fn start_run(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+    Json(input): Json<scheduler::Start>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    authorized(&headers, &state, true)?;
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let lease = scheduler::start(&mut db, input).map_err(|e| match e {
+        credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
+        credentials::Failure::Conflict => StatusCode::CONFLICT,
+        credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+    })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(lease)))
+}
+async fn issue_credential(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+    Json(input): Json<credentials::Issue>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    authorized(&headers, &state, true)?;
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let issued = credentials::issue(&mut db, input).map_err(|e| match e {
+        credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
+        credentials::Failure::Conflict => StatusCode::CONFLICT,
+        credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+    })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(issued)))
+}
+async fn revoke_credential(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<i64>,
+) -> Result<StatusCode, StatusCode> {
+    authorized(&headers, &state, true)?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match credentials::revoke(&db, id) {
+        Ok(0) => Err(StatusCode::NOT_FOUND),
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 fn authorized(headers: &HeaderMap, state: &Control, writing: bool) -> Result<(), StatusCode> {
@@ -254,6 +328,7 @@ async fn delete_source(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageFilter {
+    user_id: Option<String>,
     agent_id: Option<String>,
     task_id: Option<String>,
 }
@@ -277,7 +352,11 @@ async fn usage_summary(
     }
     GatewayStore::open(&state.db_path)
         .and_then(|mut store| {
-            Ok(store.usage_summary(filter.agent_id.as_deref(), filter.task_id.as_deref())?)
+            Ok(store.usage_summary(
+                filter.agent_id.as_deref(),
+                filter.task_id.as_deref(),
+                filter.user_id.as_deref(),
+            )?)
         })
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
@@ -389,6 +468,8 @@ async fn delete_asset(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NewBlueprint {
+    #[serde(default)]
+    instance_policy: scheduler::Policy,
     name: String,
     nix_file_name: String,
     nix_source: String,
@@ -403,6 +484,8 @@ struct NewBlueprint {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Blueprint {
+    instance_policy: scheduler::Policy,
+    agent_id: String,
     id: i64,
     name: String,
     nix_file_name: String,
@@ -419,6 +502,9 @@ struct Blueprint {
 fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
     let profile_id: Option<String> = row.get(5)?;
     Ok(Blueprint {
+        agent_id: row.get(12)?,
+        instance_policy: serde_json::from_str(&row.get::<_, String>(11)?)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
         id: row.get(0)?,
         name: row.get(1)?,
         nix_file_name: row.get(2)?,
@@ -433,7 +519,7 @@ fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
     })
 }
 
-const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id, created_at";
+const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id, created_at,instance_policy,agent_key";
 
 async fn list_blueprints(
     State(state): State<Arc<Control>>,
@@ -489,6 +575,9 @@ async fn create_blueprint(
     Json(input): Json<NewBlueprint>,
 ) -> Result<(StatusCode, Json<Blueprint>), StatusCode> {
     authorized(&headers, &state, true)?;
+    if !input.instance_policy.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if input.name.trim().is_empty()
         || input.name.chars().count() > 100
         || input.nix_file_name.len() > 128
@@ -521,8 +610,8 @@ async fn create_blueprint(
         .db
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db.execute("INSERT INTO agent_blueprints (name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![input.name.trim(), input.nix_file_name, input.nix_source, input.stream_loop_engine.trim(), source_id, input.network_mode, input.filesystem_mode, input.filesystem_ref, input.database_asset_id])
+    db.execute("INSERT INTO agent_blueprints (name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id,instance_policy) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,?10)",
+        params![input.name.trim(), input.nix_file_name, input.nix_source, input.stream_loop_engine.trim(), source_id, input.network_mode, input.filesystem_mode, input.filesystem_ref, input.database_asset_id,serde_json::to_string(&input.instance_policy).map_err(|_|StatusCode::BAD_REQUEST)?])
         .map_err(|_| StatusCode::CONFLICT)?;
     let id = db.last_insert_rowid();
     let blueprint = db
@@ -675,6 +764,7 @@ mod tests {
             State(state.clone()),
             headers.clone(),
             Json(NewBlueprint {
+                instance_policy: Default::default(),
                 name: "Research".into(),
                 nix_file_name: "agent.nix".into(),
                 nix_source: "{ pkgs }: { software = [ pkgs.curl ]; }".into(),

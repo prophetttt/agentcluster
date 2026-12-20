@@ -12,6 +12,10 @@
     <div class="field"><label for="blueprint-source">LLM Source</label><select id="blueprint-source"><option value="">暂不绑定</option></select></div>
     <div class="row"><div class="field"><label for="network-mode">网络模式</label><select id="network-mode"><option value="bridge">Bridge</option><option value="host">Host</option></select></div><div class="field"><label for="filesystem-mode">文件系统访问</label><select id="filesystem-mode"><option value="isolated">独立工作目录</option><option value="read-only">已登记目录 · 只读</option><option value="read-write">已登记目录 · 读写</option></select></div></div>
     <div class="field"><label for="filesystem-ref">目录引用（只读/读写模式必填）</label><input id="filesystem-ref" maxlength="64" pattern="[A-Za-z0-9._-]*" placeholder="projects"></div>
+    <div class="field"><label for="policy">实例分配</label><select id="policy"><option value="per-user">每用户一个实例</option><option value="per-task">每任务一个实例</option><option value="shared">多用户共享（仅无状态任务）</option></select></div>
+    <div class="row"><label>实例上限<input id="max-instances" type="number" min="1" value="20" required></label><label>每实例并发上限<input id="max-tasks" type="number" min="1" value="3" required></label></div>
+    <label>空闲回收时间（秒）<input id="idle" type="number" min="0" value="600" required></label>
+    <label><input id="reap" type="checkbox" checked>空闲后回收调度实例</label>
     <div class="field"><label for="blueprint-asset">数据库资产</label><select id="blueprint-asset"><option value="">不绑定</option></select></div>
     <div class="notice-box">这些选择保存为配置意图。当前尚无执行导入脚本、创建容器或授予目录与数据库权限的 driver。</div>
     <button class="button" type="submit">保存 Agent 草稿</button>
