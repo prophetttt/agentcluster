@@ -2,6 +2,8 @@
 
 Rust 控制面与独立 LLM 流式网关。配置和用量保存在 SQLite；Agent Nix 定义可导入数据库。在 NixOS 宿主上，首次 Run 会构建系统并启动容器。
 
+后续开发见[多用户网络、实例调度与任务执行路线图](docs/agent-runtime-roadmap.md)，包含当前调用链、方案 B、数据库改造和 NixOS 验收步骤。
+
 ## 运行
 
 设置 `AGENTCLUSTER_DB` 可指定 SQLite 文件，默认 `./agentcluster.sqlite3`。控制面需要管理员令牌：
@@ -20,7 +22,7 @@ AGENTCLUSTER_ADMIN_TOKEN=your-token cargo run -- control --host 127.0.0.1 --port
 
 升级时先停止旧网关。迁移 0005 会清空旧共享令牌；迁移 0008 会撤销没有真实容器支撑的旧调度 Run 凭证。每个实例需要重新签发凭证。
 
-在 /agent-import 保存绑定了 Source 的定义。默认按用户分配，每个定义最多 20 个实例，每实例并发 3 个任务，空闲 600 秒回收。也可按任务分配或显式共享。回收每 15 秒检查一次，分配前也检查。关闭回收将长期占用名额。
+在 /agent-import 保存绑定了 Source 的定义。当前默认按用户分配，每个定义最多 20 个实例，每实例允许 3 个活动 Run，空闲 600 秒回收。也可按任务分配。跨用户共享实例已禁用。回收每 15 秒检查一次，分配前也检查。关闭回收将长期占用名额。
 
 可信调度方从已认证用户会话取得 userId，以管理员 Bearer 令牌向控制面 POST `/api/v1/runs`。不要把管理员凭证交给终端用户。请求示例可保存为 scope.json。
 

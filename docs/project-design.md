@@ -1,5 +1,7 @@
 # Agentcluster 项目设计草案
 
+> 本文保留早期单用户设计。多用户部署、网络隔离与实例并发规则以 [ADR 0007](adr/0007-user-networks-and-scale-out.md) 为准。当前实现与后续工作见[执行路线图](agent-runtime-roadmap.md)。
+
 状态：根据设计访谈与[共享资源生命周期设计](../agent-cluster-shared-resource-design.md)整理的目标方案，尚未实施。已确认范围见 [访谈记录](design-interview.md)，术语见 [GLOSSARY](../GLOSSARY.md)，取舍见 [ADR](adr/)。角色定义及 LLM stream loop 由使用者维护，执行程序选择使用者定制的 Codex fork；具体集成能力仍需验证。
 
 ## 产品与首版范围
