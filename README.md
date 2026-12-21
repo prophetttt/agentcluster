@@ -56,4 +56,4 @@ nix flake check path:.
 
 Nix 检查需安装 Nix；真实供应商请求和目标宿主机的网络、容器运行还需单独验收。
 
-在配置好 bridge、NixOS 容器支持及上述控制面环境变量的独立开发数据库上，可运行 `bash tests/nixos_instance_smoke.sh`。它经 HTTP 导入测试包、启动容器并检查 systemd 状态，随后撤销 Run 凭证。该测试会向数据库写入一个 Source 和 Agent 定义。
+在配置好 bridge、NixOS 容器支持及上述控制面环境变量的独立开发数据库上，可运行 `bash tests/nixos_instance_smoke.sh`。它经 HTTP 导入测试包、启动容器并检查 systemd 状态，随后撤销 Run 凭证。该测试会向数据库写入一个 Source 和 Agent 定义。控制面使用自定义数据库路径时，运行脚本也要设置相同的 `AGENTCLUSTER_DB`；Run 失败时，脚本会尝试从该数据库打印实例错误，若数据库仅 root 可读则给出查询命令。
