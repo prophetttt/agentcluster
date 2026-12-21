@@ -28,11 +28,11 @@ AGENTCLUSTER_ADMIN_TOKEN=your-token cargo run -- control --host 127.0.0.1 --port
 {"blueprintId":1,"userId":"alice","taskId":"task-1","ttlSeconds":900}
 ```
 
-有效期为 1 至 3600 秒。首次请求先构建并启动容器，成功后才返回 agentId、instanceId、containerName、runId、凭证 id、expiresAt 和一次性 token。构建或启动失败返回 503，数据库记录为 failed，不签发凭证。重复活动任务、容量不足或未绑定可用 Source 返回 409。使用 DELETE `/api/v1/agent-credentials/{id}` 结束授权并释放并发名额，已开始的流可继续。重试会获得新的 Run。用量接口支持 userId 筛选。
+有效期为 1 至 3600 秒。首次请求先构建并启动容器，成功后才返回 agentId、instanceId、containerName、runId、凭证 id 和 expiresAt；响应不含网关 token。控制面把一次性 token 交付到容器内 `/run/agentcluster/runs/<runId>.token`，数据库只保存哈希及交付状态。交付成功后凭证才可用于网关认证。构建、启动或交付失败返回 503，凭证不生效。重复活动任务、容量不足或未绑定可用 Source 返回 409。使用 DELETE `/api/v1/agent-credentials/{id}` 结束授权并释放并发名额，已开始的流可继续；过期或撤销的 token 文件由控制面定期清理。重试会获得新的 Run。用量接口支持 userId 筛选。
 
-宿主需启用 NixOS 的 `boot.enableContainers`，提供 `AGENTCLUSTER_BRIDGE`、绝对路径的 `AGENTCLUSTER_INSTANCE_ROOT` 和指向不可变 `/nix/store` flake 源码的 `AGENTCLUSTER_FLAKE_REF`。控制进程需要 `nix`、`nixos-container`、`systemctl` 命令及创建容器的宿主权限。当前驱动仅支持 bridge、普通环境变量、tmpfs 与 CPU、内存、进程数限制；挂载、密钥和数据库绑定会在启动时拒绝。构建结果由 Nix store 缓存，同一声明与设置可复用；当前请求会等待构建和启动完成。容器内的 Agent 任务循环尚未接入。
+宿主需启用 NixOS 的 `boot.enableContainers`，提供 `AGENTCLUSTER_BRIDGE`、绝对路径的 `AGENTCLUSTER_INSTANCE_ROOT` 和指向不可变 `/nix/store` flake 源码的 `AGENTCLUSTER_FLAKE_REF`。控制进程需要 `nix`、`nixos-container`、`machinectl`、`systemctl` 命令及创建容器的宿主权限。当前驱动仅支持 bridge、普通环境变量、tmpfs 与 CPU、内存、进程数限制；挂载、密钥和数据库绑定会在启动时拒绝。构建结果由 Nix store 缓存，同一声明与设置可复用；当前请求会等待构建和启动完成。容器内的 Agent 任务循环尚未接入，因此当前只完成凭证文件交付，尚无进程使用它。
 
-运行时读取文件内容，以 `Authorization: Bearer <token>` 请求 `http://127.0.0.1:8787/providers/openai/v1/chat/completions`。网关自动填充 Agent、实例、Source、Task 和 Run。对应的 X-* 请求头可省略，冲突返回 403，凭证无效或过期返回 401。X-Client-Request-ID 仍由调用方提供。
+后续接入的任务循环需读取容器内的凭证文件，以 `Authorization: Bearer <token>` 请求容器可达的模型网关地址。网关自动填充 Agent、实例、Source、Task 和 Run。对应的 X-* 请求头可省略，冲突返回 403，凭证无效或过期返回 401。X-Client-Request-ID 仍由调用方提供。凭证文件由同一实例内的 `agent` 账号读取，因此实例策略当前只允许按用户或按任务隔离。
 
 `/sources` 的用量概览调用 `GET /api/v1/usage/summary`。请求与尝试记录写入 SQLite，供以后按 Agent、Task 和 Run 统计。
 

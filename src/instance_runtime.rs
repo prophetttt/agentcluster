@@ -1,6 +1,8 @@
 use crate::blueprint::{Package, Settings};
 use ring::digest::{SHA256, digest};
-use std::{error::Error, fs, path::PathBuf, process::Command};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::{error::Error, fs, io::Write, path::PathBuf, process::Command};
 
 type RuntimeError = Box<dyn Error + Send + Sync>;
 
@@ -206,4 +208,85 @@ pub fn destroy(name: &str) -> Result<(), RuntimeError> {
 pub fn is_active(name: &str) -> bool {
     let unit = format!("container@{name}.service");
     command("systemctl", &["is-active", "--quiet", &unit]).is_ok()
+}
+
+fn run_token_path(run_id: &str) -> Result<String, RuntimeError> {
+    if run_id.len() != 32 || !run_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid run id".into());
+    }
+    Ok(format!("/run/agentcluster/runs/{run_id}.token"))
+}
+
+pub fn deliver_run_token(name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError> {
+    if !cfg!(target_os = "linux") {
+        return Err("credential delivery requires Linux".into());
+    }
+    let guest_path = run_token_path(run_id)?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid gateway token".into());
+    }
+    command(
+        "nixos-container",
+        &[
+            "run",
+            name,
+            "--",
+            "install",
+            "-d",
+            "-m",
+            "0711",
+            "-o",
+            "root",
+            "-g",
+            "root",
+            "/run/agentcluster/runs",
+        ],
+    )?;
+    let staging = PathBuf::from("/run/agentcluster/credential-staging");
+    fs::create_dir_all(&staging)?;
+    #[cfg(unix)]
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+    let host_path = staging.join(format!("{name}-{run_id}"));
+    let mut file = fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    file.mode(0o600);
+    let mut file = file.open(&host_path)?;
+    let copied = (|| {
+        file.write_all(token.as_bytes())?;
+        drop(file);
+        command(
+            "machinectl",
+            &[
+                "copy-to",
+                name,
+                host_path.to_str().ok_or("invalid staging path")?,
+                &guest_path,
+            ],
+        )
+    })();
+    let _ = fs::remove_file(&host_path);
+    if let Err(error) = copied {
+        let _ = remove_run_token(name, run_id);
+        return Err(error);
+    }
+    let configured = command(
+        "nixos-container",
+        &["run", name, "--", "chmod", "0600", &guest_path],
+    )
+    .and_then(|_| {
+        command(
+            "nixos-container",
+            &["run", name, "--", "chown", "agent:agent", &guest_path],
+        )
+    });
+    if configured.is_err() {
+        let _ = remove_run_token(name, run_id);
+    }
+    configured.map(|_| ())
+}
+
+pub fn remove_run_token(name: &str, run_id: &str) -> Result<(), RuntimeError> {
+    let path = run_token_path(run_id)?;
+    command("nixos-container", &["run", name, "--", "rm", "-f", &path]).map(|_| ())
 }

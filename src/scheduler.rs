@@ -33,7 +33,9 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn valid(&self) -> bool {
-        self.max_instances > 0 && self.max_concurrent_tasks > 0
+        self.max_instances > 0
+            && self.max_concurrent_tasks > 0
+            && !matches!(self.mode, Mode::Shared)
     }
 }
 
@@ -89,6 +91,9 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
         return Err(Failure::Conflict);
     }
     let policy: Policy = serde_json::from_str(&policy).map_err(|_| Failure::Storage)?;
+    if !policy.valid() {
+        return Err(Failure::Conflict);
+    }
     let pool = match policy.mode {
         Mode::PerUser => format!("user:{}", input.user_id),
         Mode::PerTask => format!("task:{}:{}", input.user_id, input.task_id),
@@ -160,6 +165,14 @@ pub fn recover_preparing(db: &Connection) -> rusqlite::Result<Vec<String>> {
     Ok(names)
 }
 
+pub fn recover_undelivered(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE agent_credentials SET revoked_at=coalesce(revoked_at,unixepoch()) WHERE user_id IS NOT NULL AND delivered_at IS NULL AND revoked_at IS NULL",
+        [],
+    )?;
+    Ok(())
+}
+
 pub fn failed(db: &Connection, id: &str, message: &str) -> rusqlite::Result<()> {
     db.execute("UPDATE agent_instances SET state='failed',failure=?2,retired_at=unixepoch() WHERE id=?1 AND state='preparing'",params![id,message])?;
     Ok(())
@@ -187,6 +200,34 @@ pub fn stopped(db: &Connection, id: &str) -> rusqlite::Result<()> {
 pub fn abandon(db: &Connection, id: &str) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE agent_instances SET retired_at=unixepoch() WHERE id=?1 AND state='running'",
+        [id],
+    )?;
+    Ok(())
+}
+
+pub fn delivered(db: &Connection, credential_id: i64) -> rusqlite::Result<()> {
+    let changed = db.execute(
+        "UPDATE agent_credentials SET delivered_at=unixepoch() WHERE id=?1 AND user_id IS NOT NULL AND revoked_at IS NULL AND expires_at>unixepoch() AND EXISTS (SELECT 1 FROM agent_instances i WHERE i.id=agent_credentials.instance_id AND i.state='running')",
+        [credential_id],
+    )?;
+    if changed != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+pub fn credentials_to_remove(db: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    let mut query = db.prepare(
+        "SELECT c.id,i.container_name,c.run_id FROM agent_credentials c JOIN agent_instances i ON i.id=c.instance_id WHERE c.user_id IS NOT NULL AND c.file_removed_at IS NULL AND (c.revoked_at IS NOT NULL OR c.expires_at<=unixepoch()) AND i.state='running' AND i.container_name IS NOT NULL AND c.run_id IS NOT NULL",
+    )?;
+    query
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
+}
+
+pub fn credential_file_removed(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE agent_credentials SET file_removed_at=coalesce(file_removed_at,unixepoch()) WHERE id=?1",
         [id],
     )?;
     Ok(())
@@ -225,6 +266,9 @@ pub fn start(db: &mut Connection, input: Start) -> Result<Lease, Failure> {
         .and_then(|s| s.strip_prefix("source:"))
         .ok_or(Failure::Conflict)?;
     let policy: Policy = serde_json::from_str(&json).map_err(|_| Failure::Storage)?;
+    if !policy.valid() {
+        return Err(Failure::Conflict);
+    }
     let pool = match policy.mode {
         Mode::PerUser => format!("user:{}", input.user_id),
         Mode::PerTask => format!("task:{}:{}", input.user_id, input.task_id),
@@ -281,7 +325,7 @@ mod tests {
     #[test]
     fn migration_revokes_runs_without_real_containers() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE agent_blueprints(id INTEGER PRIMARY KEY); CREATE TABLE agent_instances(id TEXT PRIMARY KEY,agent_id TEXT,pool_key TEXT,idle_seconds INTEGER,retired_at INTEGER); CREATE TABLE agent_credentials(id INTEGER PRIMARY KEY,user_id TEXT,revoked_at INTEGER);
+        db.execute_batch("CREATE TABLE agent_blueprints(id INTEGER PRIMARY KEY); CREATE TABLE agent_instances(id TEXT PRIMARY KEY,agent_id TEXT,pool_key TEXT,idle_seconds INTEGER,retired_at INTEGER); CREATE TABLE agent_credentials(id INTEGER PRIMARY KEY,user_id TEXT,revoked_at INTEGER,expires_at INTEGER);
             INSERT INTO agent_credentials(id,user_id) VALUES (1,'alice'),(2,NULL);").unwrap();
         db.execute_batch(include_str!("../migrations/0008_instance_lifecycle.sql"))
             .unwrap();
@@ -301,6 +345,26 @@ mod tests {
             .unwrap();
         assert!(scheduled.is_some());
         assert!(direct.is_none());
+        db.execute_batch(include_str!("../migrations/0010_credential_delivery.sql"))
+            .unwrap();
+        let delivered: Option<i64> = db
+            .query_row(
+                "SELECT delivered_at FROM agent_credentials WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(delivered.is_none());
+    }
+    #[test]
+    fn shared_instances_cannot_deliver_isolated_run_tokens() {
+        assert!(
+            !Policy {
+                mode: Mode::Shared,
+                ..Policy::default()
+            }
+            .valid()
+        );
     }
     #[test]
     fn isolation_capacity_and_recycling() {
@@ -339,9 +403,22 @@ mod tests {
                 )
                 .unwrap();
             }
-            start(db, input).unwrap()
+            let lease = start(db, input).unwrap();
+            assert!(
+                credentials::authenticate(&path, &lease.credential.token)
+                    .unwrap()
+                    .is_none()
+            );
+            delivered(db, lease.credential.id).unwrap();
+            assert!(
+                credentials::authenticate(&path, &lease.credential.token)
+                    .unwrap()
+                    .is_some()
+            );
+            lease
         };
         let a = launch(&mut db, "alice", "1");
+        assert!(serde_json::to_value(&a).unwrap().get("token").is_none());
         let b = launch(&mut db, "alice", "2");
         assert_eq!(a.instance_id, b.instance_id);
         assert_ne!(a.run_id, b.run_id);
@@ -384,7 +461,35 @@ mod tests {
         let summary = store.usage_summary(None, Some("1"), Some("alice")).unwrap();
         assert_eq!((summary.request_count, summary.attempt_count), (1, 1));
         drop(store);
+        let pending = start(&mut db, req("bob", "pending")).unwrap();
+        recover_undelivered(&db).unwrap();
+        assert!(
+            credentials::authenticate(&path, &pending.credential.token)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            credentials_to_remove(&db)
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| *id == pending.credential.id)
+        );
         credentials::revoke(&db, a.credential.id).unwrap();
+        assert!(
+            credentials_to_remove(&db)
+                .unwrap()
+                .iter()
+                .any(|(id, name, run)| *id == a.credential.id
+                    && name == &a.container_name
+                    && run == &a.run_id)
+        );
+        credential_file_removed(&db, a.credential.id).unwrap();
+        assert!(
+            credentials_to_remove(&db)
+                .unwrap()
+                .iter()
+                .all(|(id, _, _)| *id != a.credential.id)
+        );
         assert_eq!(reap(&db).unwrap(), 0);
         assert!(start(&mut db, req("alice", "2")).is_err());
         credentials::revoke(&db, b.credential.id).unwrap();

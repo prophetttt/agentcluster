@@ -246,6 +246,10 @@ impl GatewayStore {
                 include_str!("../migrations/0008_instance_lifecycle.sql"),
             ),
             ("0009_assets", include_str!("../migrations/0009_assets.sql")),
+            (
+                "0010_credential_delivery",
+                include_str!("../migrations/0010_credential_delivery.sql"),
+            ),
         ] {
             if !applied.iter().any(|row| row.version == version) {
                 db.transaction::<(), diesel::result::Error, _>(|db| {

@@ -20,6 +20,7 @@ pub struct Issue {
 #[serde(rename_all = "camelCase")]
 pub struct Issued {
     pub id: i64,
+    #[serde(skip_serializing)]
     pub token: String,
     pub expires_at: i64,
 }
@@ -109,7 +110,7 @@ pub fn authenticate(path: &std::path::Path, token: &str) -> rusqlite::Result<Opt
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.query_row("UPDATE agent_credentials SET last_used_at=unixepoch()
         WHERE token_hash=?1 AND revoked_at IS NULL AND expires_at>unixepoch()
-        AND instance_id IN (SELECT i.id FROM agent_instances i JOIN gateway_agents a ON i.agent_id=a.id WHERE a.disabled_at IS NULL AND (agent_credentials.user_id IS NULL OR i.state='running'))
+        AND instance_id IN (SELECT i.id FROM agent_instances i JOIN gateway_agents a ON i.agent_id=a.id WHERE a.disabled_at IS NULL AND (agent_credentials.user_id IS NULL OR (i.state='running' AND agent_credentials.delivered_at IS NOT NULL)))
         RETURNING (SELECT agent_id FROM agent_instances WHERE id=agent_credentials.instance_id),instance_id,substr(profile_id,8),task_id,run_id,user_id",
         [digest(&SHA256,token.as_bytes()).as_ref()],|r|Ok(Identity{user:r.get(5)?,agent:r.get(0)?,instance:r.get(1)?,source:r.get(2)?,task:r.get(3)?,run:r.get(4)?})).optional()
 }

@@ -55,6 +55,7 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             .db
             .lock()
             .map_err(|_| "control database lock poisoned")?;
+        scheduler::recover_undelivered(&db)?;
         scheduler::recover_preparing(&db)?
     };
     let weak = Arc::downgrade(&state);
@@ -66,6 +67,22 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         loop {
             timer.tick().await;
             let Some(state) = weak.upgrade() else { break };
+            let expired = if let Ok(db) = state.db.lock() {
+                scheduler::credentials_to_remove(&db).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for (credential_id, name, run_id) in expired {
+                let removed = tokio::task::spawn_blocking(move || {
+                    instance_runtime::remove_run_token(&name, &run_id)
+                })
+                .await;
+                if matches!(removed, Ok(Ok(()))) {
+                    if let Ok(db) = state.db.lock() {
+                        let _ = scheduler::credential_file_removed(&db, credential_id);
+                    }
+                }
+            }
             let retired = if let Ok(db) = state.db.lock() {
                 if scheduler::reap(&db).is_err() {
                     eprintln!("instance cleanup failed");
@@ -111,10 +128,6 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             get(get_blueprint)
                 .delete(delete_blueprint)
                 .put(update_settings),
-        )
-        .route(
-            "/api/v1/agent-credentials",
-            axum::routing::post(issue_credential),
         )
         .route(
             "/api/v1/agent-credentials/{id}",
@@ -189,16 +202,66 @@ async fn start_run(
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     }
-    let mut db = state
+    let lease = {
+        let mut db = state
+            .db
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        scheduler::start(&mut db, input).map_err(|e| match e {
+            credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
+            credentials::Failure::Conflict => StatusCode::CONFLICT,
+            credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+        })?
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = deliver_credential(state, lease).await;
+        let _ = send.send(result);
+    });
+    let lease = receive
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(lease)))
+}
+
+async fn deliver_credential(
+    state: Arc<Control>,
+    mut lease: scheduler::Lease,
+) -> Result<scheduler::Lease, StatusCode> {
+    let credential_id = lease.credential.id;
+    let name = lease.container_name.clone();
+    let run_id = lease.run_id.clone();
+    let token = std::mem::take(&mut lease.credential.token);
+    let delivered = tokio::task::spawn_blocking(move || {
+        instance_runtime::deliver_run_token(&name, &run_id, &token)
+    })
+    .await;
+    if !matches!(delivered, Ok(Ok(()))) {
+        if let Ok(db) = state.db.lock() {
+            let _ = credentials::revoke(&db, credential_id);
+        }
+        eprintln!("gateway credential delivery failed for {credential_id}: {delivered:?}");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let marked = state
         .db
         .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let lease = scheduler::start(&mut db, input).map_err(|e| match e {
-        credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
-        credentials::Failure::Conflict => StatusCode::CONFLICT,
-        credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
-    })?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(lease)))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .and_then(|db| {
+            scheduler::delivered(&db, credential_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        });
+    if marked.is_err() {
+        if let Ok(db) = state.db.lock() {
+            let _ = credentials::revoke(&db, credential_id);
+        }
+        let name = lease.container_name.clone();
+        let run_id = lease.run_id.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || instance_runtime::remove_run_token(&name, &run_id))
+                .await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok(lease)
 }
 
 async fn provision_instance(
@@ -249,23 +312,6 @@ async fn provision_instance(
             Err(StatusCode::SERVICE_UNAVAILABLE)
         }
     }
-}
-async fn issue_credential(
-    State(state): State<Arc<Control>>,
-    headers: HeaderMap,
-    Json(input): Json<credentials::Issue>,
-) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    authorized(&headers, &state, true)?;
-    let mut db = state
-        .db
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let issued = credentials::issue(&mut db, input).map_err(|e| match e {
-        credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
-        credentials::Failure::Conflict => StatusCode::CONFLICT,
-        credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
-    })?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(issued)))
 }
 async fn revoke_credential(
     State(state): State<Arc<Control>>,
