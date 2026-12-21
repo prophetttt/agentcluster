@@ -17,6 +17,8 @@
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ];
         };
         cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.sqlite ];
         # HTTP integration tests use only loopback, including in Nix's sandbox.
         doCheck = true;
       };
@@ -28,7 +30,7 @@
     });
     devShells = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in {
       default = pkgs.mkShell {
-        packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.curl pkgs.git pkgs.python3 ];
+        packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.curl pkgs.git pkgs.python3 pkgs.sqlite ];
       };
     });
     checks = eachSystem (system: let
