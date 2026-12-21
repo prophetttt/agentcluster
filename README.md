@@ -10,7 +10,7 @@ Rust 控制面与独立 LLM 流式网关。配置和用量保存在 SQLite；Age
 AGENTCLUSTER_ADMIN_TOKEN=your-token cargo run -- control --host 127.0.0.1 --port 8080
 ```
 
-访问 `/projects`、`/sources` 和 `/agent-import`。前端资源嵌入 Rust 二进制。导入页可保存 Nix 内容、stream loop engine 引用、LLM Source、bridge/host 网络模式、文件系统访问模式和数据库资产引用。保存草稿不会构建 Nix、启动 Agent 或授予资源访问。
+访问 `/projects`、`/sources` 和 `/agent-import`。前端资源嵌入 Rust 二进制。导入页支持单文件、文本目录、独立 Agent 包及固定提交的 GitHub 包。Rust 静态解析声明，管理员可以预览并覆盖部署参数。保存不会构建 Nix、启动容器或授予资源访问。
 
 控制面和模型网关共用同一 SQLite 文件。在 `/sources` 创建 Source 后运行 `cargo run --bin model_gateway`。需要默认上游时可运行 `cargo run -- api-config set model-gateway https://api.openai.com/v1 /path/to/provider-key.txt`。
 
@@ -36,7 +36,13 @@ AGENTCLUSTER_ADMIN_TOKEN=your-token cargo run -- control --host 127.0.0.1 --port
 
 ## Nix 包
 
-`lib.mkAgent` 将 skill、软件、提示词和版本打成可检查的 Nix 包；`douyin-agent` 是示例。该包目前只提供 manifest 与软件闭包，不包含可运行的 Agent runtime。导入草稿与容器驱动之间的连接、工具执行循环、动态实例管理仍待实现。本项目目前不导出旧静态 NixOS 容器模块。
+[Agent v1 格式与分发说明](docs/distribution.md) 包含字段、资源绑定和 NixOS 配置示例。独立包可直接从专用目录生成。
+
+```sh
+cargo run --locked -- pack agents/douyin > douyin.agent.json
+```
+
+在 `/agent-import` 导入该文件，或选择整个 `agents/douyin` 目录。示例声明了 Codex 引擎、curl、jq 和一个 Skill。Nix 侧由 `lib.mkAgent` 生成软件闭包，`lib.mkAgentContainer` 提供宿主侧的容器配置。动态容器驱动以及 Codex 到网关的协议适配尚未实现。
 
 ## 验证
 

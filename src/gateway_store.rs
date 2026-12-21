@@ -237,6 +237,10 @@ impl GatewayStore {
                 "0006_run_scheduling",
                 include_str!("../migrations/0006_run_scheduling.sql"),
             ),
+            (
+                "0007_agent_packages",
+                include_str!("../migrations/0007_agent_packages.sql"),
+            ),
         ] {
             if !applied.iter().any(|row| row.version == version) {
                 db.transaction::<(), diesel::result::Error, _>(|db| {

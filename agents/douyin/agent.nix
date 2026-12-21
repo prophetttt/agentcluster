@@ -1,13 +1,68 @@
-# Portable Agent definition. Runtime secrets and host network live elsewhere.
-{ pkgs }:
+{ pkgs, ... }:
 {
-  name = "douyin-agent";
-  version = "0.1.0";
-  systemPrompt = ''
-    你是抖音数据采集与分析助手。根据用户的数据范围制定采集计划，
-    优先使用用户授权的抖音开放平台接口，并明确区分已获得的数据与计划。
-    当前运行时未实现工具执行；没有实际工具结果时不得声称已完成采集。
-  '';
-  skills = [ { name = "douyin-data"; path = ./skills/SKILL.md; } ];
-  software = [ pkgs.curl pkgs.jq ];
+  schemaVersion = 1;
+  metadata = {
+    name = "douyin-agent";
+    displayName = "抖音数据分析";
+    version = "1.0.0";
+    description = "分析用户授权的抖音数据";
+  };
+  engine = {
+    type = "codex";
+    package = pkgs.codex;
+    executable = "codex";
+    args = [ "exec" ];
+    instructions = ./AGENTS.md;
+  };
+  skills = [
+    {
+      name = "douyin-data";
+      source = ./skills;
+    }
+  ];
+  software = with pkgs; [
+    curl
+    jq
+  ];
+  llm = {
+    mode = "gateway";
+  };
+  network = {
+    mode = "bridge";
+    internet = true;
+  };
+  filesystem = {
+    rootReadOnly = true;
+    home = {
+      persistent = true;
+    };
+    workspace = {
+      path = "/workspace";
+      persistent = true;
+    };
+    mounts = [ ];
+    tmpfs = [
+      {
+        target = "/tmp";
+        size = "128MiB";
+      }
+    ];
+  };
+  environment = {
+    TZ = "Asia/Shanghai";
+  };
+  secrets = { };
+  databases = [ ];
+  instancePolicy = {
+    mode = "per-user";
+    maxInstances = 20;
+    maxConcurrentTasks = 3;
+    idleTimeoutSeconds = 300;
+    destroyOnIdle = true;
+  };
+  resources = {
+    cpu = 1;
+    memory = "512MiB";
+    pids = 128;
+  };
 }

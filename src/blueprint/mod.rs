@@ -1,0 +1,370 @@
+mod nix;
+mod pack;
+pub use pack::pack;
+
+use agentcluster::{scheduler::Policy, source_store::valid_id};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+
+pub type Files = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub files: Files,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    pub llm: Llm,
+    pub network: Network,
+    pub filesystem: Filesystem,
+    pub environment: BTreeMap<String, String>,
+    pub secrets: BTreeMap<String, Secret>,
+    pub databases: Vec<Database>,
+    pub resources: Resources,
+    pub instance_policy: Policy,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Llm {
+    mode: String,
+    pub source_ref: Option<String>,
+    model: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    pub mode: String,
+    internet: bool,
+    dns: Vec<std::net::IpAddr>,
+    ports: Vec<Port>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Port {
+    container: u16,
+    protocol: String,
+    host: Value,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Filesystem {
+    root_read_only: bool,
+    home: Volume,
+    workspace: Workspace,
+    pub mounts: Vec<Mount>,
+    tmpfs: Vec<Tmpfs>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Volume {
+    persistent: bool,
+    quota: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    path: String,
+    persistent: bool,
+    quota: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Mount {
+    pub source_ref: String,
+    target: String,
+    pub mode: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tmpfs {
+    target: String,
+    size: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Secret {
+    secret_ref: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Database {
+    pub asset_ref: String,
+    access: String,
+    env: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    cpu: f64,
+    memory: String,
+    pids: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Build {
+    schema_version: u32,
+    pub metadata: Metadata,
+    pub engine: Engine,
+    #[serde(default)]
+    skills: Vec<Skill>,
+    #[serde(default)]
+    software: Vec<String>,
+    #[serde(default)]
+    lifecycle: BTreeMap<String, String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Metadata {
+    pub name: String,
+    version: String,
+    display_name: Option<String>,
+    description: Option<String>,
+    author: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Engine {
+    r#type: String,
+    package: String,
+    pub executable: String,
+    #[serde(default)]
+    args: Vec<String>,
+    instructions: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Skill {
+    name: String,
+    source: String,
+}
+
+#[derive(Serialize)]
+pub struct Preview {
+    pub build: Build,
+    pub settings: Settings,
+}
+
+fn relative(path: &str) -> bool {
+    !path.contains(['\\', '\0'])
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+fn size(s: &str) -> bool {
+    ["KiB", "MiB", "GiB"].iter().any(|unit| {
+        s.strip_suffix(unit)
+            .is_some_and(|n| !n.starts_with('0') && n.parse::<u32>().is_ok_and(|n| n > 0))
+    })
+}
+fn allowed_env(key: &str) -> bool {
+    !key.starts_with("AGENTCLUSTER_")
+        && !matches!(
+            key,
+            "HOME"
+                | "CODEX_HOME"
+                | "PATH"
+                | "GATEWAY_TOKEN_FILE"
+                | "AGENT_INSTANCE_ID"
+                | "AGENT_RUN_ID"
+        )
+        && key.as_bytes().first().is_some_and(|b| !b.is_ascii_digit())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.llm.mode != "gateway"
+            || self.llm.source_ref.as_deref().is_some_and(|s| !valid_id(s))
+        {
+            return Err("LLM Source 无效".into());
+        }
+        if !self.instance_policy.valid()
+            || !self.resources.cpu.is_finite()
+            || self.resources.cpu <= 0.0
+            || !size(&self.resources.memory)
+            || self.resources.pids == 0
+        {
+            return Err("检查实例策略和资源上限，内存示例为 512MiB".into());
+        }
+        let net = &self.network;
+        if !matches!(net.mode.as_str(), "host" | "bridge" | "none")
+            || (net.mode == "none" && (net.internet || !net.dns.is_empty()))
+            || (net.mode != "bridge" && !net.ports.is_empty())
+            || net.ports.iter().any(|p| {
+                p.container == 0
+                    || !matches!(p.protocol.as_str(), "tcp" | "udp")
+                    || (p.host != "auto"
+                        && !p.host.as_u64().is_some_and(|v| (1..=65535).contains(&v)))
+            })
+        {
+            return Err("网络配置冲突。仅 bridge 支持端口映射，none 需关闭外网和 DNS".into());
+        }
+        let fs = &self.filesystem;
+        if fs.workspace.path != "/workspace"
+            || [&fs.workspace.quota, &fs.home.quota]
+                .into_iter()
+                .flatten()
+                .any(|q| !size(q))
+        {
+            return Err("工作目录应为 /workspace，请检查配额单位".into());
+        }
+        let mut targets = HashSet::new();
+        for m in &fs.mounts {
+            if !valid_id(&m.source_ref)
+                || !matches!(m.mode.as_str(), "ro" | "rw")
+                || !m
+                    .target
+                    .strip_prefix("/mnt/")
+                    .is_some_and(|p| relative(p) && p.split('/').all(valid_id))
+                || !targets.insert(&m.target)
+            {
+                return Err("挂载需要唯一的 /mnt/ 子路径、资产引用和 ro/rw 模式".into());
+            }
+        }
+        for t in &fs.tmpfs {
+            if !(t.target == "/tmp" || t.target.strip_prefix("/tmp/").is_some_and(relative))
+                || !size(&t.size)
+                || !targets.insert(&t.target)
+            {
+                return Err("tmpfs 需要 /tmp 下的唯一路径和有效容量".into());
+            }
+        }
+        let mut keys = HashSet::new();
+        for key in self
+            .environment
+            .keys()
+            .chain(self.secrets.keys())
+            .chain(self.databases.iter().map(|d| &d.env))
+        {
+            if !allowed_env(key) || !keys.insert(key) {
+                return Err(format!("环境变量保留、重复或无效：{key}"));
+            }
+        }
+        if self
+            .environment
+            .values()
+            .any(|v| v.contains(['\0', '\n', '\r']))
+            || self.secrets.values().any(|s| !valid_id(&s.secret_ref))
+            || self.databases.iter().any(|d| {
+                !valid_id(&d.asset_ref) || !matches!(d.access.as_str(), "read-only" | "read-write")
+            })
+        {
+            return Err("检查环境变量、密钥和数据库引用".into());
+        }
+        Ok(())
+    }
+}
+
+fn defaults(value: &mut Value, fallback: Value) {
+    if let (Some(map), Value::Object(fields)) = (value.as_object_mut(), fallback) {
+        for (key, v) in fields {
+            if let Some(current) = map.get_mut(&key) {
+                defaults(current, v)
+            } else {
+                map.insert(key, v);
+            }
+        }
+    }
+}
+
+impl Package {
+    pub fn preview(&self) -> Result<Preview, String> {
+        let source = self
+            .files
+            .get("agent.nix")
+            .ok_or("包根目录缺少 agent.nix")?;
+        if self.files.len() > 128
+            || source.len() > 256 * 1024
+            || self.files.iter().any(|(path, text)| {
+                !relative(path)
+                    || path.len() > 256
+                    || text.contains('\0')
+                    || path.ends_with(".env")
+                    || path.ends_with(".agent.json")
+                    || path.ends_with(".settings.json")
+            })
+            || self.files.values().map(String::len).sum::<usize>() > 1024 * 1024
+        {
+            return Err(
+                "包路径或内容无效。最多 128 个文本文件，共 1 MiB，agent.nix 上限 256 KiB".into(),
+            );
+        }
+        let mut spec = nix::parse(source)?;
+        let fields = spec.as_object_mut().ok_or("Agent 定义必须为属性集")?;
+        let mut runtime = json!({
+            "llm":{"mode":"gateway"},"network":{"mode":"bridge","internet":true,"ports":[],"dns":[]},
+            "filesystem":{"rootReadOnly":true,"home":{"persistent":true},"workspace":{"path":"/workspace","persistent":true},"mounts":[],"tmpfs":[]},
+            "resources":{"cpu":1,"memory":"512MiB","pids":128},"instancePolicy":{},
+            "environment":{},"secrets":{},"databases":[]
+        });
+        for (key, default) in runtime.as_object_mut().unwrap() {
+            if let Some(mut value) = fields.remove(key) {
+                defaults(&mut value, default.take());
+                *default = value
+            }
+        }
+        for (list, fallback) in [
+            ("/network/ports", json!({"protocol":"tcp","host":"auto"})),
+            ("/filesystem/mounts", json!({"mode":"ro"})),
+            ("/databases", json!({"access":"read-only"})),
+        ] {
+            if let Some(Value::Array(items)) = runtime.pointer_mut(list) {
+                for item in items {
+                    defaults(item, fallback.clone())
+                }
+            }
+        }
+        let settings: Settings =
+            serde_json::from_value(runtime).map_err(|e| format!("运行配置：{e}"))?;
+        settings.validate()?;
+        let build: Build = serde_json::from_value(spec).map_err(|e| format!("构建配置：{e}"))?;
+        let engine = &build.engine;
+        if build.schema_version != 1
+            || [
+                &build.metadata.name,
+                &build.metadata.version,
+                &engine.r#type,
+                &engine.executable,
+                &engine.package,
+            ]
+            .into_iter()
+            .chain(&build.software)
+            .any(|s| !valid_id(s) || s.starts_with('.'))
+        {
+            return Err("仅支持 schemaVersion = 1，请检查名称、版本和包名".into());
+        }
+        let check = |path: &str| -> Result<(), String> {
+            if !path
+                .strip_prefix("./")
+                .is_some_and(|p| relative(p) && self.files.contains_key(p))
+            {
+                return Err(format!("缺少包内文件 {path}，请导入整个目录"));
+            }
+            Ok(())
+        };
+        if let Some(file) = &engine.instructions {
+            check(file)?
+        }
+        let mut names = HashSet::new();
+        for skill in &build.skills {
+            if !valid_id(&skill.name) || skill.name.starts_with('.') || !names.insert(&skill.name) {
+                return Err("Skill 名称重复或无效".into());
+            }
+            check(&format!("{}/SKILL.md", skill.source))?;
+        }
+        for (event, hook) in &build.lifecycle {
+            if !matches!(event.as_str(), "onCreate" | "onStart" | "onStop") {
+                return Err("未知生命周期事件".into());
+            }
+            if hook.starts_with("./") {
+                check(hook)?
+            }
+        }
+        Ok(Preview { build, settings })
+    }
+}

@@ -1,5 +1,6 @@
 use agentcluster::api_config::{self, ApiConfig};
 use std::{env, error::Error};
+mod blueprint;
 mod control;
 
 #[tokio::main]
@@ -7,12 +8,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let command = args
         .next()
-        .ok_or("usage: agentcluster control|api-config [options]")?;
+        .ok_or("usage: agentcluster control|api-config|pack [options]")?;
+    if command == "pack" {
+        let dir = args.next().ok_or("usage: agentcluster pack DIRECTORY")?;
+        if args.next().is_some() {
+            return Err("usage: agentcluster pack DIRECTORY".into());
+        }
+        return blueprint::pack(std::path::Path::new(&dir));
+    }
     if command == "api-config" {
         return configure_api(args.collect());
     }
     if command != "control" {
-        return Err("usage: agentcluster control|api-config [options]".into());
+        return Err("usage: agentcluster control|api-config|pack [options]".into());
     }
     let mut host = "0.0.0.0".to_owned();
     let mut port = 8080u16;

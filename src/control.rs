@@ -1,3 +1,4 @@
+use crate::blueprint::{Package, Preview, Settings};
 use agentcluster::{
     gateway_store::{GatewayStore, UsageSummary},
     source_store::{self, SourceInput, SourceSummary},
@@ -62,6 +63,10 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         }
     });
     Ok(Router::new()
+        .route(
+            "/api/v1/agent-blueprints/preview",
+            axum::routing::post(preview_blueprint),
+        )
         .route("/api/v1/runs", axum::routing::post(start_run))
         .route(
             "/projects",
@@ -114,7 +119,9 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         )
         .route(
             "/api/v1/agent-blueprints/{id}",
-            get(get_blueprint).delete(delete_blueprint),
+            get(get_blueprint)
+                .delete(delete_blueprint)
+                .put(update_settings),
         )
         .route(
             "/api/v1/agent-credentials",
@@ -466,24 +473,35 @@ async fn delete_asset(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct NewBlueprint {
-    #[serde(default)]
-    instance_policy: scheduler::Policy,
-    name: String,
-    nix_file_name: String,
-    nix_source: String,
-    stream_loop_engine: String,
-    llm_source_id: Option<String>,
-    network_mode: String,
-    filesystem_mode: String,
-    filesystem_ref: Option<String>,
-    database_asset_id: Option<i64>,
+    package: Package,
+    settings: Option<Settings>,
+}
+type ImportError = (StatusCode, String);
+fn bad_definition(message: String) -> ImportError {
+    (StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+fn storage_error(_: impl std::fmt::Display) -> ImportError {
+    (StatusCode::INTERNAL_SERVER_ERROR, "保存配置失败".into())
+}
+fn import_auth(headers: &HeaderMap, state: &Control) -> Result<(), ImportError> {
+    authorized(headers, state, true).map_err(|status| (status, "请检查管理员令牌".into()))
+}
+async fn preview_blueprint(
+    State(state): State<Arc<Control>>,
+    headers: HeaderMap,
+    Json(package): Json<Package>,
+) -> Result<Json<Preview>, ImportError> {
+    import_auth(&headers, &state)?;
+    package.preview().map(Json).map_err(bad_definition)
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Blueprint {
+    package: Option<Package>,
+    settings: Option<Settings>,
     instance_policy: scheduler::Policy,
     agent_id: String,
     id: i64,
@@ -501,7 +519,17 @@ struct Blueprint {
 
 fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
     let profile_id: Option<String> = row.get(5)?;
+    let files: Option<String> = row.get(13)?;
+    let settings: Option<String> = row.get(14)?;
     Ok(Blueprint {
+        package: files
+            .map(|v| serde_json::from_str(&v))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        settings: settings
+            .map(|v| serde_json::from_str(&v))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
         agent_id: row.get(12)?,
         instance_policy: serde_json::from_str(&row.get::<_, String>(11)?)
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -519,7 +547,7 @@ fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
     })
 }
 
-const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id, created_at,instance_policy,agent_key";
+const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id, created_at,instance_policy,agent_key,package_files,runtime_settings";
 
 async fn list_blueprints(
     State(state): State<Arc<Control>>,
@@ -532,7 +560,7 @@ async fn list_blueprints(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut query = db
         .prepare(&format!(
-            "SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints ORDER BY id DESC"
+            "SELECT id,name,nix_file_name,'',stream_loop_engine,llm_source_id,network_mode,filesystem_mode,filesystem_ref,database_asset_id,created_at,instance_policy,agent_key,NULL,NULL FROM agent_blueprints ORDER BY id DESC"
         ))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rows = query
@@ -573,55 +601,118 @@ async fn create_blueprint(
     State(state): State<Arc<Control>>,
     headers: HeaderMap,
     Json(input): Json<NewBlueprint>,
-) -> Result<(StatusCode, Json<Blueprint>), StatusCode> {
-    authorized(&headers, &state, true)?;
-    if !input.instance_policy.valid() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if input.name.trim().is_empty()
-        || input.name.chars().count() > 100
-        || input.nix_file_name.len() > 128
-        || !input.nix_file_name.ends_with(".nix")
-        || input.nix_file_name.contains(['/', '\\'])
-        || input.nix_source.is_empty()
-        || input.nix_source.len() > 256 * 1024
-        || input.nix_source.contains('\0')
-        || input.stream_loop_engine.trim().is_empty()
-        || input.stream_loop_engine.len() > 100
-        || !["host", "bridge"].contains(&input.network_mode.as_str())
-        || !["isolated", "read-only", "read-write"].contains(&input.filesystem_mode.as_str())
-        || input
-            .llm_source_id
-            .as_deref()
-            .is_some_and(|id| !source_store::valid_id(id))
-        || input
-            .filesystem_ref
-            .as_deref()
-            .is_some_and(|id| !source_store::valid_id(id))
-        || (input.filesystem_mode != "isolated" && input.filesystem_ref.is_none())
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let source_id = input
-        .llm_source_id
-        .as_ref()
-        .map(|id| format!("source:{id}"));
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db.execute("INSERT INTO agent_blueprints (name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id,instance_policy) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,?10)",
-        params![input.name.trim(), input.nix_file_name, input.nix_source, input.stream_loop_engine.trim(), source_id, input.network_mode, input.filesystem_mode, input.filesystem_ref, input.database_asset_id,serde_json::to_string(&input.instance_policy).map_err(|_|StatusCode::BAD_REQUEST)?])
-        .map_err(|_| StatusCode::CONFLICT)?;
-    let id = db.last_insert_rowid();
-    let blueprint = db
+) -> Result<(StatusCode, Json<Blueprint>), ImportError> {
+    import_auth(&headers, &state)?;
+    let preview = input.package.preview().map_err(bad_definition)?;
+    let settings = input.settings.unwrap_or(preview.settings);
+    let mut db = state.db.lock().map_err(storage_error)?;
+    let tx = db.transaction().map_err(storage_error)?;
+    let package =
+        serde_json::to_string(&input.package).map_err(|e| bad_definition(e.to_string()))?;
+    tx.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,network_mode,filesystem_mode,package_files)
+        VALUES (?1,'agent.nix',?2,?3,'bridge','isolated',?4)",
+        params![preview.build.metadata.name,input.package.files["agent.nix"],preview.build.engine.executable,package]).map_err(storage_error)?;
+    let id = tx.last_insert_rowid();
+    let saved = save_settings(&tx, id, &settings)?;
+    tx.commit().map_err(storage_error)?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn update_settings(
+    State(state): State<Arc<Control>>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+    Json(settings): Json<Settings>,
+) -> Result<Json<Blueprint>, ImportError> {
+    import_auth(&headers, &state)?;
+    let mut db = state.db.lock().map_err(storage_error)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let agent: String = tx
         .query_row(
-            &format!("SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints WHERE id = ?1"),
-            params![id],
-            blueprint_row,
+            "SELECT agent_key FROM agent_blueprints WHERE id=?1 AND package_files IS NOT NULL",
+            [id],
+            |row| row.get(0),
         )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok((StatusCode::CREATED, Json(blueprint)))
+        .map_err(|_| (StatusCode::NOT_FOUND, "请先导入 v1 包".into()))?;
+    let active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.agent_id=?1)",
+        [&agent],|r|r.get(0)
+    ).map_err(storage_error)?;
+    if active {
+        return Err((
+            StatusCode::CONFLICT,
+            "请等待当前 Run 结束后再更新配置".into(),
+        ));
+    }
+    tx.execute("UPDATE agent_instances SET retired_at=unixepoch() WHERE agent_id=?1 AND retired_at IS NULL",[agent]).map_err(storage_error)?;
+    let saved = save_settings(&tx, id, &settings)?;
+    tx.commit().map_err(storage_error)?;
+    Ok(Json(saved))
+}
+
+fn save_settings(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    settings: &Settings,
+) -> Result<Blueprint, ImportError> {
+    settings.validate().map_err(bad_definition)?;
+    let profile = settings
+        .llm
+        .source_ref
+        .as_ref()
+        .map(|name| format!("source:{name}"));
+    if let Some(key) = &profile {
+        let active: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_profiles WHERE id=?1 AND status='active')",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if !active {
+            return Err(bad_definition("请选择已启用的 LLM Source".into()));
+        }
+    }
+    tx.execute("DELETE FROM blueprint_assets WHERE blueprint_id=?1", [id])
+        .map_err(storage_error)?;
+    let mut first_asset = None;
+    for binding in &settings.databases {
+        use rusqlite::OptionalExtension;
+        let asset: i64 = tx
+            .query_row(
+                "SELECT id FROM database_assets WHERE connection_ref=?1",
+                [&binding.asset_ref],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| bad_definition(format!("未登记数据库资产 {}", binding.asset_ref)))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO blueprint_assets VALUES (?1,?2)",
+            params![id, asset],
+        )
+        .map_err(storage_error)?;
+        first_asset.get_or_insert(asset);
+    }
+    let mount = settings.filesystem.mounts.first();
+    let mode = match mount.map(|m| m.mode.as_str()) {
+        Some("rw") => "read-write",
+        Some(_) => "read-only",
+        None => "isolated",
+    };
+    let policy = serde_json::to_string(&settings.instance_policy)
+        .map_err(|e| bad_definition(e.to_string()))?;
+    let runtime = serde_json::to_string(settings).map_err(|e| bad_definition(e.to_string()))?;
+    tx.execute("UPDATE agent_blueprints SET llm_source_id=?2,network_mode=?3,filesystem_mode=?4,filesystem_ref=?5,database_asset_id=?6,instance_policy=?7,runtime_settings=?8 WHERE id=?1",
+        params![id,profile,settings.network.mode,mode,mount.map(|m|&m.source_ref),first_asset,policy,runtime]).map_err(storage_error)?;
+    tx.query_row(
+        &format!("SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints WHERE id=?1"),
+        [id],
+        blueprint_row,
+    )
+    .map_err(storage_error)
 }
 
 async fn delete_blueprint(
@@ -764,16 +855,21 @@ mod tests {
             State(state.clone()),
             headers.clone(),
             Json(NewBlueprint {
-                instance_policy: Default::default(),
-                name: "Research".into(),
-                nix_file_name: "agent.nix".into(),
-                nix_source: "{ pkgs }: { software = [ pkgs.curl ]; }".into(),
-                stream_loop_engine: "rust-worker".into(),
-                llm_source_id: Some("primary".into()),
-                network_mode: "bridge".into(),
-                filesystem_mode: "isolated".into(),
-                filesystem_ref: None,
-                database_asset_id: Some(asset.id),
+                package: Package {
+                    files: [(
+                        "agent.nix".into(),
+                        r#"{ pkgs, ... }: {
+                    schemaVersion = 1;
+                    metadata = { name = "Research"; version = "1"; };
+                    engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
+                    llm = { sourceRef = "primary"; };
+                    databases = [ { assetRef = "project-db"; env = "PROJECT_DB"; } ];
+                }"#
+                        .into(),
+                    )]
+                    .into(),
+                },
+                settings: None,
             }),
         )
         .await

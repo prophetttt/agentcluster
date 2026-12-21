@@ -5,6 +5,7 @@
     systems = [ "x86_64-linux" "aarch64-linux" ];
     eachSystem = nixpkgs.lib.genAttrs systems;
   in {
+    lib.mkAgentContainer = import ./nix/mk-agent-container.nix;
     lib.mkAgent = import ./nix/mk-agent.nix;
     packages = eachSystem (system: let
       pkgs = import nixpkgs { inherit system; };
@@ -48,6 +49,10 @@
         python3 ${./nix/check-software-versions.py} ${bundle}/share/agentcluster/manifest.json AGENTS.md
         touch $out
       '';
-    });
+    } // (import ./tests/nix/checks.nix {
+      inherit pkgs;
+      mkAgent = self.lib.mkAgent;
+      mkAgentContainer = self.lib.mkAgentContainer;
+    }));
   };
 }

@@ -1,3 +1,8 @@
+const el = id => document.getElementById(id);
+const packagesUrl = '/api/v1/agent-blueprints';
+let knownAssets = [];
+let pendingPackage;
+let editing;
 const token = document.getElementById('token');
 const statusLine = document.getElementById('status');
 token.value = sessionStorage.getItem('agentcluster-admin-token') || '';
@@ -17,7 +22,10 @@ async function api(path, method = 'GET', body) {
     body: body ? JSON.stringify(body) : undefined,
     cache: 'no-store',
   });
-  if (!response.ok) throw new Error(`请求失败：HTTP ${response.status}`);
+  if (!response.ok) {
+    const detail = response.status === 422 || response.status === 409 ? await response.text() : '';
+    throw new Error(detail || `请求失败：HTTP ${response.status}`);
+  }
   return response.status === 204 ? null : response.json();
 }
 
@@ -87,11 +95,11 @@ async function refreshUsage() {
 async function refreshAssets() {
   const assets = await api('/api/v1/database-assets');
   const list = document.getElementById('asset-list');
-  const select = document.getElementById('blueprint-asset');
+  knownAssets = assets;
   list.replaceChildren();
-  select.replaceChildren(new Option('不绑定', ''));
+
   for (const asset of assets) {
-    select.add(new Option(`${asset.name} · ${asset.kind}`, String(asset.id)));
+
     list.append(item(asset.name, `${asset.kind} · ${asset.connectionRef}`, [
       button('删除', 'danger', async () => {
         if (!confirm(`删除数据库资产 ${asset.name}？`)) return;
@@ -109,6 +117,9 @@ async function refreshBlueprints() {
   list.replaceChildren();
   for (const blueprint of blueprints) {
     list.append(item(blueprint.name, `#${blueprint.id} · ${blueprint.agentId} · ${blueprint.instancePolicy.mode} · ${blueprint.nixFileName} · Source ${blueprint.llmSourceId || '未绑定'} · ${blueprint.networkMode} · ${blueprint.filesystemMode} · engine ${blueprint.streamLoopEngine}`, [
+      button('配置', 'secondary', () => openPackage(blueprint.id)),
+      button('导出原包', 'secondary', () => exportPackage(blueprint.id)),
+      button('部署参数', 'secondary', () => exportPackage(blueprint.id, true)),
       button('查看 Nix', 'secondary', async () => {
         try {
           const current = await api(`/api/v1/agent-blueprints/${blueprint.id}`);
@@ -129,8 +140,10 @@ async function refreshBlueprints() {
 async function refreshImport() {
   const sources = await api('/api/v1/llm-sources');
   const select = document.getElementById('blueprint-source');
+  const selected = select.value;
   select.replaceChildren(new Option('暂不绑定', ''));
   for (const source of sources) select.add(new Option(source.name, source.id));
+  selectRef(select,selected);
   await Promise.all([refreshAssets(), refreshBlueprints()]);
 }
 
@@ -169,9 +182,7 @@ if (document.body.dataset.page === 'sources') {
     } catch (error) { setStatus(error.message, true); }
   });
 } else {
-  document.getElementById('filesystem-mode').addEventListener('change', event => {
-    document.getElementById('filesystem-ref').required = event.target.value !== 'isolated';
-  });
+  setupPackages();
   document.getElementById('asset-form').addEventListener('submit', async event => {
     event.preventDefault();
     try {
@@ -185,37 +196,208 @@ if (document.body.dataset.page === 'sources') {
       setStatus('数据库资产已登记');
     } catch (error) { setStatus(error.message, true); }
   });
-  document.getElementById('blueprint-form').addEventListener('submit', async event => {
-    event.preventDefault();
-    const file = document.getElementById('nix-file').files[0];
-    if (!file || !file.name.endsWith('.nix') || file.size > 256 * 1024) {
-      setStatus('请选择不超过 256 KiB 的 .nix 文件', true);
-      return;
-    }
-    try {
-      await api('/api/v1/agent-blueprints', 'POST', {
-        name: document.getElementById('blueprint-name').value.trim(),
-        nixFileName: file.name,
-        nixSource: await file.text(),
-        instancePolicy: {
-          mode: document.getElementById('policy').value,
-          maxInstances: document.getElementById('max-instances').valueAsNumber,
-          maxConcurrentTasks: document.getElementById('max-tasks').valueAsNumber,
-          idleTimeoutSeconds: document.getElementById('idle').valueAsNumber,
-          destroyOnIdle: document.getElementById('reap').checked,
-        },
-        streamLoopEngine: document.getElementById('stream-engine').value.trim(),
-        llmSourceId: document.getElementById('blueprint-source').value || null,
-        networkMode: document.getElementById('network-mode').value,
-        filesystemMode: document.getElementById('filesystem-mode').value,
-        filesystemRef: document.getElementById('filesystem-ref').value.trim() || null,
-        databaseAssetId: Number(document.getElementById('blueprint-asset').value) || null,
-      });
-      event.target.reset();
-      await refreshBlueprints();
-      setStatus('Agent 草稿已保存；尚未构建或启动');
-    } catch (error) { setStatus(error.message, true); }
+}
+
+function selectRef(select, ref) {
+  select.querySelector('option[data-unavailable]')?.remove();
+  if (ref && !Array.from(select.options).some(option => option.value === ref)) {
+    const missing = new Option(ref + ' · 请重新绑定', ref);
+    missing.dataset.unavailable = 'true';
+    select.add(missing);
+  }
+  select.value = ref || '';
+}
+
+function addBinding(kind, data = {}) {
+  const mount = kind === 'mounts';
+  const row = document.createElement('div');
+  row.className = 'binding';
+  const ref = document.createElement(mount ? 'input' : 'select');
+  if (mount) {
+    ref.placeholder = '目录引用';
+    ref.value = data.sourceRef || '';
+  } else {
+    ref.add(new Option('选择数据库', ''));
+    for (const asset of knownAssets) ref.add(new Option(asset.name, asset.connectionRef));
+    selectRef(ref, data.assetRef);
+  }
+  const target = document.createElement('input');
+  target.placeholder = mount ? '/mnt/projects' : 'DATABASE_URL';
+  target.value = (mount ? data.target : data.env) || '';
+  const mode = document.createElement('select');
+  mode.add(new Option('只读', mount ? 'ro' : 'read-only'));
+  mode.add(new Option('读写', mount ? 'rw' : 'read-write'));
+  mode.value = data.mode || data.access || mode.options[0].value;
+  ref.required = target.required = true;
+  ref.setAttribute('aria-label', mount ? '目录引用' : '数据库资产');
+  target.setAttribute('aria-label', mount ? '挂载路径' : '数据库环境变量');
+  mode.setAttribute('aria-label', '访问权限');
+  row.append(ref, target, mode, button('移除', 'danger', () => row.remove()));
+  el(kind).append(row);
+}
+
+function fillSettings(settings) {
+  const { llm, network, resources, filesystem, instancePolicy, environment, databases, secrets } = settings;
+  selectRef(el('blueprint-source'), llm.sourceRef);
+  el('network-mode').value = network.mode;
+  el('policy').value = instancePolicy.mode;
+  el('max-instances').value = instancePolicy.maxInstances;
+  el('max-tasks').value = instancePolicy.maxConcurrentTasks;
+  el('idle').value = instancePolicy.idleTimeoutSeconds;
+  el('reap').checked = instancePolicy.destroyOnIdle;
+  for (const key of ['cpu', 'memory', 'pids']) el(key).value = resources[key];
+  el('env').value = Object.entries(environment).map(([k,v]) => k + '=' + v).join('\n');
+  el('mounts').replaceChildren();
+  el('bindings').replaceChildren();
+  for (const m of filesystem.mounts) addBinding('mounts', m);
+  for (const db of databases) addBinding('bindings', db);
+  const { mounts, ...storage } = filesystem;
+  const { mode, ...routing } = network;
+  el('advanced').value = JSON.stringify({ network: routing, filesystem: storage, secrets, model: llm.model }, null, 2);
+  el('editor-message').textContent = '';
+}
+
+function readSettings() {
+  const environment = Object.create(null);
+  for (const line of el('env').value.split('\n')) {
+    if (!line.trim()) continue;
+    const index = line.indexOf('=');
+    const key = line.slice(0,index).trim();
+    if (index < 1 || Object.hasOwn(environment, key)) throw new Error('每行填写一个不重复的 KEY=value');
+    environment[key] = line.slice(index+1);
+  }
+  const { network, filesystem, secrets, model } = JSON.parse(el('advanced').value);
+  network.mode = el('network-mode').value;
+  if (network.mode === 'none') { network.internet = false; network.dns = []; }
+  if (network.mode !== 'bridge') network.ports = [];
+  const rows = id => Array.from(el(id).children, row => Array.from(row.querySelectorAll('input,select'), input => input.value.trim()));
+  filesystem.mounts = rows('mounts').map(([sourceRef,target,mode]) => ({sourceRef,target,mode}));
+  return {
+    network, filesystem, environment, secrets,
+    llm: { mode: 'gateway', sourceRef: el('blueprint-source').value || null, model },
+    databases: rows('bindings').map(([assetRef,env,access]) => ({assetRef,env,access})),
+    resources: { cpu: el('cpu').valueAsNumber, memory: el('memory').value.trim(), pids: el('pids').valueAsNumber },
+    instancePolicy: {
+      mode: el('policy').value, maxInstances: el('max-instances').valueAsNumber,
+      maxConcurrentTasks: el('max-tasks').valueAsNumber, idleTimeoutSeconds: el('idle').valueAsNumber,
+      destroyOnIdle: el('reap').checked,
+    },
+  };
+}
+
+async function openPackage(id) {
+  try {
+    const current = id ? await api(packagesUrl + '/' + id) : null;
+    const pkg = current ? current.package : pendingPackage;
+    if (!pkg) throw new Error('此草稿只有原始 Nix 文件，请先按 v1 格式重新导入');
+    const {build,settings} = await api(packagesUrl + '/preview','POST',pkg);
+    await refreshImport();
+    editing = {id, pkg, settings};
+    el('edit-mode').textContent = id ? '编辑部署配置 · #' + id : '新建部署';
+    el('agent-title').textContent = (build.metadata.displayName || build.metadata.name) + ' · ' + build.metadata.version;
+    el('build-summary').textContent = [build.engine.executable, ...build.software, ...build.skills.map(s => s.name)].join(' · ');
+    el('build-code').textContent = JSON.stringify(build,null,2) + '\n\n' + pkg.files['agent.nix'];
+    fillSettings(current?.settings || settings);
+    el('editor').hidden = false;
+    el('editor').scrollIntoView({block:'start'});
+    setStatus('已解析，请确认部署配置');
+  } catch (error) { setStatus(error.message,true); }
+}
+
+async function exportPackage(id, settingsOnly = false) {
+  try {
+    const current = await api(packagesUrl + '/' + id);
+    const link = document.createElement('a');
+    if (settingsOnly && !current.settings) throw new Error('旧草稿没有 v1 部署配置');
+    const data = settingsOnly ? JSON.stringify(current.settings,null,2) : current.package ? JSON.stringify(current.package,null,2) : current.nixSource;
+    link.href = URL.createObjectURL(new Blob([data], {type:'application/octet-stream'}));
+    link.download = settingsOnly ? current.name + '.settings.json' : current.package ? current.name + '.agent.json' : 'agent.nix';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (error) { setStatus(error.message,true); }
+}
+
+async function choosePackage(load) {
+  el('inspect').disabled = true;
+  el('editor').hidden = true;
+  el('file-list').textContent = '';
+  try {
+    const pkg = await load();
+    if (typeof pkg?.files?.['agent.nix'] !== 'string') throw new Error('缺少 agent.nix');
+    pendingPackage = pkg;
+    el('file-list').textContent = '将上传以下文件：' + Object.keys(pkg.files).join('、');
+    el('inspect').disabled = false;
+    setStatus('请检查文件列表后解析');
+  } catch (error) { setStatus(error.message,true); }
+}
+
+function setupPackages() {
+  const decode = bytes => new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  el('nix-file').onchange = event => choosePackage(async () => {
+    el('nix-dir').value = '';
+    const file = event.target.files[0];
+    if (!file || file.size > 2*1024*1024) throw new Error('请选择不超过 2 MiB 的 Nix 或 JSON 文件');
+    const text = decode(await file.arrayBuffer());
+    return file.name.endsWith('.nix') ? {files:{'agent.nix':text}} : JSON.parse(text);
   });
+  el('nix-dir').onchange = event => choosePackage(async () => {
+    el('nix-file').value = '';
+    const files = Object.create(null);
+    let bytes = 0;
+    for (const file of event.target.files) {
+      const path = file.webkitRelativePath.split('/').slice(1).join('/');
+      if (path.split('/').some(name => name.startsWith('.')) || path.endsWith('.env') || path.endsWith('.agent.json') || path.endsWith('.settings.json')) continue;
+      bytes += file.size;
+      if (bytes > 1024*1024 || Object.keys(files).length >= 128) throw new Error('目录超过 128 个文件或 1 MiB');
+      files[path] = decode(await file.arrayBuffer());
+    }
+    return {files};
+  });
+  el('git-load').onclick = () => choosePackage(async () => {
+    const url = new URL(el('git-package').value.trim());
+    if (url.origin !== 'https://raw.githubusercontent.com' || !/^\/[^/]+\/[^/]+\/[a-f0-9]{40}\/.+\.agent\.json$/i.test(url.pathname)) {
+      throw new Error('请提供 raw.githubusercontent.com 上固定到 40 位提交哈希的 .agent.json 地址');
+    }
+    const response = await fetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});
+    if (!response.ok) throw new Error('无法获取 GitHub 包');
+    const reader = response.body.getReader();
+    let size = 0;
+    const chunks = [];
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > 2*1024*1024) {
+        await reader.cancel();
+        throw new Error('包文件超过 2 MiB');
+      }
+      chunks.push(value);
+    }
+    return JSON.parse(decode(await new Blob(chunks).arrayBuffer()));
+  });
+  el('inspect').onclick = () => openPackage(null);
+  el('add-mount').onclick = () => addBinding('mounts');
+  el('add-binding').onclick = () => addBinding('bindings');
+  el('restore').onclick = () => fillSettings(editing.settings);
+  el('cancel').onclick = () => { el('editor').hidden = true; };
+  el('blueprint-form').onsubmit = async event => {
+    event.preventDefault();
+    const submit = event.submitter;
+    if (submit) submit.disabled = true;
+    try {
+      const settings = readSettings();
+      if (editing.id) await api(packagesUrl + '/' + editing.id, 'PUT',settings);
+      else await api(packagesUrl,'POST',{package:editing.pkg,settings});
+      el('editor').hidden = true;
+      await refreshBlueprints();
+      setStatus('已保存部署配置');
+      el('blueprint-list').scrollIntoView({block:'center'});
+    } catch (error) {
+      el('editor-message').textContent = error.message;
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  };
 }
 
 if (token.value) refresh();
