@@ -2,6 +2,7 @@ use agentcluster::api_config::{self, ApiConfig};
 use std::{env, error::Error};
 mod blueprint;
 mod control;
+mod instance_runtime;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {

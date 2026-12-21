@@ -1,4 +1,5 @@
 use crate::blueprint::{Package, Preview, Settings};
+use crate::instance_runtime;
 use agentcluster::{
     gateway_store::{GatewayStore, UsageSummary},
     source_store::{self, SourceInput, SourceSummary},
@@ -49,15 +50,40 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         db_path: path.to_path_buf(),
         token,
     });
+    let stale = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "control database lock poisoned")?;
+        scheduler::recover_preparing(&db)?
+    };
     let weak = Arc::downgrade(&state);
     tokio::spawn(async move {
+        for id in stale {
+            let name = format!("ac-{id}");
+            let _ = tokio::task::spawn_blocking(move || instance_runtime::destroy(&name)).await;
+        }
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
             timer.tick().await;
             let Some(state) = weak.upgrade() else { break };
-            if let Ok(db) = state.db.lock() {
+            let retired = if let Ok(db) = state.db.lock() {
                 if scheduler::reap(&db).is_err() {
-                    eprintln!("instance cleanup failed")
+                    eprintln!("instance cleanup failed");
+                }
+                scheduler::retired_containers(&db).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for (id, name) in retired {
+                let result =
+                    tokio::task::spawn_blocking(move || instance_runtime::destroy(&name)).await;
+                if matches!(result, Ok(Ok(()))) {
+                    if let Ok(db) = state.db.lock() {
+                        let _ = scheduler::stopped(&db, &id);
+                    }
+                } else {
+                    eprintln!("container cleanup failed for {id}");
                 }
             }
         }
@@ -68,51 +94,15 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             axum::routing::post(preview_blueprint),
         )
         .route("/api/v1/runs", axum::routing::post(start_run))
-        .route(
-            "/projects",
-            get(|| async { axum::response::Html(include_str!("../projects.html")) }),
-        )
         .route("/api/v1/projects", get(list).post(create))
-        .route(
-            "/sources",
-            get(|| async { axum::response::Html(include_str!("../sources.html")) }),
-        )
-        .route(
-            "/agent-import",
-            get(|| async { axum::response::Html(include_str!("../agent-import.html")) }),
-        )
-        .route(
-            "/manage.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css")],
-                    include_str!("../manage.css"),
-                )
-            }),
-        )
-        .route(
-            "/manage.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript")],
-                    include_str!("../manage.js"),
-                )
-            }),
-        )
         .route("/api/v1/llm-sources", get(list_sources).post(save_source))
         .route(
             "/api/v1/llm-sources/{id}",
             axum::routing::delete(delete_source),
         )
         .route("/api/v1/usage/summary", get(usage_summary))
-        .route(
-            "/api/v1/database-assets",
-            get(list_assets).post(create_asset),
-        )
-        .route(
-            "/api/v1/database-assets/{id}",
-            axum::routing::delete(delete_asset),
-        )
+        .route("/api/v1/assets", get(list_assets).post(create_asset))
+        .route("/api/v1/assets/{id}", axum::routing::delete(delete_asset))
         .route(
             "/api/v1/agent-blueprints",
             get(list_blueprints).post(create_blueprint),
@@ -141,6 +131,63 @@ async fn start_run(
     Json(input): Json<scheduler::Start>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
     authorized(&headers, &state, true)?;
+    let preparation = {
+        let mut db = state
+            .db
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        scheduler::prepare(&mut db, &input).map_err(|e| match e {
+            credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
+            credentials::Failure::Conflict => StatusCode::CONFLICT,
+            credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+        })?
+    };
+    if preparation.needs_start {
+        let decoded = serde_json::from_str::<Package>(&preparation.package).and_then(|package| {
+            serde_json::from_str::<Settings>(&preparation.settings)
+                .map(|settings| (package, settings))
+        });
+        let (package, settings) = match decoded {
+            Ok(value) => value,
+            Err(error) => {
+                if let Ok(db) = state.db.lock() {
+                    let _ = scheduler::failed(&db, &preparation.instance_id, &error.to_string());
+                }
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        let id = preparation.instance_id.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let provision_state = state.clone();
+        tokio::spawn(async move {
+            let result =
+                provision_instance(provision_state.clone(), id.clone(), package, settings).await;
+            if send.send(result).is_err() {
+                if let Ok(db) = provision_state.db.lock() {
+                    let _ = scheduler::abandon(&db, &id);
+                }
+            }
+        });
+        receive
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    } else {
+        let name = format!("ac-{}", preparation.instance_id);
+        let checked_name = name.clone();
+        let active =
+            tokio::task::spawn_blocking(move || instance_runtime::is_active(&checked_name))
+                .await
+                .unwrap_or(false);
+        if !active {
+            let mut db = state
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            scheduler::lost(&mut db, &preparation.instance_id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
     let mut db = state
         .db
         .lock()
@@ -151,6 +198,55 @@ async fn start_run(
         credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
     })?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(lease)))
+}
+
+async fn provision_instance(
+    state: Arc<Control>,
+    id: String,
+    package: Package,
+    settings: Settings,
+) -> Result<(), StatusCode> {
+    let run_id = id.clone();
+    let started = match tokio::task::spawn_blocking(move || {
+        instance_runtime::provision(&run_id, &package, &settings)
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            if let Ok(db) = state.db.lock() {
+                let _ = scheduler::failed(&db, &id, &error.to_string());
+            }
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    match started {
+        Ok(runtime) => {
+            let ready = {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                scheduler::ready(&db, &id, &runtime.name, &runtime.system_path)
+            };
+            if ready.is_err() {
+                let _ =
+                    tokio::task::spawn_blocking(move || instance_runtime::destroy(&runtime.name))
+                        .await;
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            scheduler::failed(&db, &id, &error.to_string())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
 }
 async fn issue_credential(
     State(state): State<Arc<Control>>,
@@ -379,40 +475,40 @@ fn valid_context_id(id: &str) -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DatabaseAsset {
+struct Asset {
     id: i64,
     name: String,
     kind: String,
-    connection_ref: String,
+    resource_ref: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct NewDatabaseAsset {
+struct NewAsset {
     name: String,
     kind: String,
-    connection_ref: String,
+    resource_ref: String,
 }
 
 async fn list_assets(
     State(state): State<Arc<Control>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<DatabaseAsset>>, StatusCode> {
+) -> Result<Json<Vec<Asset>>, StatusCode> {
     authorized(&headers, &state, false)?;
     let db = state
         .db
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut query = db
-        .prepare("SELECT id, name, kind, connection_ref FROM database_assets ORDER BY name")
+        .prepare("SELECT id, name, kind, resource_ref FROM assets ORDER BY name")
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rows = query
         .query_map([], |row| {
-            Ok(DatabaseAsset {
+            Ok(Asset {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 kind: row.get(2)?,
-                connection_ref: row.get(3)?,
+                resource_ref: row.get(3)?,
             })
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -425,13 +521,13 @@ async fn list_assets(
 async fn create_asset(
     State(state): State<Arc<Control>>,
     headers: HeaderMap,
-    Json(input): Json<NewDatabaseAsset>,
-) -> Result<(StatusCode, Json<DatabaseAsset>), StatusCode> {
+    Json(input): Json<NewAsset>,
+) -> Result<(StatusCode, Json<Asset>), StatusCode> {
     authorized(&headers, &state, true)?;
     if input.name.trim().is_empty()
         || input.name.chars().count() > 100
-        || !["sqlite", "postgres", "mysql"].contains(&input.kind.as_str())
-        || !source_store::valid_id(&input.connection_ref)
+        || !source_store::valid_id(&input.kind)
+        || !source_store::valid_id(&input.resource_ref)
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -440,17 +536,17 @@ async fn create_asset(
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     db.execute(
-        "INSERT INTO database_assets (name, kind, connection_ref) VALUES (?1, ?2, ?3)",
-        params![input.name.trim(), input.kind, input.connection_ref],
+        "INSERT INTO assets (name, kind, resource_ref) VALUES (?1, ?2, ?3)",
+        params![input.name.trim(), input.kind, input.resource_ref],
     )
     .map_err(|_| StatusCode::CONFLICT)?;
     Ok((
         StatusCode::CREATED,
-        Json(DatabaseAsset {
+        Json(Asset {
             id: db.last_insert_rowid(),
             name: input.name.trim().to_owned(),
             kind: input.kind,
-            connection_ref: input.connection_ref,
+            resource_ref: input.resource_ref,
         }),
     ))
 }
@@ -465,7 +561,7 @@ async fn delete_asset(
         .db
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match db.execute("DELETE FROM database_assets WHERE id = ?1", params![id]) {
+    match db.execute("DELETE FROM assets WHERE id = ?1", params![id]) {
         Ok(0) => Err(StatusCode::NOT_FOUND),
         Ok(_) => Ok(StatusCode::NO_CONTENT),
         Err(_) => Err(StatusCode::CONFLICT),
@@ -513,14 +609,13 @@ struct Blueprint {
     network_mode: String,
     filesystem_mode: String,
     filesystem_ref: Option<String>,
-    database_asset_id: Option<i64>,
     created_at: String,
 }
 
 fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
     let profile_id: Option<String> = row.get(5)?;
-    let files: Option<String> = row.get(13)?;
-    let settings: Option<String> = row.get(14)?;
+    let files: Option<String> = row.get(12)?;
+    let settings: Option<String> = row.get(13)?;
     Ok(Blueprint {
         package: files
             .map(|v| serde_json::from_str(&v))
@@ -530,8 +625,8 @@ fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
             .map(|v| serde_json::from_str(&v))
             .transpose()
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
-        agent_id: row.get(12)?,
-        instance_policy: serde_json::from_str(&row.get::<_, String>(11)?)
+        agent_id: row.get(11)?,
+        instance_policy: serde_json::from_str(&row.get::<_, String>(10)?)
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
         id: row.get(0)?,
         name: row.get(1)?,
@@ -542,12 +637,11 @@ fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
         network_mode: row.get(6)?,
         filesystem_mode: row.get(7)?,
         filesystem_ref: row.get(8)?,
-        database_asset_id: row.get(9)?,
-        created_at: row.get(10)?,
+        created_at: row.get(9)?,
     })
 }
 
-const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, database_asset_id, created_at,instance_policy,agent_key,package_files,runtime_settings";
+const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, created_at,instance_policy,agent_key,package_files,runtime_settings";
 
 async fn list_blueprints(
     State(state): State<Arc<Control>>,
@@ -560,7 +654,7 @@ async fn list_blueprints(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut query = db
         .prepare(&format!(
-            "SELECT id,name,nix_file_name,'',stream_loop_engine,llm_source_id,network_mode,filesystem_mode,filesystem_ref,database_asset_id,created_at,instance_policy,agent_key,NULL,NULL FROM agent_blueprints ORDER BY id DESC"
+            "SELECT id,name,nix_file_name,'',stream_loop_engine,llm_source_id,network_mode,filesystem_mode,filesystem_ref,created_at,instance_policy,agent_key,NULL,NULL FROM agent_blueprints ORDER BY id DESC"
         ))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rows = query
@@ -637,7 +731,7 @@ async fn update_settings(
         )
         .map_err(|_| (StatusCode::NOT_FOUND, "请先导入 v1 包".into()))?;
     let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.agent_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM agent_instances i WHERE i.agent_id=?1 AND i.state='preparing' UNION ALL SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.agent_id=?1)",
         [&agent],|r|r.get(0)
     ).map_err(storage_error)?;
     if active {
@@ -675,26 +769,56 @@ fn save_settings(
             return Err(bad_definition("请选择已启用的 LLM Source".into()));
         }
     }
-    tx.execute("DELETE FROM blueprint_assets WHERE blueprint_id=?1", [id])
-        .map_err(storage_error)?;
-    let mut first_asset = None;
-    for binding in &settings.databases {
+    tx.execute(
+        "DELETE FROM blueprint_asset_requirements WHERE blueprint_id=?1",
+        [id],
+    )
+    .map_err(storage_error)?;
+    let require = |reference: &str, role: &str, access: &str| -> Result<(), ImportError> {
         use rusqlite::OptionalExtension;
-        let asset: i64 = tx
+        let asset: (i64, String) = tx
             .query_row(
-                "SELECT id FROM database_assets WHERE connection_ref=?1",
-                [&binding.asset_ref],
-                |r| r.get(0),
+                "SELECT id,kind FROM assets WHERE resource_ref=?1",
+                [reference],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(storage_error)?
-            .ok_or_else(|| bad_definition(format!("未登记数据库资产 {}", binding.asset_ref)))?;
+            .ok_or_else(|| bad_definition(format!("未登记资产 {reference}")))?;
+        let kind_valid = match role {
+            "database" => matches!(asset.1.as_str(), "sqlite" | "postgres" | "mysql"),
+            "directory" => asset.1 == "directory",
+            "secret" => asset.1 == "secret",
+            _ => false,
+        };
+        if !kind_valid {
+            return Err(bad_definition(format!(
+                "资产类型与 {role} 不匹配：{reference}"
+            )));
+        }
         tx.execute(
-            "INSERT OR IGNORE INTO blueprint_assets VALUES (?1,?2)",
-            params![id, asset],
+            "INSERT OR IGNORE INTO blueprint_asset_requirements(blueprint_id,asset_id,role,access) VALUES (?1,?2,?3,?4)",
+            params![id, asset.0,role,access],
         )
         .map_err(storage_error)?;
-        first_asset.get_or_insert(asset);
+        Ok(())
+    };
+    for binding in &settings.databases {
+        require(&binding.asset_ref, "database", &binding.access)?;
+    }
+    for mount in &settings.filesystem.mounts {
+        require(
+            &mount.source_ref,
+            "directory",
+            if mount.mode == "rw" {
+                "read-write"
+            } else {
+                "read-only"
+            },
+        )?;
+    }
+    for secret in settings.secrets.values() {
+        require(&secret.secret_ref, "secret", "read-only")?;
     }
     let mount = settings.filesystem.mounts.first();
     let mode = match mount.map(|m| m.mode.as_str()) {
@@ -705,8 +829,8 @@ fn save_settings(
     let policy = serde_json::to_string(&settings.instance_policy)
         .map_err(|e| bad_definition(e.to_string()))?;
     let runtime = serde_json::to_string(settings).map_err(|e| bad_definition(e.to_string()))?;
-    tx.execute("UPDATE agent_blueprints SET llm_source_id=?2,network_mode=?3,filesystem_mode=?4,filesystem_ref=?5,database_asset_id=?6,instance_policy=?7,runtime_settings=?8 WHERE id=?1",
-        params![id,profile,settings.network.mode,mode,mount.map(|m|&m.source_ref),first_asset,policy,runtime]).map_err(storage_error)?;
+    tx.execute("UPDATE agent_blueprints SET llm_source_id=?2,network_mode=?3,filesystem_mode=?4,filesystem_ref=?5,instance_policy=?6,runtime_settings=?7 WHERE id=?1",
+        params![id,profile,settings.network.mode,mode,mount.map(|m|&m.source_ref),policy,runtime]).map_err(storage_error)?;
     tx.query_row(
         &format!("SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints WHERE id=?1"),
         [id],
@@ -721,14 +845,26 @@ async fn delete_blueprint(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     authorized(&headers, &state, true)?;
-    let db = state
+    let mut db = state
         .db
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match db.execute("DELETE FROM agent_blueprints WHERE id = ?1", params![id]) {
-        Ok(0) => Err(StatusCode::NOT_FOUND),
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    let tx = db
+        .transaction()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_instances WHERE blueprint_id=?1 AND state='preparing' UNION ALL SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.blueprint_id=?1)",[id],|r|r.get(0)).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    if active {
+        return Err(StatusCode::CONFLICT);
+    }
+    tx.execute("UPDATE agent_instances SET retired_at=unixepoch() WHERE blueprint_id=?1 AND state='running' AND retired_at IS NULL",[id]).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    let changed = tx
+        .execute("DELETE FROM agent_blueprints WHERE id=?1", [id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        Err(StatusCode::NOT_FOUND)
+    } else {
+        Ok(StatusCode::NO_CONTENT)
     }
 }
 
@@ -841,10 +977,10 @@ mod tests {
         let asset = create_asset(
             State(state.clone()),
             headers.clone(),
-            Json(NewDatabaseAsset {
+            Json(NewAsset {
                 name: "Project DB".into(),
                 kind: "postgres".into(),
-                connection_ref: "project-db".into(),
+                resource_ref: "project-db".into(),
             }),
         )
         .await
@@ -877,6 +1013,30 @@ mod tests {
         .1
         .0;
         assert_eq!(created.llm_source_id.as_deref(), Some("primary"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let result = start_run(
+                State(state.clone()),
+                headers.clone(),
+                Json(scheduler::Start {
+                    blueprint_id: created.id,
+                    user_id: "alice".into(),
+                    task_id: "task-1".into(),
+                    ttl_seconds: 60,
+                }),
+            )
+            .await;
+            assert_eq!(result.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
+            let db = state.db.lock().unwrap();
+            let count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM agent_credentials WHERE user_id='alice'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        }
         assert_eq!(
             get_blueprint(State(state.clone()), RoutePath(created.id), headers.clone())
                 .await

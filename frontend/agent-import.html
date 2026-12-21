@@ -4,7 +4,7 @@
   <header class="top"><a class="brand" href="/">agent<span>cluster</span></a><nav class="nav" aria-label="主导航"><a href="/">概览</a><a href="/projects">项目</a><a href="/sources">LLM Sources</a><a class="active" href="/agent-import">Agent 导入</a></nav></header>
   <section class="hero"><div class="eyebrow">AGENT BLUEPRINTS</div><h1>导入 Agent 包</h1><p>选择独立的 agent.nix、完整目录或已导出的包。预览构建内容，再为当前部署绑定资源。</p></section>
   <div class="grid"><section class="panel full"><h2>管理连接</h2><div class="row"><div class="field"><label for="token">管理员令牌</label><input id="token" type="password" autocomplete="off"></div><div class="actions"><button class="button secondary" id="connect" type="button">连接并刷新</button></div></div><div id="status" class="status" role="status"></div></section>
-  <section class="panel"><h2>数据库资产</h2><p>先登记资产的符号引用。这里不保存连接密码，也不会自动授权访问。</p><form id="asset-form" class="stack"><div class="row"><div class="field"><label for="asset-name">名称</label><input id="asset-name" required maxlength="100" placeholder="项目数据库"></div><div class="field"><label for="asset-kind">类型</label><select id="asset-kind"><option value="sqlite">SQLite</option><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option></select></div></div><div class="field"><label for="asset-ref">连接引用</label><input id="asset-ref" required maxlength="64" pattern="[A-Za-z0-9._-]+" placeholder="project-db"></div><button class="button" type="submit">登记资产</button></form><div id="asset-list" class="list" style="margin-top:18px"></div></section>
+  <section class="panel"><h2>资产</h2><p>先登记资源的符号引用。这里不保存连接密码或宿主路径，也不会自动授权访问。</p><form id="asset-form" class="stack"><div class="row"><div class="field"><label for="asset-name">名称</label><input id="asset-name" required maxlength="100" placeholder="项目数据库"></div><div class="field"><label for="asset-kind">类型</label><select id="asset-kind"><option value="sqlite">SQLite</option><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option><option value="directory">目录</option><option value="secret">密钥</option><option value="gpu">GPU</option></select></div></div><div class="field"><label for="asset-ref">资源引用</label><input id="asset-ref" required maxlength="64" pattern="[A-Za-z0-9._-]+" placeholder="project-db"></div><button class="button" type="submit">登记资产</button></form><div id="asset-list" class="list" style="margin-top:18px"></div></section>
   <section class="panel"><h2>选择来源</h2><p>目录需包含 agent.nix 和引用的 Skill、说明或脚本。仅选择可分发的文本文件，请勿包含密钥。包上限 1 MiB。</p>
     <div class="stack">
       <div class="field"><label for="nix-file">单文件或 .agent.json 包</label><input id="nix-file" type="file" accept=".nix,.json"></div>
@@ -32,7 +32,7 @@
     <label><input id="reap" type="checkbox" checked>空闲后回收调度实例</label>
     <details><summary>高级配置 · DNS、端口、持久化、临时目录与密钥引用</summary>
     <div class="field"><label for="advanced">JSON 配置，仅填写密钥引用</label><textarea id="advanced" rows="14" spellcheck="false"></textarea></div></details>
-    <div class="notice-box">保存后 Source 和调度策略对新 Run 生效。网络、挂载和资源限制会记录在部署配置中，当前尚未接入容器驱动。</div>
+    <div class="notice-box">保存后 Source 和调度策略对新 Run 生效。当前容器驱动支持 bridge、普通环境变量、tmpfs 和 CPU、内存、进程数限制；挂载、密钥与数据库绑定会在启动时被拒绝。</div>
     <div id="editor-message" role="status" class="status"></div>
     <div class="actions"><button class="button" type="submit">保存部署配置</button><button class="button secondary" id="restore" type="button">恢复包内默认值</button><button class="button secondary" id="cancel" type="button">取消</button></div>
   </form></section>

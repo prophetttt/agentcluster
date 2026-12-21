@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+: "${AGENTCLUSTER_ADMIN_TOKEN:?Set the token used by the running control service}"
+base="${AGENTCLUSTER_CONTROL_URL:-http://127.0.0.1:8080}"
+source_id="smoke-$(date +%s)-$$"
+
+request() {
+  curl --fail-with-body -sS \
+    -H "Authorization: Bearer $AGENTCLUSTER_ADMIN_TOKEN" \
+    -H 'Content-Type: application/json' "$@"
+}
+
+source_body="$(jq -n --arg id "$source_id" '{id:$id,name:"Instance smoke test",protocol:"openai-chat",upstreamBase:"https://example.invalid/v1",providerKey:"smoke"}')"
+request -X POST -d "$source_body" "$base/api/v1/llm-sources" >/dev/null
+
+package="$(cargo run --quiet --locked -- pack tests/nix/runtime)"
+preview="$(request -X POST -d "$package" "$base/api/v1/agent-blueprints/preview")"
+settings="$(jq --arg id "$source_id" '.settings | .llm.sourceRef=$id | .instancePolicy.idleTimeoutSeconds=0' <<<"$preview")"
+body="$(jq -n --argjson package "$package" --argjson settings "$settings" '{package:$package,settings:$settings}')"
+blueprint="$(request -X POST -d "$body" "$base/api/v1/agent-blueprints")"
+blueprint_id="$(jq -r '.id' <<<"$blueprint")"
+
+run_body="$(jq -n --argjson id "$blueprint_id" '{blueprintId:$id,userId:"smoke-user",taskId:"smoke-task",ttlSeconds:60}')"
+lease="$(request -X POST -d "$run_body" "$base/api/v1/runs")"
+instance_id="$(jq -r '.instanceId' <<<"$lease")"
+credential_id="$(jq -r '.id' <<<"$lease")"
+systemctl is-active --quiet "container@ac-${instance_id}.service"
+request -X DELETE "$base/api/v1/agent-credentials/$credential_id" >/dev/null
+
+echo "Container ac-${instance_id} started and Run credential was revoked."
+echo "The control service will reap the idle container on its next cleanup cycle."

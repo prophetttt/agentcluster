@@ -241,6 +241,11 @@ impl GatewayStore {
                 "0007_agent_packages",
                 include_str!("../migrations/0007_agent_packages.sql"),
             ),
+            (
+                "0008_instance_lifecycle",
+                include_str!("../migrations/0008_instance_lifecycle.sql"),
+            ),
+            ("0009_assets", include_str!("../migrations/0009_assets.sql")),
         ] {
             if !applied.iter().any(|row| row.version == version) {
                 db.transaction::<(), diesel::result::Error, _>(|db| {
@@ -463,6 +468,37 @@ impl GatewayStore {
 mod tests {
     use super::*;
     use diesel::{ExpressionMethods, QueryDsl};
+
+    #[test]
+    fn migrates_database_assets_to_generic_assets() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE provider_profiles(id TEXT PRIMARY KEY); CREATE TABLE agent_instances(id TEXT PRIMARY KEY);").unwrap();
+        db.execute_batch(include_str!("../migrations/0004_agent_blueprints.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../migrations/0007_agent_packages.sql"))
+            .unwrap();
+        db.execute("INSERT INTO database_assets(name,kind,connection_ref) VALUES ('Primary','postgres','primary')",[]).unwrap();
+        db.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,network_mode,filesystem_mode) VALUES ('A','agent.nix','{}','codex','bridge','isolated')",[]).unwrap();
+        db.execute(
+            "UPDATE agent_blueprints SET database_asset_id=1 WHERE id=1",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blueprint_assets(blueprint_id,asset_id) VALUES (1,1)",
+            [],
+        )
+        .unwrap();
+
+        db.execute_batch(include_str!("../migrations/0009_assets.sql"))
+            .unwrap();
+
+        let saved:(String,String,String)=db.query_row("SELECT a.kind,a.resource_ref,r.role FROM assets a JOIN blueprint_asset_requirements r ON r.asset_id=a.id WHERE r.blueprint_id=1",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+        assert_eq!(
+            saved,
+            ("postgres".into(), "primary".into(), "database".into())
+        );
+    }
 
     #[test]
     fn migrates_existing_database_and_preserves_request_attempt_relationship() {

@@ -56,7 +56,7 @@ lifecycle = { onCreate = ./scripts/init.sh; };
 
 1. 将定义放在独立目录。用 `cargo run --locked -- pack agents/douyin > douyin.agent.json` 生成可分发的 UTF-8 JSON 包。命令包含该目录内的文本文件，跳过隐藏项、*.env、*.agent.json 和 *.settings.json，拒绝符号链接。最多 128 个文件、原文总计 1 MiB，agent.nix 最多 256 KiB。传输时 JSON 请求体上限 2 MiB。
 2. 在 Git 仓库中发布源码目录或生成的包。网页可选择本地检出的目录，或从 `https://raw.githubusercontent.com/OWNER/REPO/FULL_COMMIT_SHA/NAME.agent.json` 导入公开包。通过浏览器读取固定的 40 位提交，不携带控制面令牌。源码目录须自行检出。
-3. 在 /agent-import 预览文件和默认配置。绑定 Source、数据库资产并保存。首次保存创建独立定义。再次编辑只替换该定义的部署设置。存在活动 Run 时返回 409，设置更新会回收该定义下的空闲调度记录。恢复默认值后需点击保存。
+3. 在 /agent-import 预览文件和默认配置。绑定 Source、资产并保存。首次保存创建独立定义。再次编辑只替换该定义的部署设置。存在活动 Run 时返回 409，设置更新会回收该定义下的空闲实例。恢复默认值后需点击保存。
 4. “导出原包”返回上传的文件集合。部署参数单独下载为 *.settings.json，含本地引用与普通环境变量。旧草稿可以查看和导出原文，需转换到 v1 才能编辑。
 5. 原包 JSON 的 files 对象以包内相对路径为键，文件原文为值。使用管理员 Bearer 令牌向 `POST /api/v1/agent-blueprints/preview` 提交原包，返回 build 和 settings。向 `POST /api/v1/agent-blueprints` 提交 `{ "package": <原包>, "settings": <完整部署配置> }`，省略 settings 可采用包内默认值。通过 `PUT /api/v1/agent-blueprints/{id}` 提交完整 settings，后端拒绝构建字段。
 
@@ -80,7 +80,7 @@ lifecycle = { onCreate = ./scripts/init.sh; };
 }
 ```
 
-在本仓库使用 `nix build path:.#douyin-agent`。产物包括引擎、软件、share/agentcluster/manifest.json、Skill 和可选的 AGENTS.md。构建仅用于已审核源码。不要自动求值来自网页的任意 Nix 文本。
+在本仓库使用 `nix build path:.#douyin-agent`。产物包括引擎、软件、share/agentcluster/manifest.json、Skill 和可选的 AGENTS.md。首次 Run 会求值管理员导入的 Nix 源码并构建系统；管理员应先审核来源与内容，不向普通用户开放导入或 Run 权限。
 
 开发环境可运行 `bash tests/nix_cli.sh`：先通过 `agentcluster pack` 的 CLI 集成测试检查单个 `agent.nix` 与完整目录的打包、引用缺失和符号链接等错误，再用 Nix CLI 构建两个测试 Agent 包并求值容器实例配置。Nix 检查需要 x86_64-linux 或 aarch64-linux；它验证可构建的包和容器声明，不会启动正在运行的容器。
 
@@ -103,7 +103,7 @@ containers.demo = agentcluster.lib.mkAgentContainer {
 
 宿主提供独立的持久目录、访问权限和网桥。目录声明只能使用已授予的引用，读写需要宿主同步授权。此适配器生成软件、基础网络、用户、挂载以及 /etc/agentcluster 下的配置文件，默认关闭自动启动。未支持的端口映射和独立出网策略会被拒绝。
 
-控制面目前只使用 Source 和调度策略。容器生命周期、实际引擎启动、网关协议适配、环境注入、密钥解析、数据库授权、生命周期钩子、根目录只读、tmpfs、配额和 cgroup 限制仍需驱动执行。声明这些字段不会自动提供隔离或权限。
+首次 Run 由 Rust 驱动构建 NixOS 系统、创建并启动容器；SQLite 记录 preparing、running、failed、stopped 状态。控制面目前只在 bridge 模式下执行普通环境变量、tmpfs 和 CPU、内存、进程数限制。实际引擎启动、网关协议适配、挂载、密钥解析、数据库授权、生命周期钩子、根目录只读和存储配额仍未实现；不支持的运行时绑定会在启动时拒绝。
 
 ## 抖音数据 Agent 的落地顺序
 

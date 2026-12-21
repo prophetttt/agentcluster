@@ -14,7 +14,7 @@
         version = "0.2.0";
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ./projects.html ./sources.html ./agent-import.html ./manage.css ./manage.js ];
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./migrations ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         # HTTP integration tests use only loopback, including in Nix's sandbox.

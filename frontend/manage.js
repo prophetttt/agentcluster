@@ -93,22 +93,22 @@ async function refreshUsage() {
 }
 
 async function refreshAssets() {
-  const assets = await api('/api/v1/database-assets');
+  const assets = await api('/api/v1/assets');
   const list = document.getElementById('asset-list');
   knownAssets = assets;
   list.replaceChildren();
 
   for (const asset of assets) {
 
-    list.append(item(asset.name, `${asset.kind} · ${asset.connectionRef}`, [
+    list.append(item(asset.name, `${asset.kind} · ${asset.resourceRef}`, [
       button('删除', 'danger', async () => {
-        if (!confirm(`删除数据库资产 ${asset.name}？`)) return;
-        try { await api(`/api/v1/database-assets/${asset.id}`, 'DELETE'); await refreshAssets(); setStatus('数据库资产已删除'); }
+        if (!confirm(`删除资产 ${asset.name}？`)) return;
+        try { await api(`/api/v1/assets/${asset.id}`, 'DELETE'); await refreshAssets(); setStatus('资产已删除'); }
         catch (error) { setStatus(error.message, true); }
       }),
     ]));
   }
-  if (!assets.length) list.textContent = '尚无数据库资产';
+  if (!assets.length) list.textContent = '尚无资产';
 }
 
 async function refreshBlueprints() {
@@ -186,14 +186,14 @@ if (document.body.dataset.page === 'sources') {
   document.getElementById('asset-form').addEventListener('submit', async event => {
     event.preventDefault();
     try {
-      await api('/api/v1/database-assets', 'POST', {
+      await api('/api/v1/assets', 'POST', {
         name: document.getElementById('asset-name').value.trim(),
         kind: document.getElementById('asset-kind').value,
-        connectionRef: document.getElementById('asset-ref').value.trim(),
+        resourceRef: document.getElementById('asset-ref').value.trim(),
       });
       event.target.reset();
       await refreshAssets();
-      setStatus('数据库资产已登记');
+      setStatus('资产已登记');
     } catch (error) { setStatus(error.message, true); }
   });
 }
@@ -218,7 +218,7 @@ function addBinding(kind, data = {}) {
     ref.value = data.sourceRef || '';
   } else {
     ref.add(new Option('选择数据库', ''));
-    for (const asset of knownAssets) ref.add(new Option(asset.name, asset.connectionRef));
+    for (const asset of knownAssets.filter(asset => ['sqlite', 'postgres', 'mysql'].includes(asset.kind))) ref.add(new Option(asset.name, asset.resourceRef));
     selectRef(ref, data.assetRef);
   }
   const target = document.createElement('input');

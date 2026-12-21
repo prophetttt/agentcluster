@@ -87,13 +87,13 @@ struct Tmpfs {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Secret {
-    secret_ref: String,
+    pub secret_ref: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Database {
     pub asset_ref: String,
-    access: String,
+    pub access: String,
     env: String,
 }
 #[derive(Serialize, Deserialize)]
@@ -101,7 +101,30 @@ pub struct Database {
 pub struct Resources {
     cpu: f64,
     memory: String,
-    pids: u32,
+    pub pids: u32,
+}
+
+impl Resources {
+    pub fn memory_bytes(&self) -> Result<u64, String> {
+        for (suffix, shift) in [("KiB", 10), ("MiB", 20), ("GiB", 30)] {
+            if let Some(value) = self.memory.strip_suffix(suffix) {
+                return value
+                    .parse::<u64>()
+                    .map_err(|e| e.to_string())?
+                    .checked_mul(1u64 << shift)
+                    .ok_or_else(|| "memory limit overflow".into());
+            }
+        }
+        Err("invalid memory limit".into())
+    }
+
+    pub fn cpu_percent(&self) -> Result<u32, String> {
+        let value = self.cpu * 100.0;
+        if !value.is_finite() || value <= 0.0 || value > u32::MAX as f64 {
+            return Err("invalid CPU limit".into());
+        }
+        Ok(value.ceil() as u32)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,7 +138,7 @@ pub struct Build {
     #[serde(default)]
     software: Vec<String>,
     #[serde(default)]
-    lifecycle: BTreeMap<String, String>,
+    pub lifecycle: BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -177,6 +200,16 @@ fn allowed_env(key: &str) -> bool {
 }
 
 impl Settings {
+    pub fn bridge_runtime_supported(&self) -> bool {
+        self.network.mode == "bridge"
+            && self.network.internet
+            && self.network.ports.is_empty()
+            && self.filesystem.home.persistent
+            && self.filesystem.workspace.persistent
+            && self.filesystem.home.quota.is_none()
+            && self.filesystem.workspace.quota.is_none()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.llm.mode != "gateway"
             || self.llm.source_ref.as_deref().is_some_and(|s| !valid_id(s))
@@ -366,5 +399,45 @@ impl Package {
             }
         }
         Ok(Preview { build, settings })
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn container_driver_rejects_settings_it_cannot_enforce() {
+        let package = Package {
+            files: [(
+                "agent.nix".into(),
+                include_str!("../../tests/nix/runtime/agent.nix").into(),
+            )]
+            .into(),
+        };
+        let settings = serde_json::to_value(package.preview().unwrap().settings).unwrap();
+        assert!(
+            serde_json::from_value::<Settings>(settings.clone())
+                .unwrap()
+                .bridge_runtime_supported()
+        );
+        for (pointer, value) in [
+            ("/network/mode", json!("host")),
+            ("/network/internet", json!(false)),
+            (
+                "/network/ports",
+                json!([{"container":8080,"protocol":"tcp","host":"auto"}]),
+            ),
+            ("/filesystem/home/persistent", json!(false)),
+        ] {
+            let mut changed = settings.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                !serde_json::from_value::<Settings>(changed)
+                    .unwrap()
+                    .bridge_runtime_supported(),
+                "{pointer}"
+            );
+        }
     }
 }
