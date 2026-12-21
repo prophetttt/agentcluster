@@ -59,8 +59,7 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
     };
     let weak = Arc::downgrade(&state);
     tokio::spawn(async move {
-        for id in stale {
-            let name = format!("ac-{id}");
+        for name in stale {
             let _ = tokio::task::spawn_blocking(move || instance_runtime::destroy(&name)).await;
         }
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
@@ -157,11 +156,13 @@ async fn start_run(
             }
         };
         let id = preparation.instance_id.clone();
+        let name = preparation.container_name.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
         let provision_state = state.clone();
         tokio::spawn(async move {
             let result =
-                provision_instance(provision_state.clone(), id.clone(), package, settings).await;
+                provision_instance(provision_state.clone(), id.clone(), name, package, settings)
+                    .await;
             if send.send(result).is_err() {
                 if let Ok(db) = provision_state.db.lock() {
                     let _ = scheduler::abandon(&db, &id);
@@ -172,7 +173,7 @@ async fn start_run(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     } else {
-        let name = format!("ac-{}", preparation.instance_id);
+        let name = preparation.container_name;
         let checked_name = name.clone();
         let active =
             tokio::task::spawn_blocking(move || instance_runtime::is_active(&checked_name))
@@ -203,12 +204,13 @@ async fn start_run(
 async fn provision_instance(
     state: Arc<Control>,
     id: String,
+    name: String,
     package: Package,
     settings: Settings,
 ) -> Result<(), StatusCode> {
     let run_id = id.clone();
     let started = match tokio::task::spawn_blocking(move || {
-        instance_runtime::provision(&run_id, &package, &settings)
+        instance_runtime::provision(&run_id, &name, &package, &settings)
     })
     .await
     {

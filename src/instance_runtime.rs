@@ -27,9 +27,18 @@ fn command(program: &str, args: &[&str]) -> Result<String, RuntimeError> {
 
 pub fn provision(
     id: &str,
+    name: &str,
     package: &Package,
     settings: &Settings,
 ) -> Result<Running, RuntimeError> {
+    if name.len() > 11
+        || !name.starts_with("ac-")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("invalid container name".into());
+    }
     let preview = package.preview()?;
     if !preview.build.lifecycle.is_empty() {
         return Err("this container driver does not support lifecycle hooks".into());
@@ -144,19 +153,17 @@ pub fn provision(
     if !system_path.starts_with("/nix/store/") || system_path.lines().count() != 1 {
         return Err("nix returned an invalid system path".into());
     }
-    let name = format!("ac-{id}");
     if let Err(error) = command(
         "nixos-container",
         &[
             "create",
-            &name,
+            name,
             "--system-path",
             &system_path,
             "--bridge",
             &bridge,
         ],
     ) {
-        let _ = destroy(&name);
         return Err(error);
     }
     let unit = format!("container@{name}.service");
@@ -176,13 +183,16 @@ pub fn provision(
             &limits[2],
         ],
     )
-    .and_then(|_| command("nixos-container", &["start", &name]))
+    .and_then(|_| command("nixos-container", &["start", name]))
     .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
     {
-        let _ = destroy(&name);
+        let _ = destroy(name);
         return Err(err);
     }
-    Ok(Running { name, system_path })
+    Ok(Running {
+        name: name.into(),
+        system_path,
+    })
 }
 
 pub fn destroy(name: &str) -> Result<(), RuntimeError> {

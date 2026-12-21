@@ -50,6 +50,7 @@ pub struct Start {
 pub struct Lease {
     pub agent_id: String,
     pub instance_id: String,
+    pub container_name: String,
     pub run_id: String,
     #[serde(flatten)]
     pub credential: Issued,
@@ -57,6 +58,7 @@ pub struct Lease {
 
 pub struct Preparation {
     pub instance_id: String,
+    pub container_name: String,
     pub package: String,
     pub settings: String,
     pub needs_start: bool,
@@ -96,11 +98,12 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
     if duplicate {
         return Err(Failure::Conflict);
     }
-    let existing: Option<String> = tx.query_row("SELECT id FROM agent_instances WHERE agent_id=?1 AND pool_key=?2 AND state='running' AND retired_at IS NULL AND (SELECT count(*) FROM active_runs WHERE instance_id=agent_instances.id) < ?3 LIMIT 1",params![agent,pool,policy.max_concurrent_tasks],|r|r.get(0)).optional()?;
-    if let Some(instance_id) = existing {
+    let existing: Option<(String, String)> = tx.query_row("SELECT id,container_name FROM agent_instances WHERE agent_id=?1 AND pool_key=?2 AND state='running' AND container_name IS NOT NULL AND retired_at IS NULL AND (SELECT count(*) FROM active_runs WHERE instance_id=agent_instances.id) < ?3 LIMIT 1",params![agent,pool,policy.max_concurrent_tasks],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((instance_id, container_name)) = existing {
         tx.commit()?;
         return Ok(Preparation {
             instance_id,
+            container_name,
             package,
             settings,
             needs_start: false,
@@ -110,16 +113,30 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
     if total >= policy.max_instances || (same > 0 && !matches!(policy.mode, Mode::Shared)) {
         return Err(Failure::Conflict);
     }
-    let instance_id: String =
-        tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    let mut candidate = None;
+    for _ in 0..10 {
+        let id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+        let name = format!("ac-{}", &id[..8]);
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_instances WHERE container_name=?1)",
+            [&name],
+            |r| r.get(0),
+        )?;
+        if !taken {
+            candidate = Some((id, name));
+            break;
+        }
+    }
+    let (instance_id, container_name) = candidate.ok_or(Failure::Storage)?;
     tx.execute(
         "INSERT INTO gateway_agents(id,display_name) VALUES (?1,?1) ON CONFLICT DO NOTHING",
         [&agent],
     )?;
-    tx.execute("INSERT INTO agent_instances(id,agent_id,pool_key,state,blueprint_id) VALUES (?1,?2,?3,'preparing',?4)",params![instance_id,agent,pool,input.blueprint_id])?;
+    tx.execute("INSERT INTO agent_instances(id,agent_id,pool_key,state,blueprint_id,container_name) VALUES (?1,?2,?3,'preparing',?4,?5)",params![instance_id,agent,pool,input.blueprint_id,container_name])?;
     tx.commit()?;
     Ok(Preparation {
         instance_id,
+        container_name,
         package,
         settings,
         needs_start: true,
@@ -127,7 +144,7 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
 }
 
 pub fn ready(db: &Connection, id: &str, name: &str, path: &str) -> rusqlite::Result<()> {
-    let changed=db.execute("UPDATE agent_instances SET state='running',container_name=?2,system_path=?3,started_at=unixepoch(),failure=NULL WHERE id=?1 AND state='preparing'",params![id,name,path])?;
+    let changed=db.execute("UPDATE agent_instances SET state='running',system_path=?3,started_at=unixepoch(),failure=NULL WHERE id=?1 AND state='preparing' AND container_name=?2",params![id,name,path])?;
     if changed != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
@@ -135,12 +152,12 @@ pub fn ready(db: &Connection, id: &str, name: &str, path: &str) -> rusqlite::Res
 }
 
 pub fn recover_preparing(db: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut query = db.prepare("SELECT id FROM agent_instances WHERE state='preparing'")?;
-    let ids: Vec<String> = query
+    let mut query = db.prepare("SELECT container_name FROM agent_instances WHERE state='preparing' AND container_name IS NOT NULL")?;
+    let names: Vec<String> = query
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     db.execute("UPDATE agent_instances SET state='failed',failure='control process restarted during provisioning',retired_at=unixepoch() WHERE state='preparing'",[])?;
-    Ok(ids)
+    Ok(names)
 }
 
 pub fn failed(db: &Connection, id: &str, message: &str) -> rusqlite::Result<()> {
@@ -217,9 +234,9 @@ pub fn start(db: &mut Connection, input: Start) -> Result<Lease, Failure> {
     if duplicate {
         return Err(Failure::Conflict);
     }
-    let existing:Option<String>=tx.query_row("SELECT i.id FROM agent_instances i WHERE agent_id=?1 AND pool_key=?2 AND state='running' AND retired_at IS NULL
- AND (SELECT count(*) FROM active_runs WHERE instance_id=i.id) < ?3 LIMIT 1",params![agent,pool,policy.max_concurrent_tasks],|r|r.get(0)).optional()?;
-    let instance = existing.ok_or(Failure::Conflict)?;
+    let existing:Option<(String,String)>=tx.query_row("SELECT i.id,i.container_name FROM agent_instances i WHERE agent_id=?1 AND pool_key=?2 AND state='running' AND i.container_name IS NOT NULL AND retired_at IS NULL
+ AND (SELECT count(*) FROM active_runs WHERE instance_id=i.id) < ?3 LIMIT 1",params![agent,pool,policy.max_concurrent_tasks],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (instance, container_name) = existing.ok_or(Failure::Conflict)?;
     let run: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     let credential = issue_in(
         &tx,
@@ -250,6 +267,7 @@ pub fn start(db: &mut Connection, input: Start) -> Result<Lease, Failure> {
     Ok(Lease {
         agent_id: agent,
         instance_id: instance,
+        container_name,
         run_id: run,
         credential,
     })
@@ -311,11 +329,12 @@ mod tests {
         let launch = |db: &mut Connection, user: &str, task: &str| {
             let input = req(user, task);
             let pending = prepare(db, &input).unwrap();
+            assert!(pending.container_name.len() <= 11);
             if pending.needs_start {
                 ready(
                     db,
                     &pending.instance_id,
-                    &format!("ac-{}", pending.instance_id),
+                    &pending.container_name,
                     "/nix/store/test",
                 )
                 .unwrap();
@@ -329,6 +348,7 @@ mod tests {
         assert!(start(&mut db, req("alice", "3")).is_err());
         let c = launch(&mut db, "bob", "1");
         assert_ne!(a.instance_id, c.instance_id);
+        assert_ne!(a.container_name, c.container_name);
         assert!(start(&mut db, req("cat", "1")).is_err());
         assert_eq!(
             credentials::authenticate(&path, &a.credential.token)

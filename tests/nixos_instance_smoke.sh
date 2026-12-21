@@ -57,9 +57,14 @@ if ! lease="$(request -X POST -d "$run_body" "$base/api/v1/runs")"; then
   exit 1
 fi
 instance_id="$(jq -r '.instanceId' <<<"$lease")"
+container_name="$(jq -r '.containerName' <<<"$lease")"
 credential_id="$(jq -r '.id' <<<"$lease")"
-systemctl is-active --quiet "container@ac-${instance_id}.service"
+[[ "$container_name" == ac-* && ${#container_name} -le 11 ]] || {
+  echo "Invalid container name in Run response: $container_name" >&2
+  exit 1
+}
+systemctl is-active --quiet "container@${container_name}.service"
 request -X DELETE "$base/api/v1/agent-credentials/$credential_id" >/dev/null
 
-echo "Container ac-${instance_id} started and Run credential was revoked."
+echo "Container ${container_name} for instance ${instance_id} started and Run credential was revoked."
 echo "The control service will reap the idle container on its next cleanup cycle."
