@@ -162,21 +162,7 @@ UI 先查询 `/api/v1/capabilities`，根据当前主机架构、后端安装、
 
 创建失败按阶段清理本次新分配的端口、namespace、临时目录和实例，保留用户已有数据。停止先取消任务和流，再关闭运行时。删除先冻结新任务、停止实例、回收资源；共享卷使用引用计数，不自动删除别的 Agent 数据。宿主重启后根据持久 desiredState 和实例现场对账，决定恢复还是标为 stopped/failed。
 
-## 7. 导入与导出
-
-使用版本化 JSON 描述可移植意图：`apiVersion`、`kind`、名称、spec；示例见 [HOST + Rust 模型代理](../examples/agent-host-gateway.json) 和 [TUN + Built-in](../examples/agent-tun-builtin.json)。以下接口与文件均为拟议契约，当前 runtime 不会直接读取。
-
-导出默认包含：固定版本的软件/skill 引用、模型 profile 引用、网络模式与代理 profile 引用、普通 env、secret 引用、符号化目录引用及卷保留策略。明确排除：secret 明文、登录 Cookie/Token、宿主绝对目录、PID/实时端口、VM 磁盘、任务上下文和历史用量。
-
-导入流程：解析与大小限制 → 版本/schema 校验 → 来源与能力预检 → 目录/secret/provider/proxy/镜像映射 → 差异预览 → 确认保存 → 用户启动。默认导入为 stopped，不能仅上传文件就创建容器、自动启动或覆盖同名实例。未知 schema 字段、版本不兼容、未批准软件来源、不可用组合要给出可定位错误。
-
-示例中的 artifactRef/release-revision 是待绑定的占位引用，真实导入前必须映射到已登记且固定版本的产物。远端 runner 需单独登记身份和受认证的控制通道，不能复用本地免认证假设。
-
-网页可导出单 Agent 或模板集合；集合额外附 requiredBindings 列表。普通 env 若用户放入敏感值，导出预览可将其转为 secretRef；不能承诺仅靠变量名自动识别所有密钥。默认不提供明文 secret 导出功能；备份凭证属于独立的受限备份流程。
-
-导入的 Nix 引用也会引入可执行构建/启动代码。只允许用户预先登记的软件源与固定 revision，预览来源并解析为构建产物。外部 JSON 不能携带任意 Nix 表达式、root shell hook 或动态远程脚本直接交给 helper 执行。
-
-## 8. 管理 API 与持久化
+## 7. 管理 API 与持久化
 
 拟议接口尚未实现：
 
@@ -187,23 +173,18 @@ UI 先查询 `/api/v1/capabilities`，根据当前主机架构、后端安装、
 | `GET/PATCH/DELETE /api/v1/agents/{id}` | 配置与观测状态、版本化更新、异步删除 |
 | `POST /api/v1/agents/{id}/start`、`/stop` | 返回 202 与 job_id |
 | `GET /api/v1/jobs/{id}`、`/events` | 作业状态和 SSE 事件；事件脱敏、有限重放 |
-| `GET /api/v1/agents/{id}/export` | 默认无 secret 的 JSON |
-| `POST /api/v1/import/preview` | 纯校验/映射预览，不启动实例 |
-| `POST /api/v1/import/commit` | 固定预览摘要、版本和映射后保存 stopped 配置；不信任客户端篡改后的预览 |
 
 SQLite 至少保存 agent_specs、spec_revisions、instances、jobs、volumes、port_leases、binding_refs；secret 本体由受限本地凭证库管理。job 保存步骤、资源句柄、错误与恢复点，generation 关联产物和观测状态。启动/删除具有幂等后端操作与补偿记录，数据库回滚不等于 namespace/VM 已经回滚。
 
 所有结构以 schema 管理；UI 表单、导入校验和后端一致使用规范。长耗时构建不占 HTTP 请求直到完成；job 事件与模型 token 流分开。
 
-## 9. 实施顺序
+## 8. 实施顺序
 
 1. 实现配置 schema、SQLite、capabilities、CRUD 与导入/导出预览；保留当前只读面板，新增编辑 UI。启动接口未接入 driver 前明确返回 unsupported，不能返回假成功。
 2. 接入 NixOS/nspawn HOST 后端、workspace/secret/env、动态端口与构建 job。验收网页创建两个 Agent、不同环境变量和目录，独立停止/删除及重启恢复，全程无需 nixos-rebuild。
 3. 接入 Rust 模型代理的 gateway 模式与归属契约；验证 Agent → request → attempts → usage；配置修改在新调用/重启的明确边界生效。
 4. 接入单实例 TUN 和 Built-in 原生客户端。验证 TUN 崩溃、DNS/IPv6、管理通道与宿主路由不受影响；无法观察的 usage 为 unknown。
 5. 再添加 Ubuntu container、KVM/Windows、macOS runner，按真实能力逐项开放 UI。没有安装或没有适配的后端保持不可选。
-
-本次只更新设计与可移植配置示例，不修改正在运行的网络、容器、模型代理或 NixOS 服务。
 
 ## 参考
 

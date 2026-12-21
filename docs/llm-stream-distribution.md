@@ -222,7 +222,7 @@ SQLite 历史与 NixOS StateDirectory 持久化。WAL 允许读写并存，但�
 
 Nix 继续打包 software、skill、默认提示词与 NixOS rootfs；网页保存运行期配置：LLM API/Built-in、HOST/TUN、文件系统、env/secretRef、软件环境和数据保留策略。模型 profile 与端口不写死在 Agent 包内，跨主机配置导出使用符号引用，凭证和运行数据不导出。
 
-完整配置契约与实例管理流程见 [动态管理设计](dynamic-agent-management.md)，示例见 [HOST + Rust 代理](../examples/agent-host-gateway.json)、[TUN + Built-in](../examples/agent-tun-builtin.json)。示例为拟议格式，尚不能直接提交当前 HTTP 服务。
+实例管理的设计背景见 [动态管理设计](dynamic-agent-management.md)。当前可打包的 Agent 定义及导入流程见 [Agent 包分发](distribution.md)。
 
 Rust 模型代理凭证保留在代理侧；builtin 原生客户端凭证按实例绑定，不自动转成共享 API key。宿主基础进程可选择 systemd 自启动；每个 Agent 的创建/停止/删除通过受限 driver 与 transient 运行资源完成，不固化在 NixOS service 声明。
 
