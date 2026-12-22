@@ -242,7 +242,7 @@ function fillSettings(settings) {
   el('network-mode').value = network.mode;
   el('policy').value = instancePolicy.mode;
   el('max-instances').value = instancePolicy.maxInstances;
-  el('max-tasks').value = instancePolicy.maxConcurrentTasks;
+  el('max-tasks').value = 1;
   el('idle').value = instancePolicy.idleTimeoutSeconds;
   el('reap').checked = instancePolicy.destroyOnIdle;
   for (const key of ['cpu', 'memory', 'pids']) el(key).value = resources[key];

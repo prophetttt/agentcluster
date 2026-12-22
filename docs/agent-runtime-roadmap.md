@@ -1,6 +1,6 @@
 # 多用户网络、实例调度与任务执行路线图
 
-目标见 [ADR 0007](adr/0007-user-networks-and-scale-out.md)。代码基线为 `6430bcd`。以下勾选项均为待实施或待验收工作。表名、接口名和参数示例是实现建议。
+目标见 [ADR 0007](adr/0007-user-networks-and-scale-out.md)。0011 已实现部分单机能力，未勾选条目仍有待实施或验收内容。表名、接口名和参数示例是实现建议。
 
 ## 当前调用链
 
@@ -8,14 +8,14 @@
 |---|---|---|
 | 导入 | [pack](../src/blueprint/pack.rs) 收集文本，[preview](../src/blueprint/mod.rs) 静态解析、补默认值并校验 | 预览成功不保证 Nix 构建通过 |
 | 保存 | [控制面](../src/control.rs) 的 POST `/api/v1/agent-blueprints` 保存包、设置、Source 和资产需求 | 保存时不启动容器，也不授权资产 |
-| 申请 | POST `/api/v1/runs` 接收 blueprintId、userId、taskId、ttlSeconds。[scheduler](../src/scheduler.rs) 检查来源、重复任务和容量 | 默认 per-user、每实例 3 个活动 Run。相同池已有实例时不会按方案 B 扩容 |
-| 构建 | [宿主驱动](../src/instance_runtime.rs) 生成 flake，调用 nix build，[mkAgent](../nix/mk-agent.nix) 组合引擎、软件、Skill 和清单 | 缓存键包含整份 settings。首次构建期间 HTTP 请求等待 |
+| 申请 | POST `/api/v1/runs` 接收 blueprintId、userId、taskId、ttlSeconds。[scheduler](../src/scheduler.rs) 检查来源、重复任务和容量 | 可选 projectId 校验个人空间。事务内预留单实例单 Run，忙时扩容，达到上限返回 409，尚未排队 |
+| 构建 | [宿主驱动](../src/instance_runtime.rs) 生成 flake，调用 nix build，[mkAgent](../nix/mk-agent.nix) 组合引擎、软件、Skill 和清单 | 缓存键包含包文件、生成的 flake 和实际构建配置。首次构建期间 HTTP 请求等待 |
 | 启动 | nixos-container 接入全局 AGENTCLUSTER_BRIDGE，设置 CPU、内存、PID 限制，检查 systemd 单元 | running 仅表示容器启动。当前没有启动任务循环 |
 | 凭证 | 每个 Run 的明文写入容器 /run/agentcluster/runs/&lt;runId&gt;.token，SQLite 只保存哈希、归属和交付状态 | 交付后才能认证。撤销和过期触发文件清理，不代表进程已经退出 |
 | 执行 | [ExecutionAdapter](../src/executor_adapter.rs) 定义提交、事件、结果和停止接口 | 只有 MemoryExecutor，控制面尚未调用真实执行器 |
 | 模型 | [Gateway](../src/model_gateway.rs) 校验凭证，转发 Chat Completions 并记录供应商报告的用量 | 尚未打通容器内 Codex 到 Gateway 的完整请求 |
 
-基线实测中，导入测试包返回 201，给 Run 请求加入 goal 返回 422。在 macOS 上合法请求进入启动阶段后返回 503，实例标记 failed，凭证数为零。[现有 smoke](../tests/nixos_instance_smoke.sh) 使用 [pkgs.hello](../tests/nix/runtime/agent.nix)，只检查容器、凭证文件及撤销请求，没有执行 hello。新版凭证交付仍需在 NixOS 验证。
+旧基线 `6430bcd` 实测中，导入测试包返回 201，给 Run 请求加入 goal 返回 422。在 macOS 上合法请求进入启动阶段后返回 503，实例标记 failed，凭证数为零。[现有 smoke](../tests/nixos_instance_smoke.sh) 使用 [pkgs.hello](../tests/nix/runtime/agent.nix)，只检查容器、凭证文件及撤销请求，没有执行 hello。新版凭证交付仍需在 NixOS 验证。
 
 ## 目标流程
 
@@ -30,7 +30,11 @@
 
 ### P0.1 建立任务和实例约束
 
-- [ ] 新增 SQLite 迁移，并在 [GatewayStore](../src/gateway_store.rs) 注册。以下是最小数据模型，沿用已有蓝图、凭证、资产和用量表。
+- [x] 0011 迁移建立个人租户、默认空间、项目归属、用户 Agent、不可变蓝图版本、任务标识与执行代次。升级和旧项目分配见 [README](../README.md)。
+- [x] 在预留事务内固定实例和版本，唯一索引约束并发。启动按 run_id 查询，凭证过期不会释放执行中的 Run。本机按服务角色独占恢复权限。
+- [ ] 在真实执行器开始前调用 mark_executing，确认进程退出后调用 stopped_after_exit。补齐进程对账和多节点所有权交接。现有 leased 状态仅表示交付授权。
+
+- [ ] 新增 SQLite 迁移，并在 [迁移模块](../src/migrations.rs) 注册。以下是最小数据模型，沿用已有蓝图、凭证、资产和用量表。
 
 | 表 | 关键字段和约束 |
 |---|---|
@@ -42,7 +46,7 @@
 | task_artifacts | task_id、run_id、产物引用、版本、访问范围 |
 | agent_credentials | 复用 run_id，关联真实 Run。凭证续期不新增执行记录 |
 
-- [ ] 区分 Task、Run、Instance 三套状态。用部分唯一索引防止同一实例或同一任务同时存在多个未结束 Run，覆盖预留、启动、执行和停止阶段。替换依赖 active_runs 凭证视图的容量及回收判断。
+- [ ] 区分 Task、Run、Instance 三套状态。用部分唯一索引防止同一实例或同一任务同时存在多个未结束 Run，覆盖预留、启动、执行和停止阶段。当前 active_runs 已改为读取 task_runs，仍需验证真实执行进程。
 - [ ] 统一 scheduler::prepare 和 start 的实例选择。后者按已预留的实例 ID 提交，避免重新查询池时选中别的容器。将单实例并发固定为 1，同步更新前端、默认值和已有策略。升级前排空旧 Run，无法可靠归属的旧实例不进入新池。
 - [ ] 支持 scale-out 和 queue。配置宿主总容量、每用户容量、每用户每种 Agent 容量和构建并发上限。排队任务不提前占用凭证。复用需匹配用户、项目、蓝图版本与资源权限。
 

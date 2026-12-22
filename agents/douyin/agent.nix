@@ -56,7 +56,7 @@
   instancePolicy = {
     mode = "per-user";
     maxInstances = 20;
-    maxConcurrentTasks = 3;
+    maxConcurrentTasks = 1;
     idleTimeoutSeconds = 300;
     destroyOnIdle = true;
   };

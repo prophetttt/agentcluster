@@ -27,7 +27,7 @@
     <div><h3>数据库绑定</h3><div id="bindings" class="stack"></div><button class="button secondary small" id="add-binding" type="button">绑定资产</button></div>
     <h3>调度策略</h3>
     <div class="field"><label for="policy">实例分配</label><select id="policy"><option value="per-user">每用户一个实例</option><option value="per-task">每任务一个实例</option></select></div>
-    <div class="row"><label>实例上限<input id="max-instances" type="number" min="1" value="20" required></label><label>每实例并发上限<input id="max-tasks" type="number" min="1" value="3" required></label></div>
+    <div class="row"><label>实例上限<input id="max-instances" type="number" min="1" value="20" required></label><label>每实例并发上限<input id="max-tasks" type="number" value="1" readonly></label></div>
     <label>空闲回收时间（秒）<input id="idle" type="number" min="0" value="600" required></label>
     <label><input id="reap" type="checkbox" checked>空闲后回收调度实例</label>
     <details><summary>高级配置 · DNS、端口、持久化、临时目录与密钥引用</summary>

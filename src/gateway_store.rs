@@ -1,8 +1,6 @@
+#[cfg(test)]
 use crate::api_config;
-use diesel::{
-    Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection, sql_query,
-    sql_types::Text,
-};
+use diesel::{Connection, RunQueryDsl, SqliteConnection, sql_query, sql_types::Text};
 use serde::Serialize;
 use std::{error::Error, path::Path};
 
@@ -93,12 +91,6 @@ diesel::table! {
         first_byte_ms -> Nullable<Integer>,
         duration_ms -> Nullable<Integer>,
     }
-}
-
-#[derive(diesel::QueryableByName)]
-struct MigrationVersion {
-    #[diesel(sql_type = Text)]
-    version: String,
 }
 
 #[derive(diesel::Insertable)]
@@ -208,59 +200,7 @@ struct AttemptTotals {
 
 impl GatewayStore {
     pub fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let mut db = api_config::connect(path)?;
-        db.batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))")?;
-        let applied: Vec<MigrationVersion> =
-            sql_query("SELECT version FROM schema_migrations").load(&mut db)?;
-        for (version, script) in [
-            (
-                "0001_llm_gateway",
-                include_str!("../migrations/0001_llm_gateway.sql"),
-            ),
-            (
-                "0002_source_names",
-                include_str!("../migrations/0002_source_names.sql"),
-            ),
-            (
-                "0003_attempt_timing",
-                include_str!("../migrations/0003_attempt_timing.sql"),
-            ),
-            (
-                "0004_agent_blueprints",
-                include_str!("../migrations/0004_agent_blueprints.sql"),
-            ),
-            (
-                "0005_agent_credentials",
-                include_str!("../migrations/0005_agent_credentials.sql"),
-            ),
-            (
-                "0006_run_scheduling",
-                include_str!("../migrations/0006_run_scheduling.sql"),
-            ),
-            (
-                "0007_agent_packages",
-                include_str!("../migrations/0007_agent_packages.sql"),
-            ),
-            (
-                "0008_instance_lifecycle",
-                include_str!("../migrations/0008_instance_lifecycle.sql"),
-            ),
-            ("0009_assets", include_str!("../migrations/0009_assets.sql")),
-            (
-                "0010_credential_delivery",
-                include_str!("../migrations/0010_credential_delivery.sql"),
-            ),
-        ] {
-            if !applied.iter().any(|row| row.version == version) {
-                db.transaction::<(), diesel::result::Error, _>(|db| {
-                    db.batch_execute(script)?;
-                    sql_query("INSERT INTO schema_migrations (version) VALUES (?1)")
-                        .bind::<Text, _>(version)
-                        .execute(db)?;
-                    Ok(())
-                })?;
-            }
-        }
+        let db = crate::migrations::open(path)?;
         Ok(Self { db })
     }
 
@@ -446,11 +386,11 @@ impl GatewayStore {
         user: Option<&str>,
     ) -> Result<UsageSummary, diesel::result::Error> {
         use diesel::sql_types::Nullable;
-        let requests = sql_query("SELECT COUNT(*) AS request_count FROM llm_requests WHERE (?1 IS NULL OR agent_id = ?1) AND (?2 IS NULL OR task_id = ?2) AND (?3 IS NULL OR user_id=?3)")
+        let requests = sql_query("SELECT COUNT(*) AS request_count FROM llm_requests WHERE (?1 IS NULL OR agent_id = ?1 OR agent_id IN (SELECT id FROM user_agents WHERE blueprint_key=?1)) AND (?2 IS NULL OR task_id = ?2) AND (?3 IS NULL OR user_id=?3)")
             .bind::<Nullable<Text>, _>(agent)
             .bind::<Nullable<Text>, _>(task).bind::<Nullable<Text>, _>(user)
             .get_result::<RequestCount>(&mut self.db)?;
-        let attempts = sql_query("SELECT COUNT(*) AS attempt_count, COALESCE(SUM(CASE WHEN a.status IN ('created', 'connecting', 'streaming') THEN 1 ELSE 0 END), 0) AS pending_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_usage_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_completeness = 'partial' THEN 1 ELSE 0 END), 0) AS partial_usage_attempts, COALESCE(SUM(a.input_tokens), 0) AS input_tokens_known, COALESCE(SUM(a.output_tokens), 0) AS output_tokens_known, COALESCE(SUM(a.cache_read_tokens), 0) AS cache_read_tokens_known, COALESCE(SUM(a.reasoning_tokens), 0) AS reasoning_tokens_known FROM llm_attempts a JOIN llm_requests r ON r.request_id = a.request_id WHERE (?1 IS NULL OR r.agent_id = ?1) AND (?2 IS NULL OR r.task_id = ?2) AND (?3 IS NULL OR user_id=?3)")
+        let attempts = sql_query("SELECT COUNT(*) AS attempt_count, COALESCE(SUM(CASE WHEN a.status IN ('created', 'connecting', 'streaming') THEN 1 ELSE 0 END), 0) AS pending_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_source = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown_usage_attempts, COALESCE(SUM(CASE WHEN a.status NOT IN ('created', 'connecting', 'streaming') AND a.usage_completeness = 'partial' THEN 1 ELSE 0 END), 0) AS partial_usage_attempts, COALESCE(SUM(a.input_tokens), 0) AS input_tokens_known, COALESCE(SUM(a.output_tokens), 0) AS output_tokens_known, COALESCE(SUM(a.cache_read_tokens), 0) AS cache_read_tokens_known, COALESCE(SUM(a.reasoning_tokens), 0) AS reasoning_tokens_known FROM llm_attempts a JOIN llm_requests r ON r.request_id = a.request_id WHERE (?1 IS NULL OR r.agent_id = ?1 OR r.agent_id IN (SELECT id FROM user_agents WHERE blueprint_key=?1)) AND (?2 IS NULL OR r.task_id = ?2) AND (?3 IS NULL OR user_id=?3)")
             .bind::<Nullable<Text>, _>(agent)
             .bind::<Nullable<Text>, _>(task).bind::<Nullable<Text>, _>(user)
             .get_result::<AttemptTotals>(&mut self.db)?;

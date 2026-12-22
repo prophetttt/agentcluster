@@ -9,7 +9,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let command = args
         .next()
-        .ok_or("usage: agentcluster control|api-config|pack [options]")?;
+        .ok_or("usage: agentcluster control|api-config|pack|assign-project [options]")?;
+    if command == "assign-project" {
+        let usage = "usage: agentcluster assign-project PROJECT_ID USER_ID";
+        let id = args.next().ok_or(usage)?.parse::<i64>()?;
+        let user = args.next().ok_or(usage)?;
+        if args.next().is_some() || !agentcluster::source_store::valid_id(&user) {
+            return Err(usage.into());
+        }
+        let path = std::path::PathBuf::from(api_config::database_path());
+        let _owner =
+            agentcluster::ownership::acquire(&path, agentcluster::ownership::Service::Control)?;
+        agentcluster::migrations::open(&path)?;
+        let mut db = rusqlite::Connection::open(path)?;
+        agentcluster::workspace::assign_legacy_project(&mut db, id, &user)?;
+        return Ok(());
+    }
     if command == "pack" {
         let dir = args.next().ok_or("usage: agentcluster pack DIRECTORY")?;
         if args.next().is_some() {
@@ -21,7 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return configure_api(args.collect());
     }
     if command != "control" {
-        return Err("usage: agentcluster control|api-config|pack [options]".into());
+        return Err("usage: agentcluster control|api-config|pack|assign-project [options]".into());
     }
     let mut host = "0.0.0.0".to_owned();
     let mut port = 8080u16;
@@ -34,6 +49,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let token = env::var("AGENTCLUSTER_ADMIN_TOKEN")
         .map_err(|_| "control mode requires AGENTCLUSTER_ADMIN_TOKEN")?;
+    let _owner = agentcluster::ownership::acquire(
+        std::path::Path::new(&api_config::database_path()),
+        agentcluster::ownership::Service::Control,
+    )?;
     let app = control::router(std::path::Path::new(&api_config::database_path()), token)?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("agentcluster listening on {}", listener.local_addr()?);

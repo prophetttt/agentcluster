@@ -91,7 +91,7 @@ in
         "shared"
       ]) "per-user";
       maxInstances = option types.ints.positive 20;
-      maxConcurrentTasks = option types.ints.positive 3;
+      maxConcurrentTasks = option types.ints.positive 1;
       idleTimeoutSeconds = option types.ints.unsigned 600;
       destroyOnIdle = option types.bool true;
     };

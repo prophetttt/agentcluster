@@ -37,6 +37,7 @@ pub(crate) fn connect(path: &Path) -> Result<SqliteConnection, Box<dyn Error>> {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;

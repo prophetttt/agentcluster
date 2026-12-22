@@ -200,6 +200,16 @@ fn allowed_env(key: &str) -> bool {
 }
 
 impl Settings {
+    pub fn decode(version: i64, json: &str) -> serde_json::Result<Self> {
+        match version {
+            1 => serde_json::from_str(json),
+            _ => Err(serde::de::Error::custom("unsupported settings schema")),
+        }
+    }
+    pub fn build_inputs(&self) -> Value {
+        serde_json::json!({"network":{"dns":self.network.dns},"filesystem":{"tmpfs":self.filesystem.tmpfs},"environment":self.environment})
+    }
+
     pub fn bridge_runtime_supported(&self) -> bool {
         self.network.mode == "bridge"
             && self.network.internet
@@ -405,6 +415,26 @@ impl Package {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[test]
+    fn versioned_settings_separate_build_inputs() {
+        let package = Package {
+            files: [(
+                "agent.nix".into(),
+                include_str!("../../tests/nix/runtime/agent.nix").into(),
+            )]
+            .into(),
+        };
+        let settings = package.preview().unwrap().settings;
+        let input = serde_json::to_string(&settings).unwrap();
+        assert!(Settings::decode(2, &input).is_err());
+        let mut changed = Settings::decode(1, &input).unwrap();
+        changed.instance_policy.max_instances += 1;
+        changed.llm.source_ref = Some("different".into());
+        assert_eq!(settings.build_inputs(), changed.build_inputs());
+        changed.environment.insert("LANG".into(), "C".into());
+        assert_ne!(settings.build_inputs(), changed.build_inputs());
+    }
 
     #[test]
     fn container_driver_rejects_settings_it_cannot_enforce() {

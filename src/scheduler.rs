@@ -16,16 +16,21 @@ pub enum Mode {
 pub struct Policy {
     pub mode: Mode,
     pub max_instances: u32,
+    #[serde(deserialize_with = "exclusive_capacity")]
     pub max_concurrent_tasks: u32,
     pub idle_timeout_seconds: u32,
     pub destroy_on_idle: bool,
+}
+// Read legacy positive concurrency settings, but never advertise unsafe sharing.
+fn exclusive_capacity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(d)?.min(1))
 }
 impl Default for Policy {
     fn default() -> Self {
         Self {
             mode: Mode::PerUser,
             max_instances: 20,
-            max_concurrent_tasks: 3,
+            max_concurrent_tasks: 1,
             idle_timeout_seconds: 600,
             destroy_on_idle: true,
         }
@@ -34,7 +39,7 @@ impl Default for Policy {
 impl Policy {
     pub fn valid(&self) -> bool {
         self.max_instances > 0
-            && self.max_concurrent_tasks > 0
+            && self.max_concurrent_tasks == 1
             && !matches!(self.mode, Mode::Shared)
     }
 }
@@ -43,6 +48,7 @@ impl Policy {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Start {
     pub blueprint_id: i64,
+    pub project_id: Option<i64>,
     pub user_id: String,
     pub task_id: String,
     pub ttl_seconds: i64,
@@ -50,6 +56,8 @@ pub struct Start {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lease {
+    pub revision_id: i64,
+    pub generation: i64,
     pub agent_id: String,
     pub instance_id: String,
     pub container_name: String,
@@ -59,6 +67,8 @@ pub struct Lease {
 }
 
 pub struct Preparation {
+    pub run_id: String,
+    pub schema_version: i64,
     pub instance_id: String,
     pub container_name: String,
     pub package: String,
@@ -74,77 +84,103 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
         return Err(Failure::Invalid);
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (agent, profile, policy, package, settings): (String, Option<String>, String, Option<String>, Option<String>) = tx
-        .query_row("SELECT agent_key,llm_source_id,instance_policy,package_files,runtime_settings FROM agent_blueprints WHERE id=?1",[input.blueprint_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))
-        .optional()?.ok_or(Failure::Conflict)?;
-    let package = package.ok_or(Failure::Conflict)?;
-    let settings = settings.ok_or(Failure::Conflict)?;
-    let Some(profile_id) = profile.as_deref() else {
-        return Err(Failure::Conflict);
-    };
-    let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM provider_profiles WHERE id=?1 AND status='active')",
-        [profile_id],
-        |r| r.get(0),
-    )?;
-    if !active {
+    reap(&tx)?;
+    let crate::revisions::Revision {
+        key,
+        revision_id,
+        schema_version,
+        policy,
+        package,
+        settings,
+    } = crate::revisions::current(&tx, input.blueprint_id)?.ok_or(Failure::Conflict)?;
+    let policy: Policy = serde_json::from_str(&policy).map_err(|_| Failure::Storage)?;
+    if !policy.valid() || schema_version != 1 {
         return Err(Failure::Conflict);
     }
-    let policy: Policy = serde_json::from_str(&policy).map_err(|_| Failure::Storage)?;
-    if !policy.valid() {
+    let space = crate::workspace::personal(&tx, &input.user_id)?;
+    let agent = crate::revisions::agent(&tx, &space.tenant_id, &key)?;
+    if let Some(project) = input.project_id {
+        let owned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND workspace_id=?)",
+            params![project, space.workspace_id],
+            |r| r.get(0),
+        )?;
+        if !owned {
+            return Err(Failure::Conflict);
+        }
+    }
+    let scope = params![input.user_id, input.task_id, agent, input.project_id];
+    tx.execute("INSERT INTO tasks(user_id,task_id,agent_id,project_id) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",scope)?;
+    let same_task:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE user_id=? AND task_id=? AND agent_id=? AND project_id IS ?)",scope,|r|r.get(0))?;
+    if !same_task {
         return Err(Failure::Conflict);
     }
     let pool = match policy.mode {
         Mode::PerUser => format!("user:{}", input.user_id),
         Mode::PerTask => format!("task:{}:{}", input.user_id, input.task_id),
-        Mode::Shared => "shared".into(),
+        Mode::Shared => return Err(Failure::Conflict),
     };
-    let duplicate: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.agent_id=?1 AND r.user_id=?2 AND r.task_id=?3)",params![agent,input.user_id,input.task_id],|r|r.get(0))?;
-    if duplicate {
-        return Err(Failure::Conflict);
-    }
-    let existing: Option<(String, String)> = tx.query_row("SELECT id,container_name FROM agent_instances WHERE agent_id=?1 AND pool_key=?2 AND state='running' AND container_name IS NOT NULL AND retired_at IS NULL AND (SELECT count(*) FROM active_runs WHERE instance_id=agent_instances.id) < ?3 LIMIT 1",params![agent,pool,policy.max_concurrent_tasks],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    if let Some((instance_id, container_name)) = existing {
-        tx.commit()?;
-        return Ok(Preparation {
-            instance_id,
-            container_name,
-            package,
-            settings,
-            needs_start: false,
-        });
-    }
-    let (total,same):(u32,u32)=tx.query_row("SELECT count(*),count(*) FILTER(WHERE pool_key=?2) FROM agent_instances WHERE agent_id=?1 AND state IN ('preparing','running') AND retired_at IS NULL",params![agent,pool],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    if total >= policy.max_instances || (same > 0 && !matches!(policy.mode, Mode::Shared)) {
-        return Err(Failure::Conflict);
-    }
-    let mut candidate = None;
-    for _ in 0..10 {
-        let id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-        let name = format!("ac-{}", &id[..8]);
-        let taken: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_instances WHERE container_name=?1)",
-            [&name],
-            |r| r.get(0),
-        )?;
-        if !taken {
-            candidate = Some((id, name));
-            break;
-        }
-    }
-    let (instance_id, container_name) = candidate.ok_or(Failure::Storage)?;
-    tx.execute(
-        "INSERT INTO gateway_agents(id,display_name) VALUES (?1,?1) ON CONFLICT DO NOTHING",
-        [&agent],
+    let busy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM active_runs WHERE user_id=? AND task_id=?)",
+        params![input.user_id, input.task_id],
+        |r| r.get(0),
     )?;
-    tx.execute("INSERT INTO agent_instances(id,agent_id,pool_key,state,blueprint_id,container_name) VALUES (?1,?2,?3,'preparing',?4,?5)",params![instance_id,agent,pool,input.blueprint_id,container_name])?;
+    if busy {
+        return Err(Failure::Conflict);
+    }
+    let existing:Option<(String,String)>=tx.query_row(
+        "SELECT id,container_name FROM agent_instances i
+         WHERE agent_id=?1 AND pool_key=?2 AND revision_id=?3 AND node_id='local' AND project_id IS ?4
+         AND state='running' AND retired_at IS NULL AND container_name IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM active_runs WHERE instance_id=i.id)
+         AND NOT EXISTS(SELECT 1 FROM agent_credentials WHERE instance_id=i.id AND file_removed_at IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM busy_model_instances WHERE instance_id=i.id)
+         LIMIT 1",params![agent,pool,revision_id,input.project_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (instance_id, container_name, needs_start) = if let Some((id, name)) = existing {
+        (id, name, false)
+    } else {
+        let total:u32=tx.query_row("SELECT count(*) FROM agent_instances WHERE blueprint_id=? AND state IN ('preparing','running') AND retired_at IS NULL",[input.blueprint_id],|r|r.get(0))?;
+        if total >= policy.max_instances {
+            return Err(Failure::Conflict);
+        }
+        let mut candidate = None;
+        for _ in 0..10 {
+            let id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            let name = format!("ac-{}", &id[..8]);
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_instances WHERE container_name=?1)",
+                [&name],
+                |r| r.get(0),
+            )?;
+            if !taken {
+                candidate = Some((id, name));
+                break;
+            }
+        }
+        let (instance_id, container_name) = candidate.ok_or(Failure::Storage)?;
+        tx.execute(
+            "INSERT INTO gateway_agents(id,display_name) VALUES (?1,?1) ON CONFLICT DO NOTHING",
+            [&agent],
+        )?;
+        let idle = policy
+            .destroy_on_idle
+            .then_some(policy.idle_timeout_seconds);
+        tx.execute("INSERT INTO agent_instances(id,agent_id,pool_key,state,blueprint_id,container_name,revision_id,idle_seconds,project_id)
+        VALUES (?1,?2,?3,'preparing',?4,?5,?6,?7,?8)",params![instance_id,agent,pool,input.blueprint_id,container_name,revision_id,idle,input.project_id])?;
+        (instance_id, container_name, true)
+    };
+    let run_id=tx.query_row("INSERT INTO task_runs(user_id,task_id,instance_id,revision_id,generation,state)
+        VALUES (?1,?2,?3,?4,(SELECT coalesce(max(generation),0)+1 FROM task_runs WHERE user_id=?1 AND task_id=?2),'reserved')
+        RETURNING run_id",params![input.user_id,input.task_id,instance_id,revision_id],|r|r.get(0))?;
     tx.commit()?;
     Ok(Preparation {
         instance_id,
         container_name,
         package,
         settings,
-        needs_start: true,
+        needs_start,
+        run_id,
+        schema_version,
     })
 }
 
@@ -157,17 +193,18 @@ pub fn ready(db: &Connection, id: &str, name: &str, path: &str) -> rusqlite::Res
 }
 
 pub fn recover_preparing(db: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut query = db.prepare("SELECT container_name FROM agent_instances WHERE state='preparing' AND container_name IS NOT NULL")?;
+    let mut query = db.prepare("SELECT container_name FROM agent_instances WHERE node_id='local' AND state='preparing' AND container_name IS NOT NULL")?;
     let names: Vec<String> = query
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    db.execute("UPDATE agent_instances SET state='failed',failure='control process restarted during provisioning',retired_at=unixepoch() WHERE state='preparing'",[])?;
+    db.execute("UPDATE agent_instances SET state='failed',failure='control process restarted during provisioning',retired_at=unixepoch() WHERE node_id='local' AND state='preparing'",[])?;
     Ok(names)
 }
 
 pub fn recover_undelivered(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("UPDATE task_runs SET state='ended',ended_at=unixepoch() WHERE state IN ('reserved','issuing') AND instance_id IN (SELECT id FROM agent_instances WHERE node_id='local')",[])?;
     db.execute(
-        "UPDATE agent_credentials SET revoked_at=coalesce(revoked_at,unixepoch()) WHERE user_id IS NOT NULL AND delivered_at IS NULL AND revoked_at IS NULL",
+        "UPDATE agent_credentials SET revoked_at=coalesce(revoked_at,unixepoch()) WHERE instance_id IN (SELECT id FROM agent_instances WHERE node_id='local') AND user_id IS NOT NULL AND delivered_at IS NULL AND revoked_at IS NULL",
         [],
     )?;
     Ok(())
@@ -186,7 +223,7 @@ pub fn lost(db: &mut Connection, id: &str) -> rusqlite::Result<()> {
 }
 
 pub fn retired_containers(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut query=db.prepare("SELECT id,container_name FROM agent_instances WHERE state='running' AND retired_at IS NOT NULL AND container_name IS NOT NULL")?;
+    let mut query=db.prepare("SELECT id,container_name FROM agent_instances WHERE node_id='local' AND state='running' AND retired_at IS NOT NULL AND container_name IS NOT NULL")?;
     query
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect()
@@ -197,28 +234,61 @@ pub fn stopped(db: &Connection, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn abandon(db: &Connection, id: &str) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE agent_instances SET retired_at=unixepoch() WHERE id=?1 AND state='running'",
-        [id],
-    )?;
+pub fn abort_reservation(db: &Connection, run: &str) -> rusqlite::Result<()> {
+    db.execute("UPDATE task_runs SET state='ended',ended_at=unixepoch() WHERE run_id=? AND state='reserved'",[run])?;
     Ok(())
 }
 
 pub fn delivered(db: &Connection, credential_id: i64) -> rusqlite::Result<()> {
-    let changed = db.execute(
-        "UPDATE agent_credentials SET delivered_at=unixepoch() WHERE id=?1 AND user_id IS NOT NULL AND revoked_at IS NULL AND expires_at>unixepoch() AND EXISTS (SELECT 1 FROM agent_instances i WHERE i.id=agent_credentials.instance_id AND i.state='running')",
+    let tx = db.unchecked_transaction()?;
+    let updated=tx.execute("UPDATE task_runs SET state='leased'
+        WHERE state='issuing' AND deadline>unixepoch()
+        AND run_id=(SELECT run_id FROM agent_credentials WHERE id=? AND revoked_at IS NULL AND expires_at>unixepoch())
+        AND EXISTS(SELECT 1 FROM agent_instances i WHERE i.id=task_runs.instance_id AND i.state='running' AND i.retired_at IS NULL)",[credential_id])?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.execute(
+        "UPDATE agent_credentials SET delivered_at=unixepoch() WHERE id=?",
         [credential_id],
     )?;
+    tx.commit()
+}
+
+// Legacy DELETE explicitly cancels a lease. An executor must acknowledge exit before reuse.
+pub fn cancel(db: &Connection, credential_id: i64) -> rusqlite::Result<usize> {
+    let tx = db.unchecked_transaction()?;
+    let count = crate::credentials::revoke(&tx, credential_id)?;
+    tx.execute("UPDATE task_runs SET
+        state=CASE WHEN state IN ('executing','stopping') THEN 'stopping' ELSE 'ended' END,
+        ended_at=CASE WHEN state IN ('executing','stopping') THEN NULL ELSE unixepoch() END
+        WHERE run_id=(SELECT run_id FROM agent_credentials WHERE id=? AND user_id IS NOT NULL) AND ended_at IS NULL",[credential_id])?;
+    tx.commit()?;
+    Ok(count)
+}
+
+pub fn mark_executing(db: &Connection, run: &str) -> rusqlite::Result<()> {
+    let changed=db.execute("UPDATE task_runs SET state='executing' WHERE run_id=? AND state='leased' AND deadline>unixepoch()",[run])?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+}
+
+pub fn stopped_after_exit(db: &mut Connection, run: &str) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    let changed=tx.execute("UPDATE task_runs SET state='ended',ended_at=unixepoch() WHERE run_id=? AND state IN ('executing','stopping')",[run])?;
     if changed != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    Ok(())
+    tx.execute("UPDATE agent_credentials SET revoked_at=unixepoch() WHERE run_id=? AND user_id IS NOT NULL AND revoked_at IS NULL",[run])?;
+    tx.commit()
 }
 
 pub fn credentials_to_remove(db: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
     let mut query = db.prepare(
-        "SELECT c.id,i.container_name,c.run_id FROM agent_credentials c JOIN agent_instances i ON i.id=c.instance_id WHERE c.user_id IS NOT NULL AND c.file_removed_at IS NULL AND (c.revoked_at IS NOT NULL OR c.expires_at<=unixepoch()) AND i.state='running' AND i.container_name IS NOT NULL AND c.run_id IS NOT NULL",
+        "SELECT c.id,i.container_name,c.run_id FROM agent_credentials c JOIN agent_instances i ON i.id=c.instance_id WHERE i.node_id='local' AND c.user_id IS NOT NULL AND c.file_removed_at IS NULL AND (c.revoked_at IS NOT NULL OR c.expires_at<=unixepoch()) AND i.state='running' AND i.container_name IS NOT NULL AND c.run_id IS NOT NULL",
     )?;
     query
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -233,87 +303,68 @@ pub fn credential_file_removed(db: &Connection, id: i64) -> rusqlite::Result<()>
     Ok(())
 }
 
-pub fn reap(db: &Connection) -> rusqlite::Result<usize> {
+fn expire(db: &Connection) -> rusqlite::Result<()> {
+    // Only leases without an executing process can time out automatically.
     db.execute(
-        "UPDATE agent_instances AS i SET retired_at=unixepoch()
- WHERE retired_at IS NULL AND idle_seconds IS NOT NULL
- AND coalesce((SELECT max(min(coalesce(revoked_at,expires_at),expires_at)) FROM agent_credentials
- WHERE instance_id=i.id),i.started_at+30) + idle_seconds <= unixepoch()
- AND NOT EXISTS (SELECT 1 FROM llm_requests r WHERE r.instance_id=i.id AND r.status IN ('admitted','queued','running'))",
+        "UPDATE task_runs SET state='ended',ended_at=deadline
+        WHERE state IN ('issuing','leased') AND deadline<=unixepoch()",
         [],
-    )
+    )?;
+    Ok(())
 }
 
-pub fn start(db: &mut Connection, input: Start) -> Result<Lease, Failure> {
-    if !crate::source_store::valid_id(&input.user_id)
-        || !crate::source_store::valid_id(&input.task_id)
-        || !(1..=3600).contains(&input.ttl_seconds)
-    {
+pub fn reap(db: &Connection) -> rusqlite::Result<usize> {
+    expire(db)?;
+    db.execute("UPDATE agent_instances AS i SET retired_at=unixepoch()
+        WHERE state='running' AND node_id='local' AND retired_at IS NULL
+        AND NOT EXISTS(SELECT 1 FROM active_runs WHERE instance_id=i.id)
+        AND NOT EXISTS(SELECT 1 FROM busy_model_instances WHERE instance_id=i.id)
+        AND ( (idle_seconds IS NOT NULL AND coalesce((SELECT max(ended_at) FROM task_runs WHERE instance_id=i.id),started_at)+idle_seconds<=unixepoch())
+        OR revision_id<>(SELECT max(id) FROM blueprint_revisions WHERE blueprint_key=(SELECT blueprint_key FROM user_agents WHERE id=i.agent_id)))",[])
+}
+
+pub fn start(db: &mut Connection, run: &str, ttl_seconds: i64) -> Result<Lease, Failure> {
+    if !(1..=3600).contains(&ttl_seconds) {
         return Err(Failure::Invalid);
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    reap(&tx)?;
-    let (agent, profile, json): (String, Option<String>, String) = tx
-        .query_row(
-            "SELECT agent_key,llm_source_id,instance_policy FROM agent_blueprints WHERE id=?1",
-            [input.blueprint_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .ok_or(Failure::Conflict)?;
-    let source = profile
-        .as_deref()
-        .and_then(|s| s.strip_prefix("source:"))
-        .ok_or(Failure::Conflict)?;
-    let policy: Policy = serde_json::from_str(&json).map_err(|_| Failure::Storage)?;
-    if !policy.valid() {
-        return Err(Failure::Conflict);
-    }
-    let pool = match policy.mode {
-        Mode::PerUser => format!("user:{}", input.user_id),
-        Mode::PerTask => format!("task:{}:{}", input.user_id, input.task_id),
-        Mode::Shared => "shared".into(),
-    };
-    let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.agent_id=?1 AND r.user_id=?2 AND r.task_id=?3)",params![agent,input.user_id,input.task_id],|r|r.get(0))?;
-    if duplicate {
-        return Err(Failure::Conflict);
-    }
-    let existing:Option<(String,String)>=tx.query_row("SELECT i.id,i.container_name FROM agent_instances i WHERE agent_id=?1 AND pool_key=?2 AND state='running' AND i.container_name IS NOT NULL AND retired_at IS NULL
- AND (SELECT count(*) FROM active_runs WHERE instance_id=i.id) < ?3 LIMIT 1",params![agent,pool,policy.max_concurrent_tasks],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let (instance, container_name) = existing.ok_or(Failure::Conflict)?;
-    let run: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    let (instance,container_name,agent,user,task,profile,revision_id,generation):
+        (String,String,String,String,String,String,i64,i64)=tx.query_row(
+        "SELECT i.id,i.container_name,i.agent_id,r.user_id,r.task_id,b.source_ref,r.revision_id,r.generation
+         FROM task_runs r JOIN agent_instances i ON i.id=r.instance_id AND i.revision_id=r.revision_id
+         JOIN blueprint_revisions b ON b.id=r.revision_id
+         WHERE r.run_id=? AND r.state='reserved' AND i.state='running' AND i.retired_at IS NULL",
+         [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))
+         .optional()?.ok_or(Failure::Conflict)?;
+    let source = profile.strip_prefix("source:").ok_or(Failure::Conflict)?;
     let credential = issue_in(
         &tx,
         Issue {
             agent_id: agent.clone(),
             instance_id: instance.clone(),
             source_id: Some(source.into()),
-            task_id: Some(input.task_id),
-            run_id: Some(run.clone()),
-            ttl_seconds: input.ttl_seconds,
+            task_id: Some(task),
+            run_id: Some(run.into()),
+            ttl_seconds,
         },
     )?;
     tx.execute(
-        "UPDATE agent_instances SET pool_key=?2,idle_seconds=?3 WHERE id=?1",
-        params![
-            instance,
-            pool,
-            policy
-                .destroy_on_idle
-                .then_some(policy.idle_timeout_seconds)
-        ],
+        "UPDATE agent_credentials SET user_id=? WHERE id=?",
+        params![user, credential.id],
     )?;
     tx.execute(
-        "UPDATE agent_credentials SET user_id=?2 WHERE id=?1",
-        params![credential.id, input.user_id],
+        "UPDATE task_runs SET deadline=unixepoch()+?,state='issuing' WHERE run_id=?",
+        params![ttl_seconds, run],
     )?;
     tx.commit()?;
     Ok(Lease {
         agent_id: agent,
         instance_id: instance,
         container_name,
-        run_id: run,
+        run_id: run.into(),
         credential,
+        revision_id,
+        generation,
     })
 }
 
@@ -367,6 +418,63 @@ mod tests {
         );
     }
     #[test]
+    fn concurrent_reservation_pins_exact_revision() {
+        let path = std::env::temp_dir().join(format!("ac-race-{}.sqlite", std::process::id()));
+        source_store::save(
+            &path,
+            source_store::SourceInput {
+                id: "primary".into(),
+                name: "test".into(),
+                protocol: "openai-chat".into(),
+                upstream_base: "https://example.org/v1".into(),
+                provider_key: Some("test".into()),
+            },
+        )
+        .unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        db.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,llm_source_id,network_mode,filesystem_mode,package_files,runtime_settings) VALUES ('a','agent.nix','{}','engine','source:primary','bridge','isolated','{}','{}')",[]).unwrap();
+        let id = db.last_insert_rowid();
+        let rev = crate::revisions::publish(&db, id).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let reserve = || {
+            let mut db = Connection::open(&path).unwrap();
+            barrier.wait();
+            prepare(
+                &mut db,
+                &Start {
+                    blueprint_id: id,
+                    project_id: None,
+                    user_id: "alice".into(),
+                    task_id: "race".into(),
+                    ttl_seconds: 60,
+                },
+            )
+        };
+        let winner = std::thread::scope(|s| {
+            let a = s.spawn(reserve);
+            let b = s.spawn(reserve);
+            match (a.join().unwrap(), b.join().unwrap()) {
+                (Ok(p), Err(Failure::Conflict)) | (Err(Failure::Conflict), Ok(p)) => p,
+                _ => panic!("expected one reservation"),
+            }
+        });
+        let next = crate::revisions::publish(&db, id).unwrap();
+        ready(
+            &db,
+            &winner.instance_id,
+            &winner.container_name,
+            "/nix/store/test",
+        )
+        .unwrap();
+        let lease = start(&mut db, &winner.run_id, 60).unwrap();
+        assert_eq!(lease.revision_id, rev);
+        assert_ne!(rev, next);
+        assert_eq!(lease.instance_id, winner.instance_id);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn isolation_capacity_and_recycling() {
         let path = std::env::temp_dir().join(format!("schedule-{}.sqlite", std::process::id()));
         source_store::save(
@@ -381,15 +489,17 @@ mod tests {
         )
         .unwrap();
         let mut db = Connection::open(&path).unwrap();
-        db.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,llm_source_id,network_mode,filesystem_mode,instance_policy,package_files,runtime_settings) VALUES ('a','a.nix','{}','engine','source:primary','bridge','isolated',?1,'{}','{}')",[r#"{"maxInstances":2,"maxConcurrentTasks":2,"idleTimeoutSeconds":0}"#]).unwrap();
+        db.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,llm_source_id,network_mode,filesystem_mode,instance_policy,package_files,runtime_settings) VALUES ('a','a.nix','{}','engine','source:primary','bridge','isolated',?1,'{}','{}')",[r#"{"maxInstances":4,"maxConcurrentTasks":2,"idleTimeoutSeconds":0}"#]).unwrap();
         let id = db.last_insert_rowid();
+        let first = crate::revisions::publish(&db, id).unwrap();
         let req = |u: &str, t: &str| Start {
             blueprint_id: id,
+            project_id: None,
             user_id: u.into(),
             task_id: t.into(),
             ttl_seconds: 60,
         };
-        assert!(start(&mut db, req("alice", "1")).is_err());
+        assert!(start(&mut db, "missing", 60).is_err());
         let launch = |db: &mut Connection, user: &str, task: &str| {
             let input = req(user, task);
             let pending = prepare(db, &input).unwrap();
@@ -403,7 +513,10 @@ mod tests {
                 )
                 .unwrap();
             }
-            let lease = start(db, input).unwrap();
+            assert!(prepare(db, &input).is_err());
+            let lease = start(db, &pending.run_id, input.ttl_seconds).unwrap();
+            assert_eq!(pending.instance_id, lease.instance_id);
+            assert!(start(db, &pending.run_id, 60).is_err());
             assert!(
                 credentials::authenticate(&path, &lease.credential.token)
                     .unwrap()
@@ -419,14 +532,25 @@ mod tests {
         };
         let a = launch(&mut db, "alice", "1");
         assert!(serde_json::to_value(&a).unwrap().get("token").is_none());
+        let workspace:String=db.query_row("SELECT w.id FROM workspaces w JOIN tenants t ON t.id=w.tenant_id WHERE owner_user_id='alice'",[],|r|r.get(0)).unwrap();
+        db.execute(
+            "INSERT INTO projects(name,workspace_id) VALUES ('website',?)",
+            [workspace],
+        )
+        .unwrap();
+        let mut other = req("bob", "attempt");
+        other.project_id = Some(db.last_insert_rowid());
+        assert!(matches!(prepare(&mut db, &other), Err(Failure::Conflict)));
         let b = launch(&mut db, "alice", "2");
-        assert_eq!(a.instance_id, b.instance_id);
+        assert_ne!(a.instance_id, b.instance_id);
+        assert_eq!(a.agent_id, b.agent_id);
+        assert_eq!(first, a.revision_id);
         assert_ne!(a.run_id, b.run_id);
-        assert!(start(&mut db, req("alice", "3")).is_err());
+        assert!(prepare(&mut db, &req("alice", "1")).is_err());
         let c = launch(&mut db, "bob", "1");
         assert_ne!(a.instance_id, c.instance_id);
         assert_ne!(a.container_name, c.container_name);
-        assert!(start(&mut db, req("cat", "1")).is_err());
+        assert_ne!(a.agent_id, c.agent_id);
         assert_eq!(
             credentials::authenticate(&path, &a.credential.token)
                 .unwrap()
@@ -458,10 +582,40 @@ mod tests {
                 .request_count,
             2
         );
+        let key: String = db
+            .query_row(
+                "SELECT agent_key FROM agent_blueprints WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .usage_summary(Some(&key), None, None)
+                .unwrap()
+                .request_count,
+            2
+        );
+        assert_eq!(
+            store
+                .usage_summary(Some(&a.agent_id), None, None)
+                .unwrap()
+                .request_count,
+            1
+        );
         let summary = store.usage_summary(None, Some("1"), Some("alice")).unwrap();
         assert_eq!((summary.request_count, summary.attempt_count), (1, 1));
         drop(store);
-        let pending = start(&mut db, req("bob", "pending")).unwrap();
+        let reserved = prepare(&mut db, &req("bob", "pending")).unwrap();
+        assert!(prepare(&mut db, &req("cat", "1")).is_err());
+        ready(
+            &db,
+            &reserved.instance_id,
+            &reserved.container_name,
+            "/nix/store/test",
+        )
+        .unwrap();
+        let pending = start(&mut db, &reserved.run_id, 60).unwrap();
         recover_undelivered(&db).unwrap();
         assert!(
             credentials::authenticate(&path, &pending.credential.token)
@@ -474,7 +628,10 @@ mod tests {
                 .iter()
                 .any(|(id, _, _)| *id == pending.credential.id)
         );
+        assert_eq!(reap(&db).unwrap(), 1);
         credentials::revoke(&db, a.credential.id).unwrap();
+        assert!(prepare(&mut db, &req("alice", "1")).is_err());
+        cancel(&db, a.credential.id).unwrap();
         assert!(
             credentials_to_remove(&db)
                 .unwrap()
@@ -491,24 +648,43 @@ mod tests {
                 .all(|(id, _, _)| *id != a.credential.id)
         );
         assert_eq!(reap(&db).unwrap(), 0);
-        assert!(start(&mut db, req("alice", "2")).is_err());
-        credentials::revoke(&db, b.credential.id).unwrap();
+        assert!(prepare(&mut db, &req("alice", "2")).is_err());
+        mark_executing(&db, &b.run_id).unwrap();
+        db.execute(
+            "UPDATE task_runs SET deadline=0 WHERE run_id=?",
+            [&b.run_id],
+        )
+        .unwrap();
+        cancel(&db, b.credential.id).unwrap();
         assert_eq!(reap(&db).unwrap(), 0);
+        assert!(prepare(&mut db, &req("alice", "2")).is_err());
+        stopped_after_exit(&mut db, &b.run_id).unwrap();
+        assert_eq!(reap(&db).unwrap(), 1);
         db.execute(
             "UPDATE llm_requests SET status='succeeded' WHERE instance_id=?1",
             [&a.instance_id],
         )
         .unwrap();
         assert_eq!(reap(&db).unwrap(), 1);
+        let next = crate::revisions::publish(&db, id).unwrap();
+        assert!(
+            db.execute(
+                "UPDATE blueprint_revisions SET schema_version=2 WHERE id=?",
+                [first]
+            )
+            .is_err()
+        );
         let retry = launch(&mut db, "alice", "1");
         assert_ne!(retry.instance_id, a.instance_id);
+        assert_eq!(retry.generation, 2);
+        assert_eq!(retry.revision_id, next);
         lost(&mut db, &retry.instance_id).unwrap();
         assert!(
             credentials::authenticate(&path, &retry.credential.token)
                 .unwrap()
                 .is_none()
         );
-        credentials::revoke(&db, c.credential.id).unwrap();
+        cancel(&db, c.credential.id).unwrap();
         db.execute(
             "UPDATE llm_requests SET status='succeeded' WHERE instance_id=?1",
             [&c.instance_id],
@@ -517,9 +693,9 @@ mod tests {
         reap(&db).unwrap();
         let failed_input = req("denied", "1");
         let pending = prepare(&mut db, &failed_input).unwrap();
-        assert!(start(&mut db, req("denied", "1")).is_err());
+        assert!(start(&mut db, &pending.run_id, 60).is_err());
         failed(&db, &pending.instance_id, "container start failed").unwrap();
-        assert!(start(&mut db, req("denied", "1")).is_err());
+        assert!(start(&mut db, &pending.run_id, 60).is_err());
         let replacement = prepare(&mut db, &failed_input).unwrap();
         assert_ne!(replacement.instance_id, pending.instance_id);
         drop(db);

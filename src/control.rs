@@ -18,6 +18,7 @@ use std::{
 };
 
 struct Control {
+    runtime: Arc<dyn instance_runtime::RuntimeDriver>,
     db: Mutex<Connection>,
     db_path: PathBuf,
     token: String,
@@ -41,11 +42,11 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    GatewayStore::open(path)?;
+    agentcluster::migrations::open(path)?;
     let db = Connection::open(path)?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);")?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")?;
     let state = Arc::new(Control {
+        runtime: Arc::new(instance_runtime::LocalNixos),
         db: Mutex::new(db),
         db_path: path.to_path_buf(),
         token,
@@ -58,10 +59,12 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         scheduler::recover_undelivered(&db)?;
         scheduler::recover_preparing(&db)?
     };
+    let cleanup_driver = state.runtime.clone();
     let weak = Arc::downgrade(&state);
     tokio::spawn(async move {
         for name in stale {
-            let _ = tokio::task::spawn_blocking(move || instance_runtime::destroy(&name)).await;
+            let driver = cleanup_driver.clone();
+            let _ = tokio::task::spawn_blocking(move || driver.destroy(&name)).await;
         }
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
@@ -73,10 +76,10 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
                 Vec::new()
             };
             for (credential_id, name, run_id) in expired {
-                let removed = tokio::task::spawn_blocking(move || {
-                    instance_runtime::remove_run_token(&name, &run_id)
-                })
-                .await;
+                let driver = state.runtime.clone();
+                let removed =
+                    tokio::task::spawn_blocking(move || driver.remove_run_token(&name, &run_id))
+                        .await;
                 if matches!(removed, Ok(Ok(()))) {
                     if let Ok(db) = state.db.lock() {
                         let _ = scheduler::credential_file_removed(&db, credential_id);
@@ -92,8 +95,8 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
                 Vec::new()
             };
             for (id, name) in retired {
-                let result =
-                    tokio::task::spawn_blocking(move || instance_runtime::destroy(&name)).await;
+                let driver = state.runtime.clone();
+                let result = tokio::task::spawn_blocking(move || driver.destroy(&name)).await;
                 if matches!(result, Ok(Ok(()))) {
                     if let Ok(db) = state.db.lock() {
                         let _ = scheduler::stopped(&db, &id);
@@ -143,20 +146,43 @@ async fn start_run(
     Json(input): Json<scheduler::Start>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
     authorized(&headers, &state, true)?;
-    let preparation = {
-        let mut db = state
-            .db
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        scheduler::prepare(&mut db, &input).map_err(|e| match e {
-            credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
-            credentials::Failure::Conflict => StatusCode::CONFLICT,
-            credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
-        })?
-    };
+    let lease = tokio::spawn(async move {
+        let preparation = {
+            let mut db = state
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            scheduler::prepare(&mut db, &input).map_err(|e| match e {
+                credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
+                credentials::Failure::Conflict => StatusCode::CONFLICT,
+                credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+            })?
+        };
+        let run_id = preparation.run_id.clone();
+        let result = launch(state.clone(), preparation, input.ttl_seconds).await;
+        if result.is_err() {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            scheduler::abort_reservation(&db, &run_id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        result
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(lease)))
+}
+
+async fn launch(
+    state: Arc<Control>,
+    preparation: scheduler::Preparation,
+    ttl_seconds: i64,
+) -> Result<scheduler::Lease, StatusCode> {
     if preparation.needs_start {
         let decoded = serde_json::from_str::<Package>(&preparation.package).and_then(|package| {
-            serde_json::from_str::<Settings>(&preparation.settings)
+            Settings::decode(preparation.schema_version, &preparation.settings)
                 .map(|settings| (package, settings))
         });
         let (package, settings) = match decoded {
@@ -170,28 +196,14 @@ async fn start_run(
         };
         let id = preparation.instance_id.clone();
         let name = preparation.container_name.clone();
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let provision_state = state.clone();
-        tokio::spawn(async move {
-            let result =
-                provision_instance(provision_state.clone(), id.clone(), name, package, settings)
-                    .await;
-            if send.send(result).is_err() {
-                if let Ok(db) = provision_state.db.lock() {
-                    let _ = scheduler::abandon(&db, &id);
-                }
-            }
-        });
-        receive
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        provision_instance(state.clone(), id, name, package, settings).await?;
     } else {
         let name = preparation.container_name;
         let checked_name = name.clone();
-        let active =
-            tokio::task::spawn_blocking(move || instance_runtime::is_active(&checked_name))
-                .await
-                .unwrap_or(false);
+        let driver = state.runtime.clone();
+        let active = tokio::task::spawn_blocking(move || driver.is_active(&checked_name))
+            .await
+            .unwrap_or(false);
         if !active {
             let mut db = state
                 .db
@@ -207,21 +219,13 @@ async fn start_run(
             .db
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        scheduler::start(&mut db, input).map_err(|e| match e {
+        scheduler::start(&mut db, &preparation.run_id, ttl_seconds).map_err(|e| match e {
             credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
             credentials::Failure::Conflict => StatusCode::CONFLICT,
             credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
         })?
     };
-    let (send, receive) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let result = deliver_credential(state, lease).await;
-        let _ = send.send(result);
-    });
-    let lease = receive
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(lease)))
+    deliver_credential(state, lease).await
 }
 
 async fn deliver_credential(
@@ -232,13 +236,12 @@ async fn deliver_credential(
     let name = lease.container_name.clone();
     let run_id = lease.run_id.clone();
     let token = std::mem::take(&mut lease.credential.token);
-    let delivered = tokio::task::spawn_blocking(move || {
-        instance_runtime::deliver_run_token(&name, &run_id, &token)
-    })
-    .await;
+    let driver = state.runtime.clone();
+    let delivered =
+        tokio::task::spawn_blocking(move || driver.deliver_run_token(&name, &run_id, &token)).await;
     if !matches!(delivered, Ok(Ok(()))) {
         if let Ok(db) = state.db.lock() {
-            let _ = credentials::revoke(&db, credential_id);
+            let _ = scheduler::cancel(&db, credential_id);
         }
         eprintln!("gateway credential delivery failed for {credential_id}: {delivered:?}");
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -252,13 +255,12 @@ async fn deliver_credential(
         });
     if marked.is_err() {
         if let Ok(db) = state.db.lock() {
-            let _ = credentials::revoke(&db, credential_id);
+            let _ = scheduler::cancel(&db, credential_id);
         }
         let name = lease.container_name.clone();
         let run_id = lease.run_id.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || instance_runtime::remove_run_token(&name, &run_id))
-                .await;
+        let driver = state.runtime.clone();
+        let _ = tokio::task::spawn_blocking(move || driver.remove_run_token(&name, &run_id)).await;
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
     Ok(lease)
@@ -272,8 +274,9 @@ async fn provision_instance(
     settings: Settings,
 ) -> Result<(), StatusCode> {
     let run_id = id.clone();
+    let driver = state.runtime.clone();
     let started = match tokio::task::spawn_blocking(move || {
-        instance_runtime::provision(&run_id, &name, &package, &settings)
+        driver.provision(&run_id, &name, &package, &settings)
     })
     .await
     {
@@ -295,9 +298,8 @@ async fn provision_instance(
                 scheduler::ready(&db, &id, &runtime.name, &runtime.system_path)
             };
             if ready.is_err() {
-                let _ =
-                    tokio::task::spawn_blocking(move || instance_runtime::destroy(&runtime.name))
-                        .await;
+                let driver = state.runtime.clone();
+                let _ = tokio::task::spawn_blocking(move || driver.destroy(&runtime.name)).await;
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
             Ok(())
@@ -323,7 +325,7 @@ async fn revoke_credential(
         .db
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    match credentials::revoke(&db, id) {
+    match scheduler::cancel(&db, id) {
         Ok(0) => Err(StatusCode::NOT_FOUND),
         Ok(_) => Ok(StatusCode::NO_CONTENT),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -362,6 +364,16 @@ fn authorized(headers: &HeaderMap, state: &Control, writing: bool) -> Result<(),
     Ok(())
 }
 
+// Only accepted after administrator authentication. No end-user identity is inferred from an untrusted request.
+fn project_user(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    let user = match headers.get("x-agentcluster-user") {
+        Some(value) => value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?,
+        None => "admin",
+    };
+    source_store::valid_id(user)
+        .then_some(user)
+        .ok_or(StatusCode::BAD_REQUEST)
+}
 async fn list(
     State(state): State<Arc<Control>>,
     headers: HeaderMap,
@@ -372,10 +384,10 @@ async fn list(
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut query = db
-        .prepare("SELECT id, name FROM projects ORDER BY id DESC")
+        .prepare("SELECT p.id,p.name FROM projects p JOIN workspaces w ON p.workspace_id=w.id JOIN tenants t ON t.id=w.tenant_id WHERE t.owner_user_id=? ORDER BY p.id DESC")
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rows = query
-        .query_map([], |row| {
+        .query_map([project_user(&headers)?], |row| {
             Ok(Project {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -402,8 +414,17 @@ async fn create(
         .db
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db.execute("INSERT INTO projects (name) VALUES (?1)", params![name])
+    let tx = db
+        .unchecked_transaction()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let space = agentcluster::workspace::personal(&tx, project_user(&headers)?)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "INSERT INTO projects(name,workspace_id) VALUES (?,?)",
+        params![name, space.workspace_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((
         StatusCode::CREATED,
         Json(Project {
@@ -644,6 +665,7 @@ async fn preview_blueprint(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Blueprint {
+    revision_id: Option<i64>,
     package: Option<Package>,
     settings: Option<Settings>,
     instance_policy: scheduler::Policy,
@@ -665,6 +687,7 @@ fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
     let files: Option<String> = row.get(12)?;
     let settings: Option<String> = row.get(13)?;
     Ok(Blueprint {
+        revision_id: row.get(14)?,
         package: files
             .map(|v| serde_json::from_str(&v))
             .transpose()
@@ -689,7 +712,7 @@ fn blueprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Blueprint> {
     })
 }
 
-const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, created_at,instance_policy,agent_key,package_files,runtime_settings";
+const BLUEPRINT_COLUMNS: &str = "id, name, nix_file_name, nix_source, stream_loop_engine, llm_source_id, network_mode, filesystem_mode, filesystem_ref, created_at,instance_policy,agent_key,package_files,runtime_settings,(SELECT max(id) FROM blueprint_revisions WHERE blueprint_key=agent_blueprints.agent_key)";
 
 async fn list_blueprints(
     State(state): State<Arc<Control>>,
@@ -701,9 +724,9 @@ async fn list_blueprints(
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut query = db
-        .prepare(&format!(
-            "SELECT id,name,nix_file_name,'',stream_loop_engine,llm_source_id,network_mode,filesystem_mode,filesystem_ref,created_at,instance_policy,agent_key,NULL,NULL FROM agent_blueprints ORDER BY id DESC"
-        ))
+        .prepare(
+            "SELECT id,name,nix_file_name,'',stream_loop_engine,llm_source_id,network_mode,filesystem_mode,filesystem_ref,created_at,instance_policy,agent_key,NULL,NULL,(SELECT max(id) FROM blueprint_revisions WHERE blueprint_key=agent_blueprints.agent_key) FROM agent_blueprints ORDER BY id DESC"
+        )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rows = query
         .query_map([], blueprint_row)
@@ -771,24 +794,10 @@ async fn update_settings(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(storage_error)?;
-    let agent: String = tx
-        .query_row(
-            "SELECT agent_key FROM agent_blueprints WHERE id=?1 AND package_files IS NOT NULL",
-            [id],
-            |row| row.get(0),
-        )
-        .map_err(|_| (StatusCode::NOT_FOUND, "请先导入 v1 包".into()))?;
-    let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_instances i WHERE i.agent_id=?1 AND i.state='preparing' UNION ALL SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.agent_id=?1)",
-        [&agent],|r|r.get(0)
-    ).map_err(storage_error)?;
-    if active {
-        return Err((
-            StatusCode::CONFLICT,
-            "请等待当前 Run 结束后再更新配置".into(),
-        ));
+    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_blueprints WHERE id=? AND package_files IS NOT NULL)",[id],|row|row.get(0)).map_err(storage_error)?;
+    if !exists {
+        return Err((StatusCode::NOT_FOUND, "请先导入 v1 包".into()));
     }
-    tx.execute("UPDATE agent_instances SET retired_at=unixepoch() WHERE agent_id=?1 AND retired_at IS NULL",[agent]).map_err(storage_error)?;
     let saved = save_settings(&tx, id, &settings)?;
     tx.commit().map_err(storage_error)?;
     Ok(Json(saved))
@@ -879,6 +888,7 @@ fn save_settings(
     let runtime = serde_json::to_string(settings).map_err(|e| bad_definition(e.to_string()))?;
     tx.execute("UPDATE agent_blueprints SET llm_source_id=?2,network_mode=?3,filesystem_mode=?4,filesystem_ref=?5,instance_policy=?6,runtime_settings=?7 WHERE id=?1",
         params![id,profile,settings.network.mode,mode,mount.map(|m|&m.source_ref),policy,runtime]).map_err(storage_error)?;
+    agentcluster::revisions::publish(tx, id).map_err(storage_error)?;
     tx.query_row(
         &format!("SELECT {BLUEPRINT_COLUMNS} FROM agent_blueprints WHERE id=?1"),
         [id],
@@ -929,6 +939,7 @@ mod tests {
         ));
         let _app = router(&path, "secret".into()).unwrap();
         let state = Arc::new(Control {
+            runtime: Arc::new(instance_runtime::LocalNixos),
             db: Mutex::new(Connection::open(&path).unwrap()),
             db_path: path.clone(),
             token: "secret".into(),
@@ -983,10 +994,20 @@ mod tests {
         .1
         .0;
         let reopened = Arc::new(Control {
+            runtime: Arc::new(instance_runtime::LocalNixos),
             db: Mutex::new(Connection::open(&path).unwrap()),
             db_path: path.clone(),
             token: "secret".into(),
         });
+        let mut other = headers.clone();
+        other.insert("x-agentcluster-user", HeaderValue::from_static("bob"));
+        assert!(
+            list(State(reopened.clone()), other)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
         let items = list(State(reopened), headers).await.unwrap().0;
         assert!(items.iter().any(|p| p.id == created.id && p.name == "Demo"));
         std::fs::remove_file(path).unwrap();
@@ -1013,6 +1034,7 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         let state = Arc::new(Control {
+            runtime: Arc::new(instance_runtime::LocalNixos),
             db: Mutex::new(db),
             db_path: path.clone(),
             token: "secret".into(),
@@ -1061,6 +1083,25 @@ mod tests {
         .1
         .0;
         assert_eq!(created.llm_source_id.as_deref(), Some("primary"));
+        let first = created.revision_id.unwrap();
+        let updated = update_settings(
+            State(state.clone()),
+            RoutePath(created.id),
+            headers.clone(),
+            Json(created.settings.unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(updated.revision_id.unwrap() > first);
+        assert_eq!(
+            list_blueprints(State(state.clone()), headers.clone())
+                .await
+                .unwrap()
+                .0[0]
+                .revision_id,
+            updated.revision_id
+        );
         #[cfg(not(target_os = "linux"))]
         {
             let result = start_run(
@@ -1068,6 +1109,7 @@ mod tests {
                 headers.clone(),
                 Json(scheduler::Start {
                     blueprint_id: created.id,
+                    project_id: None,
                     user_id: "alice".into(),
                     task_id: "task-1".into(),
                     ttl_seconds: 60,

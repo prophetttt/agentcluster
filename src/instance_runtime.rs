@@ -27,88 +27,9 @@ fn command(program: &str, args: &[&str]) -> Result<String, RuntimeError> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-pub fn provision(
-    id: &str,
-    name: &str,
-    package: &Package,
-    settings: &Settings,
-) -> Result<Running, RuntimeError> {
-    if name.len() > 11
-        || !name.starts_with("ac-")
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err("invalid container name".into());
-    }
-    let preview = package.preview()?;
-    if !preview.build.lifecycle.is_empty() {
-        return Err("this container driver does not support lifecycle hooks".into());
-    }
-    settings.validate()?;
-    if !cfg!(target_os = "linux") {
-        return Err("NixOS containers require a Linux host".into());
-    }
-    let system = match std::env::consts::ARCH {
-        "x86_64" => "x86_64-linux",
-        "aarch64" => "aarch64-linux",
-        _ => return Err("unsupported Linux architecture".into()),
-    };
-    if !settings.bridge_runtime_supported()
-        || !settings.filesystem.mounts.is_empty()
-        || !settings.secrets.is_empty()
-        || !settings.databases.is_empty()
-    {
-        return Err("this container driver does not support the requested runtime bindings".into());
-    }
-    let bridge = std::env::var("AGENTCLUSTER_BRIDGE")?;
-    if bridge.is_empty()
-        || !bridge
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        return Err("invalid AGENTCLUSTER_BRIDGE".into());
-    }
-    let flake_ref = std::env::var("AGENTCLUSTER_FLAKE_REF")?;
-    if !flake_ref.starts_with("path:/nix/store/")
-        || !flake_ref
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_:/.".contains(&b))
-    {
-        return Err("AGENTCLUSTER_FLAKE_REF must be an immutable Nix store path".into());
-    }
-    let root = PathBuf::from(std::env::var("AGENTCLUSTER_INSTANCE_ROOT")?);
-    if !root.is_absolute() {
-        return Err("AGENTCLUSTER_INSTANCE_ROOT must be absolute".into());
-    }
-    let memory = settings.resources.memory_bytes()?;
-    let cpu = settings.resources.cpu_percent()?;
-    let pids = settings.resources.pids.to_string();
-    let source = serde_json::to_vec(&(&package.files, settings, &flake_ref, system))?;
-    let hash = digest(&SHA256, &source);
-    let revision = hash.as_ref()[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let artifact_dir = root.join("artifacts");
-    fs::create_dir_all(&artifact_dir)?;
-    let artifact = artifact_dir.join(&revision);
-    let system_path = if artifact.exists() {
-        artifact.canonicalize()?.to_string_lossy().into_owned()
-    } else {
-        let build_dir = root.join("staging").join(format!("{revision}-{id}"));
-        fs::create_dir_all(&build_dir)?;
-        for (name, content) in &package.files {
-            let target = build_dir.join(name);
-            fs::create_dir_all(target.parent().ok_or("invalid package path")?)?;
-            fs::write(target, content)?;
-        }
-        fs::write(
-            build_dir.join("settings.json"),
-            serde_json::to_vec(settings)?,
-        )?;
-        let flake = format!(
-            r#"{{
+fn system_flake(flake_ref: &str, system: &str) -> String {
+    format!(
+        r#"{{
       inputs.agentcluster.url = {flake_ref:?};
       inputs.nixpkgs.follows = "agentcluster/nixpkgs";
       outputs = {{ self, agentcluster, nixpkgs }}:
@@ -137,77 +58,7 @@ pub fn provision(
           }} ];
         }}).config.system.build.toplevel; }};
     }}"#
-        );
-        fs::write(build_dir.join("flake.nix"), flake)?;
-        let built = command(
-            "nix",
-            &[
-                "build",
-                "--out-link",
-                artifact.to_str().ok_or("invalid artifact path")?,
-                "--print-out-paths",
-                &format!("path:{}#system", build_dir.display()),
-            ],
-        );
-        let _ = fs::remove_dir_all(&build_dir);
-        built?
-    };
-    if !system_path.starts_with("/nix/store/") || system_path.lines().count() != 1 {
-        return Err("nix returned an invalid system path".into());
-    }
-    if let Err(error) = command(
-        "nixos-container",
-        &[
-            "create",
-            name,
-            "--system-path",
-            &system_path,
-            "--bridge",
-            &bridge,
-        ],
-    ) {
-        return Err(error);
-    }
-    let unit = format!("container@{name}.service");
-    let limits = [
-        format!("MemoryMax={memory}"),
-        format!("CPUQuota={cpu}%"),
-        format!("TasksMax={pids}"),
-    ];
-    if let Err(err) = command(
-        "systemctl",
-        &[
-            "set-property",
-            "--runtime",
-            &unit,
-            &limits[0],
-            &limits[1],
-            &limits[2],
-        ],
     )
-    .and_then(|_| command("nixos-container", &["start", name]))
-    .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
-    {
-        let _ = destroy(name);
-        return Err(err);
-    }
-    Ok(Running {
-        name: name.into(),
-        system_path,
-    })
-}
-
-pub fn destroy(name: &str) -> Result<(), RuntimeError> {
-    let _ = command("nixos-container", &["stop", name]);
-    let result = command("nixos-container", &["destroy", name]);
-    let unit = format!("container@{name}.service");
-    let _ = command("systemctl", &["revert", &unit]);
-    result.map(|_| ())
-}
-
-pub fn is_active(name: &str) -> bool {
-    let unit = format!("container@{name}.service");
-    command("systemctl", &["is-active", "--quiet", &unit]).is_ok()
 }
 
 fn run_token_path(run_id: &str) -> Result<String, RuntimeError> {
@@ -217,76 +68,248 @@ fn run_token_path(run_id: &str) -> Result<String, RuntimeError> {
     Ok(format!("/run/agentcluster/runs/{run_id}.token"))
 }
 
-pub fn deliver_run_token(name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError> {
-    if !cfg!(target_os = "linux") {
-        return Err("credential delivery requires Linux".into());
-    }
-    let guest_path = run_token_path(run_id)?;
-    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid gateway token".into());
-    }
-    command(
-        "nixos-container",
-        &[
-            "run",
-            name,
-            "--",
-            "install",
-            "-d",
-            "-m",
-            "0711",
-            "-o",
-            "root",
-            "-g",
-            "root",
-            "/run/agentcluster/runs",
-        ],
-    )?;
-    let staging = PathBuf::from("/run/agentcluster/credential-staging");
-    fs::create_dir_all(&staging)?;
-    #[cfg(unix)]
-    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
-    let host_path = staging.join(format!("{name}-{run_id}"));
-    let mut file = fs::OpenOptions::new();
-    file.write(true).create_new(true);
-    #[cfg(unix)]
-    file.mode(0o600);
-    let mut file = file.open(&host_path)?;
-    let copied = (|| {
-        file.write_all(token.as_bytes())?;
-        drop(file);
-        command(
-            "machinectl",
-            &[
-                "copy-to",
-                name,
-                host_path.to_str().ok_or("invalid staging path")?,
-                &guest_path,
-            ],
-        )
-    })();
-    let _ = fs::remove_file(&host_path);
-    if let Err(error) = copied {
-        let _ = remove_run_token(name, run_id);
-        return Err(error);
-    }
-    let configured = command(
-        "nixos-container",
-        &["run", name, "--", "chmod", "0600", &guest_path],
-    )
-    .and_then(|_| {
-        command(
-            "nixos-container",
-            &["run", name, "--", "chown", "agent:agent", &guest_path],
-        )
-    });
-    if configured.is_err() {
-        let _ = remove_run_token(name, run_id);
-    }
-    configured.map(|_| ())
+pub trait RuntimeDriver: Send + Sync {
+    fn provision(
+        &self,
+        id: &str,
+        name: &str,
+        package: &Package,
+        settings: &Settings,
+    ) -> Result<Running, RuntimeError>;
+    fn destroy(&self, name: &str) -> Result<(), RuntimeError>;
+    fn is_active(&self, name: &str) -> bool;
+    fn deliver_run_token(&self, name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError>;
+    fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError>;
 }
 
-pub fn remove_run_token(name: &str, run_id: &str) -> Result<(), RuntimeError> {
-    let path = run_token_path(run_id)?;
-    command("nixos-container", &["run", name, "--", "rm", "-f", &path]).map(|_| ())
+pub struct LocalNixos;
+impl RuntimeDriver for LocalNixos {
+    fn provision(
+        &self,
+        id: &str,
+        name: &str,
+        package: &Package,
+        settings: &Settings,
+    ) -> Result<Running, RuntimeError> {
+        if name.len() > 11
+            || !name.starts_with("ac-")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("invalid container name".into());
+        }
+        let preview = package.preview()?;
+        if !preview.build.lifecycle.is_empty() {
+            return Err("this container driver does not support lifecycle hooks".into());
+        }
+        settings.validate()?;
+        if !cfg!(target_os = "linux") {
+            return Err("NixOS containers require a Linux host".into());
+        }
+        let system = match std::env::consts::ARCH {
+            "x86_64" => "x86_64-linux",
+            "aarch64" => "aarch64-linux",
+            _ => return Err("unsupported Linux architecture".into()),
+        };
+        if !settings.bridge_runtime_supported()
+            || !settings.filesystem.mounts.is_empty()
+            || !settings.secrets.is_empty()
+            || !settings.databases.is_empty()
+        {
+            return Err(
+                "this container driver does not support the requested runtime bindings".into(),
+            );
+        }
+        let bridge = std::env::var("AGENTCLUSTER_BRIDGE")?;
+        if bridge.is_empty()
+            || !bridge
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err("invalid AGENTCLUSTER_BRIDGE".into());
+        }
+        let flake_ref = std::env::var("AGENTCLUSTER_FLAKE_REF")?;
+        if !flake_ref.starts_with("path:/nix/store/")
+            || !flake_ref
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_:/.".contains(&b))
+        {
+            return Err("AGENTCLUSTER_FLAKE_REF must be an immutable Nix store path".into());
+        }
+        let root = PathBuf::from(std::env::var("AGENTCLUSTER_INSTANCE_ROOT")?);
+        if !root.is_absolute() {
+            return Err("AGENTCLUSTER_INSTANCE_ROOT must be absolute".into());
+        }
+        let memory = settings.resources.memory_bytes()?;
+        let cpu = settings.resources.cpu_percent()?;
+        let pids = settings.resources.pids.to_string();
+        let flake = system_flake(&flake_ref, system);
+        let build_inputs = settings.build_inputs();
+        let source = serde_json::to_vec(&(&package.files, &build_inputs, &flake))?;
+        let hash = digest(&SHA256, &source);
+        let revision = hash.as_ref()[..12]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let artifact_dir = root.join("artifacts");
+        fs::create_dir_all(&artifact_dir)?;
+        let artifact = artifact_dir.join(&revision);
+        let system_path = if artifact.exists() {
+            artifact.canonicalize()?.to_string_lossy().into_owned()
+        } else {
+            let build_dir = root.join("staging").join(format!("{revision}-{id}"));
+            fs::create_dir_all(&build_dir)?;
+            for (name, content) in &package.files {
+                let target = build_dir.join(name);
+                fs::create_dir_all(target.parent().ok_or("invalid package path")?)?;
+                fs::write(target, content)?;
+            }
+            fs::write(
+                build_dir.join("settings.json"),
+                serde_json::to_vec(&build_inputs)?,
+            )?;
+            fs::write(build_dir.join("flake.nix"), flake)?;
+            let built = command(
+                "nix",
+                &[
+                    "build",
+                    "--out-link",
+                    artifact.to_str().ok_or("invalid artifact path")?,
+                    "--print-out-paths",
+                    &format!("path:{}#system", build_dir.display()),
+                ],
+            );
+            let _ = fs::remove_dir_all(&build_dir);
+            built?
+        };
+        if !system_path.starts_with("/nix/store/") || system_path.lines().count() != 1 {
+            return Err("nix returned an invalid system path".into());
+        }
+        command(
+            "nixos-container",
+            &[
+                "create",
+                name,
+                "--system-path",
+                &system_path,
+                "--bridge",
+                &bridge,
+            ],
+        )?;
+        let unit = format!("container@{name}.service");
+        let limits = [
+            format!("MemoryMax={memory}"),
+            format!("CPUQuota={cpu}%"),
+            format!("TasksMax={pids}"),
+        ];
+        if let Err(err) = command(
+            "systemctl",
+            &[
+                "set-property",
+                "--runtime",
+                &unit,
+                &limits[0],
+                &limits[1],
+                &limits[2],
+            ],
+        )
+        .and_then(|_| command("nixos-container", &["start", name]))
+        .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
+        {
+            let _ = self.destroy(name);
+            return Err(err);
+        }
+        Ok(Running {
+            name: name.into(),
+            system_path,
+        })
+    }
+
+    fn destroy(&self, name: &str) -> Result<(), RuntimeError> {
+        let _ = command("nixos-container", &["stop", name]);
+        let result = command("nixos-container", &["destroy", name]);
+        let unit = format!("container@{name}.service");
+        let _ = command("systemctl", &["revert", &unit]);
+        result.map(|_| ())
+    }
+
+    fn is_active(&self, name: &str) -> bool {
+        let unit = format!("container@{name}.service");
+        command("systemctl", &["is-active", "--quiet", &unit]).is_ok()
+    }
+
+    fn deliver_run_token(&self, name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError> {
+        if !cfg!(target_os = "linux") {
+            return Err("credential delivery requires Linux".into());
+        }
+        let guest_path = run_token_path(run_id)?;
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid gateway token".into());
+        }
+        command(
+            "nixos-container",
+            &[
+                "run",
+                name,
+                "--",
+                "install",
+                "-d",
+                "-m",
+                "0711",
+                "-o",
+                "root",
+                "-g",
+                "root",
+                "/run/agentcluster/runs",
+            ],
+        )?;
+        let staging = PathBuf::from("/run/agentcluster/credential-staging");
+        fs::create_dir_all(&staging)?;
+        #[cfg(unix)]
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+        let host_path = staging.join(format!("{name}-{run_id}"));
+        let mut file = fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        file.mode(0o600);
+        let mut file = file.open(&host_path)?;
+        let copied = (|| {
+            file.write_all(token.as_bytes())?;
+            drop(file);
+            command(
+                "machinectl",
+                &[
+                    "copy-to",
+                    name,
+                    host_path.to_str().ok_or("invalid staging path")?,
+                    &guest_path,
+                ],
+            )
+        })();
+        let _ = fs::remove_file(&host_path);
+        if let Err(error) = copied {
+            let _ = self.remove_run_token(name, run_id);
+            return Err(error);
+        }
+        let configured = command(
+            "nixos-container",
+            &["run", name, "--", "chmod", "0600", &guest_path],
+        )
+        .and_then(|_| {
+            command(
+                "nixos-container",
+                &["run", name, "--", "chown", "agent:agent", &guest_path],
+            )
+        });
+        if configured.is_err() {
+            let _ = self.remove_run_token(name, run_id);
+        }
+        configured.map(|_| ())
+    }
+
+    fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError> {
+        let path = run_token_path(run_id)?;
+        command("nixos-container", &["run", name, "--", "rm", "-f", &path]).map(|_| ())
+    }
 }
