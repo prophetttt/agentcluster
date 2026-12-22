@@ -100,6 +100,7 @@ pub trait RuntimeDriver: Send + Sync {
     fn deliver_run_token(&self, name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError>;
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError>;
     fn start_codex(&self, name: &str, run: &str) -> Result<PathBuf, RuntimeError>;
+    fn codex_exit(&self, name: &str, run: &str) -> Option<&'static str>;
     fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError>;
 }
 
@@ -350,7 +351,25 @@ impl RuntimeDriver for LocalNixos {
             &["show", name, "--property=Leader", "--value"],
         )?
         .parse()?;
-        Ok(format!("/proc/{pid}/root/run/ac-{run}/rpc.sock").into())
+        Ok(format!("/proc/{pid}/root").into())
+    }
+
+    fn codex_exit(&self, name: &str, run: &str) -> Option<&'static str> {
+        let unit = format!("codex-agent@{run}.service");
+        let status = command(
+            "systemctl",
+            &[
+                "--machine",
+                name,
+                "show",
+                &unit,
+                "--property=ActiveState,Result,ExecMainCode,ExecMainStatus",
+            ],
+        )
+        .ok()?;
+        codex_exit_reason(&status).inspect(|_| {
+            eprintln!("Codex {name} {unit}: {}", status.replace('\n', " "));
+        })
     }
 
     fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError> {
@@ -386,6 +405,36 @@ impl RuntimeDriver for LocalNixos {
         }
         Ok(())
     }
+}
+
+fn codex_exit_reason(status: &str) -> Option<&'static str> {
+    if !status
+        .lines()
+        .any(|line| matches!(line, "ActiveState=failed" | "ActiveState=inactive"))
+    {
+        return None;
+    }
+    Some(if status.lines().any(|line| line == "Result=oom-kill") {
+        "Codex service killed by OOM before readiness"
+    } else if status.lines().any(|line| line == "ExecMainStatus=200") {
+        "Codex service failed to enter working directory"
+    } else if status.lines().any(|line| line == "ExecMainStatus=203") {
+        "Codex service failed to execute startup program"
+    } else {
+        "Codex service exited before readiness; inspect container journal"
+    })
+}
+
+#[test]
+fn detects_early_service_exit_without_rejecting_startup() {
+    assert_eq!(
+        codex_exit_reason("ActiveState=activating\nResult=success"),
+        None
+    );
+    assert_eq!(
+        codex_exit_reason("ActiveState=failed\nResult=oom-kill\nExecMainStatus=9"),
+        Some("Codex service killed by OOM before readiness")
+    );
 }
 
 #[test]

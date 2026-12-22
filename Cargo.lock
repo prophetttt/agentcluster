@@ -9,6 +9,7 @@ dependencies = [
  "axum",
  "diesel",
  "futures-util",
+ "libc",
  "reqwest",
  "ring",
  "rnix",

@@ -3,6 +3,7 @@ use std::{env, error::Error};
 mod blueprint;
 mod codex;
 mod control;
+mod guest_socket;
 mod instance_runtime;
 
 #[tokio::main]

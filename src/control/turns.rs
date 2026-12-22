@@ -126,20 +126,38 @@ async fn execute(state: &Control, job: &Job, model: &str, goal: &str) -> Outcome
     check(state, job)?;
     let driver = state.runtime.clone();
     let target = job.clone();
-    let path = tokio::task::spawn_blocking(move || driver.start_codex(&target.name, &target.run))
+    let root = tokio::task::spawn_blocking(move || driver.start_codex(&target.name, &target.run))
         .await
         .map_err(|_| "driver stopped")?
         .map_err(|e| {
             eprintln!("Codex startup failed for {}: {e}", job.run);
             "service start failed"
         })?;
-    let turn = crate::codex::execute(&path, "/workspace", model, goal);
+    let path = std::path::PathBuf::from(format!("run/ac-{}/rpc.sock", job.run));
+    let turn = crate::codex::execute(&root, &path, "/workspace", model, goal);
     tokio::pin!(turn);
     let mut poll = tokio::time::interval(Duration::from_millis(500));
+    let mut probe = tokio::time::interval(Duration::from_secs(2));
+    let health = async {
+        while root.join(&path).symlink_metadata().is_err() {
+            probe.tick().await;
+            let driver = state.runtime.clone();
+            let target = job.clone();
+            if let Ok(Some(reason)) =
+                tokio::task::spawn_blocking(move || driver.codex_exit(&target.name, &target.run))
+                    .await
+            {
+                return reason;
+            }
+        }
+        std::future::pending::<&'static str>().await
+    };
+    tokio::pin!(health);
     loop {
         tokio::select! {
             biased;
             _=poll.tick()=>check(state,job)?,
+            reason=&mut health=>return Err(reason),
             result=&mut turn=>return result,
         }
     }

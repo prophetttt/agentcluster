@@ -6,7 +6,7 @@
     after = [ "network-online.target" "local-fs.target" ];
     wants = [ "network-online.target" ];
     unitConfig.RequiresMountsFor = [ "/workspace" "/home/agent" ];
-    path = [ bundle pkgs.coreutils pkgs.bash pkgs.git ];
+    path = [ bundle pkgs.coreutils pkgs.bash pkgs.git pkgs.bubblewrap ];
     environment = settings.environment // {
       HOME = "/home/agent";
       AGENTCLUSTER_GATEWAY_URL = settings.gatewayUrl;

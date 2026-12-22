@@ -4,19 +4,23 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::{
     net::UnixStream,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout_at},
 };
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
 type Socket = WebSocketStream<UnixStream>;
 type Result<T> = std::result::Result<T, &'static str>;
 
-async fn connect(path: &Path) -> Result<Socket> {
+async fn connect(root: &Path, path: &Path, deadline: Instant) -> Result<Socket> {
     loop {
-        match UnixStream::connect(path).await {
+        match timeout_at(deadline, crate::guest_socket::connect(root, path))
+            .await
+            .map_err(|_| "Codex socket connect timeout")?
+        {
             Ok(stream) => {
-                return client_async("ws://localhost/", stream)
+                return timeout_at(deadline, client_async("ws://localhost/", stream))
                     .await
+                    .map_err(|_| "Codex WebSocket handshake timeout")?
                     .map(|(ws, _)| ws)
                     .map_err(|_| "socket handshake failed");
             }
@@ -26,6 +30,13 @@ async fn connect(path: &Path) -> Result<Socket> {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
             {
+                if Instant::now() >= deadline {
+                    return Err(if e.kind() == std::io::ErrorKind::NotFound {
+                        "Codex socket not found after 30s"
+                    } else {
+                        "Codex socket refused connection after 30s"
+                    });
+                }
                 sleep(Duration::from_millis(100)).await
             }
             Err(_) => return Err("cannot connect to Codex socket"),
@@ -65,9 +76,16 @@ async fn request(ws: &mut Socket, id: u64, method: &str, params: Value) -> Resul
     }
 }
 
-pub async fn execute(path: &Path, cwd: &str, model: &str, goal: &str) -> Result<String> {
-    let (mut ws, thread) = timeout(Duration::from_secs(30), async {
-        let mut ws = connect(path).await?;
+pub async fn execute(
+    root: &Path,
+    path: &Path,
+    cwd: &str,
+    model: &str,
+    goal: &str,
+) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ws = connect(root, path, deadline).await?;
+    timeout_at(deadline, async {
         request(
             &mut ws,
             1,
@@ -75,8 +93,13 @@ pub async fn execute(path: &Path, cwd: &str, model: &str, goal: &str) -> Result<
             json!({"clientInfo":{"name":"agentcluster","version":env!("CARGO_PKG_VERSION")}}),
         )
         .await?;
-        send(&mut ws, json!({"method":"initialized","params":{}})).await?;
-        let result = request(
+        send(&mut ws, json!({"method":"initialized","params":{}})).await
+    })
+    .await
+    .map_err(|_| "Codex initialize timeout")??;
+    let result = timeout_at(
+        deadline,
+        request(
             &mut ws,
             2,
             "thread/start",
@@ -84,16 +107,14 @@ pub async fn execute(path: &Path, cwd: &str, model: &str, goal: &str) -> Result<
                 "model":model,"modelProvider":"cluster","cwd":cwd,
                 "approvalPolicy":"never","sandbox":"workspace-write","ephemeral":true
             }),
-        )
-        .await?;
-        let thread = result["thread"]["id"]
-            .as_str()
-            .ok_or("missing thread id")?
-            .to_owned();
-        Ok::<_, &'static str>((ws, thread))
-    })
+        ),
+    )
     .await
-    .map_err(|_| "Codex readiness timeout")??;
+    .map_err(|_| "Codex thread/start timeout")??;
+    let thread = result["thread"]["id"]
+        .as_str()
+        .ok_or("missing thread id")?
+        .to_owned();
     let started = request(
         &mut ws,
         3,
@@ -135,6 +156,19 @@ pub async fn execute(path: &Path, cwd: &str, model: &str, goal: &str) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn missing_socket_is_distinct_from_protocol_timeout() {
+        let path = std::env::temp_dir().join(format!("missing-{}.sock", std::process::id()));
+        assert_eq!(
+            connect(Path::new("/"), &path, Instant::now())
+                .await
+                .unwrap_err(),
+            "Codex socket not found after 30s"
+        );
+    }
+
     use super::*;
     use axum::{Router, http::HeaderMap, routing::post};
     #[tokio::test]
@@ -184,6 +218,7 @@ mod tests {
         let response = timeout(
             Duration::from_secs(35),
             execute(
+                Path::new("/"),
                 &path,
                 home.to_str().unwrap(),
                 "gpt-5.2",
