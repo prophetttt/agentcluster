@@ -22,20 +22,20 @@ show_run_failure() {
     echo "Install sqlite3 to inspect the instance failure." >&2
     return
   fi
-  if record="$("$sqlite_bin" -readonly "$database" "$query" 2>/dev/null)"; then
+  if record="$("$sqlite_bin" -readonly -list -noheader "$database" "$query" 2>/dev/null)"; then
     if [[ -n "$record" ]]; then
       echo "Instance failure: $record" >&2
       return
     fi
     echo "No instance record found in $database; set AGENTCLUSTER_DB to the control service's database path." >&2
-  elif command -v sudo >/dev/null && record="$(sudo -n "$sqlite_bin" -readonly "$database" "$query" 2>/dev/null)"; then
+  elif command -v sudo >/dev/null && record="$(sudo -n "$sqlite_bin" -readonly -list -noheader "$database" "$query" 2>/dev/null)"; then
     if [[ -n "$record" ]]; then
       echo "Instance failure: $record" >&2
       return
     fi
   fi
   echo "Inspect the control database with:" >&2
-  echo "  sudo '$sqlite_bin' -readonly '$database' '$query'" >&2
+  echo "  sudo '$sqlite_bin' -readonly -list -noheader '$database' '$query'" >&2
 }
 
 source_body="$(jq -n --arg id "$source_id" '{id:$id,name:"Instance smoke test",protocol:"openai-chat",upstreamBase:"https://example.invalid/v1",providerKey:"smoke"}')"

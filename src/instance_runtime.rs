@@ -11,6 +11,14 @@ pub struct Running {
     pub system_path: String,
 }
 
+// Nix prints the actual build failure after lock-file warnings and progress.
+fn stderr_tail(stderr: &str) -> String {
+    match stderr.char_indices().rev().nth(2000) {
+        Some((i, ch)) => format!("[earlier output omitted]\n{}", &stderr[i + ch.len_utf8()..]),
+        None => stderr.to_owned(),
+    }
+}
+
 fn command(program: &str, args: &[&str]) -> Result<String, RuntimeError> {
     let output = Command::new(program)
         .args(args)
@@ -18,11 +26,7 @@ fn command(program: &str, args: &[&str]) -> Result<String, RuntimeError> {
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "{program} failed: {}",
-            stderr.chars().take(2000).collect::<String>()
-        )
-        .into());
+        return Err(format!("{program} failed: {}", stderr_tail(&stderr)).into());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
@@ -423,6 +427,16 @@ fn codex_exit_reason(status: &str) -> Option<&'static str> {
     } else {
         "Codex service exited before readiness; inspect container journal"
     })
+}
+
+#[test]
+fn build_failure_preserves_final_error_after_verbose_warnings() {
+    let error = "error: 构建失败";
+    assert_eq!(stderr_tail(error), error);
+    let tail = stderr_tail(&format!("{}\n{error}", "警告".repeat(1500)));
+    let (_, retained) = tail.split_once('\n').unwrap();
+    assert_eq!(retained.chars().count(), 2000);
+    assert!(retained.ends_with(error));
 }
 
 #[test]
