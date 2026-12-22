@@ -2,7 +2,7 @@
 
 Rust 控制面与独立 LLM 流式网关。配置和用量保存在 SQLite；Agent Nix 定义可导入数据库。在 NixOS 宿主上，首次 Run 会构建系统并启动容器。
 
-后续开发见[多用户网络、实例调度与任务执行路线图](docs/agent-runtime-roadmap.md)，包含当前调用链、方案 B、数据库改造和 NixOS 验收步骤。
+从[项目设计](docs/project-design.md)了解组件与权限，按[多用户网络、实例调度与任务执行路线图](docs/agent-runtime-roadmap.md)实施方案 B 和 NixOS 验收。
 
 ## 运行
 

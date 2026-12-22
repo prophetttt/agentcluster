@@ -1,10 +1,10 @@
 # LLM 流分发架构
 
-状态：目标设计，尚未实施。**最新约束：轻量容器默认 HOST、网页动态管理、Rust 模型代理和可选 Built-in 调用，详见 [动态管理设计](dynamic-agent-management.md)。**依据根目录 [LOCAL_AGENT_GATEWAY_ARCHITECTURE.md](../LOCAL_AGENT_GATEWAY_ARCHITECTURE.md)，结合现有 Rust、NixOS 容器和静态面板制定。本文不改变当前运行服务、监听地址或数据库。
+当前独立 Rust 网关支持 OpenAI Chat Completions。容器运行时、更多平台协议、公平排队和故障切换属于后续设计。实现顺序见[执行路线图](agent-runtime-roadmap.md)。
 
 ## 1. 核心决策
 
-采用 Rust 控制面与 Rust 模型代理分工的两级调度：**agentcluster 动态管理与调度 Agent；gateway 模式通过 Rust 模型代理调用供应商，builtin 模式由原生 Agent 自行调用**。两者可作为独立进程交付。每次模型调用的返回流只回到发起调用的 Agent；任务事件由 Agentcluster 汇总到客户端。
+协调 Agent 选择专业 Agent，Rust 控制面分配实例和 Run。模型网关校验凭证并转发模型请求。每条响应流只返回发起请求的实例。
 
 LLM 的同一条生成流不能按 token 轮询分给不同容器。容器缺少完整上下文，工具调用参数还可能跨多个帧。需要并行任务时，由 cluster 创建子任务和各自的模型请求，再聚合有明确来源的结果。
 
@@ -17,77 +17,25 @@ LLM 的同一条生成流不能按 token 轮询分给不同容器。容器缺少
 
 当前已实现独立模型网关；Agent runtime 与工具循环尚未实现。
 
-参考文档里的 Sub2API Go 后端路径在本仓库不存在，不能声称已经检查或裁剪。根据用户更新的偏好，默认目标为 Rust 模型代理；Go 服务只作为可选 HTTP 兼容集成，不作为必需依赖。当前单一 Chat Completions 代理还不等于完整多平台实现。Builtin 模式的登录、TUN 与可观测性边界见动态管理设计。
-
 ## 2. 数据链路
 
-```mermaid
-flowchart LR
-    C[客户端 / Panel] -->|任务与取消| AC[Agentcluster :8080]
-    AC -->|按能力、会话、负载调度| A[Agent 容器 A]
-    AC --> B[Agent 容器 B]
-    A -->|原生平台请求 + 调用上下文| G[独立模型网关 :8787]
-    B --> G
-    B -->|Builtin 原生客户端，可选 TUN 出口| U
-    G --> R[平台 / 模型路由 + 并发准入]
-    R --> P[供应商适配器]
-    P <--> U[Claude / OpenAI / Gemini]
-    P -->|原始字节直接返回各自 HTTP 响应| A
-    P -->|增量解析 usage| W[有界写入队列]
-    W --> DB[(SQLite)]
-    A -->|带 run_id 的任务事件| AC
-    AC -->|任务事件 SSE| C
-    LP[模型网关本地 Panel :8788] --> Q[统计查询 API]
-    Q --> DB
-```
+控制面签发 Run 凭证 → 容器内 Runtime 读取凭证 → 模型网关认证并选择 Source → 供应商返回响应 → 网关向原调用方转发并记录用量。容器内读取与发起请求的环节仍待接入。
 
-有两个不同流协议：
+## 3. 网络与权限
 
-- **模型流**：模型网关 ↔ Agent。保留供应商原生事件，不强制转为 OpenAI 格式。
-- **任务事件流**：Agentcluster → 客户端。使用自有事件 envelope，包含 run、Agent、事件类型、序号。用于聚合文本、工具进度与运行状态，不宣称可直接供供应商 SDK 消费。
-
-Agent 收集完整工具调用参数并校验后才执行工具。代理网关永远不执行工具，不把工具参数片段作为 shell 命令分发。
-
-## 3. HOST 优先与动态配置
-
-保留 **Agentcluster `0.0.0.0:8080`**。轻量 Linux 容器默认共享宿主网络 namespace，复用协议栈、路由与 DNS，不分配逐实例桥/NAT。独立 namespace/TUN 仅为显式选择 TUN 的实例创建；详细地址与后端能力规则见 [动态管理设计](dynamic-agent-management.md)。
-
-| 入口 | HOST 默认示例 | 范围 |
-| --- | --- | --- |
-| Cluster 与当前只读面板 | `0.0.0.0:8080` | 保留现有访问方式；写操作启用前增加管理身份与 Origin/Host 校验 |
-| Rust 模型代理数据面 | `127.0.0.1:8787` | HOST 容器可直接访问 |
-| 代理本地统计管理面 | `127.0.0.1:8788` | 宿主机本地；不直接开放局域网 |
-| 每实例 worker | 动态 loopback 端口或 Unix socket | 实例管理器分配，避免 HOST 端口冲突 |
-
-HOST 下的容器 loopback 就是宿主网络 namespace 的 loopback。TUN namespace 内 loopback 则属于该实例，必须由 driver 配置受控的宿主访问链路与 gateway endpoint。TUN 不能在 HOST 模式下全局改宿主路由。KVM guest 不具备真正的 HOST namespace 共享能力，界面按后端能力禁用该选项。
-
-Agent 配置保存于数据库，由网页动态创建/删除及导入/导出；NixOS 只需可选的基础服务安装，不再逐实例修改 module 或执行 nixos-rebuild。当前代码仍是静态配置原型，上述动态能力待实施。
+目标网络遵循 [ADR 0007](adr/0007-user-networks-and-scale-out.md)。每个容器有独立的网络命名空间，容器内的 127.0.0.1 指向自身。部署时需提供从用户 Bridge 可达的 Gateway 地址，限制对宿主管理接口和其他用户网络的访问。
 
 ## 4. HTTP 契约与归属
 
 ### 4.1 请求身份
 
-所有模型 SDK 通过共享的 `ModelCallContext` 注入归属头：
+模型请求使用 Run 的 Bearer 凭证。[认证逻辑](../src/credentials.rs) 根据哈希查找用户、Agent、实例、Task、Run 和 Source。调度凭证必须已交付、有效、未撤销且实例正在运行。无效凭证返回 401。可选归属头与凭证冲突时返回 403。X-Client-Request-Id 仅用于请求关联。
 
-| 字段 | 来源与语义 |
-| --- | --- |
-| `X-Agent-Id` | cluster 分配的稳定逻辑 Agent ID，跨容器重建聚合 |
-| `X-Agent-Instance-Id` | 扩展字段，可选，区分同能力副本/重建实例 |
-| `X-Agent-Run-Id` | 一次 Agent 运行，包含多次模型调用 |
-| `X-Task-Id` | 业务任务；父子任务另在 cluster 中维护 |
-| `X-Client-Request-Id` | cluster 生成的单次模型调用关联 ID，不是幂等保证 |
-| `X-Request-Id` | 网关生成并在响应头返回，客户端提供的同名头不覆盖它 |
-| `attempt_id` | 网关为每次上游尝试生成，仅用于日志与查询记录 |
-
-参考建议：ID 使用受限字符和长度，例如可见 ASCII、不超过 128 字节；拒绝格式错误的请求，缺失或未知 Agent 归属到 `unattributed`。请求可同时记录受限的 supplied ID 与最终归属 ID，但不自动注册未知 Agent。注册/同步由 cluster 通过本地管理面完成。
-
-第三方客户端只能设置 API Key 时，可将本地标记映射到 Agent。显式 Agent ID 优先；标记与显式 ID 冲突时拒绝并记录原因。网关不会把本地标记当成供应商 key，也不会向供应商透传这些头。
-
-模型网关上的 `X-Agent-ID` 只表示用量归属。新任务调度使用独立的 `agentSelector`/`instanceId` 参数。
+供应商密钥留在网关侧。网关重建上游认证信息，不转发本地凭证和归属头。
 
 ### 4.2 平台协议与路由
 
-拟议模型入口（尚未实现）：
+当前只实现下表第一项，其余为候选协议。
 
 | 平台协议 | 网关路径示例 | 行为 |
 | --- | --- | --- |
@@ -116,7 +64,7 @@ sequenceDiagram
     participant D as SQLite writer
     participant P as 平台适配器
     participant U as 上游
-    A->>G: 原生请求 + Agent/Run/Task 上下文
+    A->>G: 模型请求与 Run 凭证
     G->>S: 校验路由，申请有界准入
     S-->>G: 接纳/排队/拒绝
     G->>D: 持久化 request 开始记录
@@ -200,8 +148,9 @@ Agent 取消或连接断开 → 网关 cancellation token → 停止读取/关�
 
 | 表 | 关键字段 |
 | --- | --- |
-| gateway_agents | 注册的 Agent ID、名称和启停元数据；未知请求归属用 `unattributed` 文本，不自动注册 |
-| api_configs | 已有的供应商端点和密钥，仅供受限本地管理命令读写 |
+| gateway_agents | 注册的 Agent ID、名称和启停元数据 |
+| api_configs | 受限管理的供应商端点和密钥 |
+| agent_credentials | Run 凭证哈希、实例与用户归属、交付和撤销状态 |
 | provider_profiles | 协议、`api_config_id`、状态、并发限制、优先级、配置版本 |
 | model_routes | `(protocol, requested_model)` 到候选 profile 和实际模型的映射 |
 | llm_requests | request_id、Agent/Instance/Run/Task/client_request_id、请求协议与模型、状态和时间 |
@@ -218,57 +167,6 @@ SQLite 历史与 NixOS StateDirectory 持久化。WAL 允许读写并存，但�
 
 流已经对客户端输出后，磁盘故障无法撤销回复。此时响应 outcome 与 accounting outcome 分开；网关停止新准入、保留有界待提交数据并告警，不能承诺绝不丢失。重启将遗留在途请求标为 interrupted，usage 保留已提交的 partial/unknown，不能编造调用结果或剩余用量。
 
-## 9. 软件打包与运行配置分离
+## 9. 运维入口
 
-Nix 继续打包 software、skill、默认提示词与 NixOS rootfs；网页保存运行期配置：LLM API/Built-in、HOST/TUN、文件系统、env/secretRef、软件环境和数据保留策略。模型 profile 与端口不写死在 Agent 包内，跨主机配置导出使用符号引用，凭证和运行数据不导出。
-
-实例管理的设计背景见 [动态管理设计](dynamic-agent-management.md)。当前可打包的 Agent 定义及导入流程见 [Agent 包分发](distribution.md)。
-
-Rust 模型代理凭证保留在代理侧；builtin 原生客户端凭证按实例绑定，不自动转成共享 API key。宿主基础进程可选择 systemd 自启动；每个 Agent 的创建/停止/删除通过受限 driver 与 transient 运行资源完成，不固化在 NixOS service 声明。
-
-软件构建、rootfs 准备和网络/挂载操作分层执行；长期作业返回 job_id。Nix store 不保存密钥、SQLite、workspace 或登录状态，配置回退不撤销文件系统和外部工具副作用。
-
-## 10. Panel 与接口演进
-
-模型网关管理面接口遵循参考文档；账务请求数来自数据库记录：
-
-| 接口 | 数据来源及口径 |
-| --- | --- |
-| `GET /local/api/agents` | 注册 Agent 与 unattributed，含可见活动摘要 |
-| `GET /local/api/usage/summary` | UTC 时间范围、Agent/provider/model 筛选与分组；请求数、失败数、known tokens、unknown 次数、部分费用/完整性 |
-| `GET /local/api/usage/requests` | 游标分页，单个 request 附各 attempts 与实际模型 |
-| `GET /local/api/health` | 进程、存储、队列、记录失败、拒绝和在途数 |
-
-实例健康、Agent 包已加载、Source 已配置、供应商实际响应成功是四个不同指标。构建状态来自将来的构建任务系统，不根据草稿已保存推断 Nix 构建已成功。Run 事件接口另由 cluster 提供，模型 gateway 的统计事件不混进 LLM 字节流。
-
-## 11. Rust 侧模块边界
-
-后续 Agent runtime 可按阶段实现：
-
-```text
-config/         schema、配置版本、导入导出、绑定解析
-drivers/        nspawn/HOST/TUN、Ubuntu、VM、远端 runner 与能力探测
-jobs/           构建与生命周期作业、资源句柄、重启对账
-cluster/        Agent 注册、任务/运行调度、事件与取消
-runtime/        profile/skill、ModelCallContext、平台客户端、工具适配器
-transport/      有背压 HTTP 流体、取消、观察器、超时
-contract/       Agent/Run/Request ID、请求与 usage DTO、版本
-panel/          当前静态资源及状态查询
-```
-
-默认模型网关为 Rust 独立 binary/crate，通过 HTTP 与 cluster 集成；可选外部服务也遵循契约。额外拆出 ingress、attribution、scheduler、providers、usage、storage 与 admin。契约 DTO 可跨仓库发布，但运行时不得依赖 cluster 内存才能正确记录未知 Agent 流量。
-
-## 12. 实施顺序与验收
-
-| 阶段 | 交付内容 | 必须通过 |
-| --- | --- | --- |
-| 0：动态配置与 HOST | SQLite 配置、网页 CRUD/导入导出、nspawn HOST driver、挂载/env 与动态端口 | 两实例独立创建/删除/恢复，无需 nixos-rebuild；TUN/VM 等未实现选项明确禁用 |
-| A：打通归属链路 | 共享调用上下文、Agent 注册、独立网关入口、容器到宿主机链路 | 两个容器调用同模型，request_id/Agent/Run 可关联；归属头不传上游 |
-| B：完成一个协议 | 先做已有 OpenAI Chat Completions，旁路 usage、SQLite、取消收尾 | 首块提前返回；随机拆分 SSE/UTF-8；正常/取消/流内错误/缺 usage；重复 usage 不累加；重启保留历史 |
-| C：扩展原生协议 | 接入已验收 Go 适配器，或分别实现 Claude/Responses/Gemini | 至少两个平台；普通与流式结果一致；工具参数跨帧；累计 usage；结束语义与错误分类正确 |
-| D：受控分流 | 并发、公平排队、显式 provider fallback、attempt 记录 | 慢 Agent 不堵其他 Agent；队列满拒绝；首个下游响应提交后不重放；每次尝试用量可见 |
-| E：统计与交付 | 本地统计 Panel、Rust 代理与动态实例管理交付、数据持久化、故障恢复 | 空间满/只读库/队列满可见且拒绝新调用；崩溃标记中断；金额不完整可见；备份/迁移/回退测试 |
-
-额外测试：代理响应缓冲关闭；超大 usage 帧不会导致无界内存；客户端断开释放上游和槽位；优雅关闭限时排空；相同 client_request_id 的 SDK 重试产生独立 request；基于一请求多尝试的数据验证统计请求数不翻倍；宿主机 loopback、本机容器和外部网卡分别验证监听边界。
-
-当前这次交付仅为设计文档。上述新端点、调度器、SQLite、平台适配和 SDK 归属注入均须按阶段实施，不能把示意配置直接部署到现有模块。
+管理页面由 NGINX 提供。控制面通过 `/api/v1/llm-sources` 管理来源，通过 `GET /api/v1/usage/summary` 查询汇总。配置边界见[动态管理](dynamic-agent-management.md)，包格式见[Agent 包分发](distribution.md)。

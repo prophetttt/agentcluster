@@ -1,6 +1,6 @@
 # 0007 单机多用户网络与按任务扩容
 
-2026-12-22 已选定目标方案，尚待实施。更新 [ADR 0002](0002-single-user-self-hosted-deployment.md) 的单用户限制，沿用 [ADR 0005](0005-isolate-work-instances-and-coordinate-handoffs.md) 的工作副本隔离与单任务并发约束。
+2026-12-22 已选定目标方案，尚待实施。沿用 [ADR 0005](0005-isolate-work-instances-and-coordinate-handoffs.md) 的工作副本隔离与单任务并发约束。
 
 ## 决策
 
