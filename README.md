@@ -57,10 +57,10 @@ Codex 服务启动时读取容器内的凭证文件，以 `Authorization: Bearer
 升级时先排空旧 Run 并停止两个服务。迁移 0012 增加 codex_turns 表。已启动的容器没有新服务模板，请导入新的 [Codex 蓝图](agents/codex/agent.nix) 或在旧 Run 结束后重新保存配置，让后续 Run 使用新构建。升级前保存容器内需要保留的文件。
 
 1. 在 /sources 添加 **OpenAI Responses** 来源（协议 openai-responses）。填写上游 API 基址，例如 https://api.openai.com/v1。Gateway 会追加 /responses。仅支持 Chat Completions 的上游无法执行 Codex 任务。
-2. 让网关监听容器可达的宿主 Bridge 地址，防火墙仅允许授权的容器访问该端口。下例的 10.1.0.1 需换成实际地址。控制面与网关使用同一 AGENTCLUSTER_DB，分别在两个终端启动。
+2. 网关默认监听所有 IPv4 接口（`0.0.0.0:8787`）。请用防火墙限制访问，或设置 `MODEL_GATEWAY_HOST` 仅监听宿主机的网桥地址。下方 `AGENTCLUSTER_GATEWAY_URL` 中的 `10.1.0.1` 需换成容器可达的实际网桥地址。控制面与网关使用同一 AGENTCLUSTER_DB，分别在两个终端启动。
 
 ```sh
-MODEL_GATEWAY_HOST=10.1.0.1 ./result/bin/model_gateway
+./result/bin/model_gateway
 ```
 
 ```sh

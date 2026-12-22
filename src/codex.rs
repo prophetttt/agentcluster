@@ -76,6 +76,56 @@ async fn request(ws: &mut Socket, id: u64, method: &str, params: Value) -> Resul
     }
 }
 
+// Turn errors may contain credentials or provider bodies. Only persist known categories.
+fn turn_failure(turn: &Value) -> &'static str {
+    if turn["status"] == "interrupted" {
+        return "Codex turn interrupted";
+    }
+    let info = &turn["error"]["codexErrorInfo"];
+    for (key, fallback) in [
+        ("httpConnectionFailed", "Codex HTTP connection failed"),
+        (
+            "responseStreamConnectionFailed",
+            "Codex response stream connection failed",
+        ),
+        (
+            "responseStreamDisconnected",
+            "Codex response stream disconnected",
+        ),
+        (
+            "responseTooManyFailedAttempts",
+            "Codex response retries exhausted",
+        ),
+    ] {
+        if let Some(detail) = info.get(key) {
+            return match detail["httpStatusCode"].as_u64() {
+                Some(400) => "Codex HTTP 400: bad request",
+                Some(401) => "Codex HTTP 401: unauthorized",
+                Some(403) => "Codex HTTP 403: forbidden",
+                Some(404) => "Codex HTTP 404: not found",
+                Some(413) => "Codex HTTP 413: request too large",
+                Some(429) => "Codex HTTP 429: rate limited",
+                Some(500) => "Codex HTTP 500: server error",
+                Some(502) => "Codex HTTP 502: bad gateway",
+                Some(503) => "Codex HTTP 503: unavailable",
+                Some(504) => "Codex HTTP 504: gateway timeout",
+                _ => fallback,
+            };
+        }
+    }
+    match info.as_str() {
+        Some("unauthorized") => "Codex authorization failed",
+        Some("badRequest") => "Codex bad request",
+        Some("sandboxError") => "Codex sandbox error",
+        Some("modelNotFound") => "Codex model not found",
+        Some("rateLimitExceeded") => "Codex rate limit exceeded",
+        Some("usageLimitExceeded") => "Codex usage limit exceeded",
+        Some("contextWindowExceeded") => "Codex context window exceeded",
+        Some("internalServerError") => "Codex internal server error",
+        _ => "Codex turn did not complete",
+    }
+}
+
 pub async fn execute(
     root: &Path,
     path: &Path,
@@ -146,7 +196,7 @@ pub async fn execute(
                 return if params["turn"]["status"] == "completed" {
                     Ok(output)
                 } else {
-                    Err("Codex turn did not complete")
+                    Err(turn_failure(&params["turn"]))
                 };
             }
             _ => {}
@@ -157,6 +207,20 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use tokio::time::timeout;
+
+    #[test]
+    fn turn_failures_expose_categories_without_raw_messages() {
+        let mut turn = json!({"status":"failed","error":{"message":"private","additionalDetails":"private","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}});
+        assert_eq!(turn_failure(&turn), "Codex HTTP 401: unauthorized");
+        turn["error"]["codexErrorInfo"] = json!("sandboxError");
+        assert_eq!(turn_failure(&turn), "Codex sandbox error");
+        turn["error"]["codexErrorInfo"] = json!("private");
+        assert_eq!(turn_failure(&turn), "Codex turn did not complete");
+        assert_eq!(
+            turn_failure(&json!({"status":"interrupted"})),
+            "Codex turn interrupted"
+        );
+    }
 
     #[tokio::test]
     async fn missing_socket_is_distinct_from_protocol_timeout() {
