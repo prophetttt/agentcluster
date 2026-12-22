@@ -64,13 +64,18 @@ if jq -e 'has("token")' <<<"$lease" >/dev/null; then
   echo "Run response exposed the gateway token" >&2
   exit 1
 fi
-[[ "$container_name" == ac-* && ${#container_name} -le 11 ]] || {
+[[ "$container_name" =~ ^ac-[0-9a-f]{8}$ && "$run_id" =~ ^[0-9a-f]{32}$ ]] || {
   echo "Invalid container name in Run response: $container_name" >&2
   exit 1
 }
 systemctl is-active --quiet "container@${container_name}.service"
-sudo nixos-container run "$container_name" -- test -s "/run/agentcluster/runs/${run_id}.token"
-permissions="$(sudo nixos-container run "$container_name" -- stat -c '%a:%U:%G' "/run/agentcluster/runs/${run_id}.token")"
+guest() {
+  local tool="$1"
+  shift
+  sudo systemd-run --machine="$container_name" --quiet --wait --collect --pipe -- "/run/current-system/sw/bin/$tool" "$@"
+}
+guest test -s "/run/agentcluster/runs/${run_id}.token"
+permissions="$(guest stat -c '%a:%U:%G' "/run/agentcluster/runs/${run_id}.token")"
 [[ "$permissions" == "600:agent:agent" ]] || {
   echo "Unexpected credential permissions: $permissions" >&2
   exit 1

@@ -23,10 +23,10 @@ run="$(jq -er .runId <<<"$lease")"
 name="$(jq -er .containerName <<<"$lease")"
 [[ "$run" =~ ^[0-9a-f]{32}$ && "$name" =~ ^ac-[0-9a-f]{8}$ ]]
 unit="codex-agent@$run.service"
-guest() { sudo nixos-container run "$name" -- "$@"; }
-guest test -d /workspace
-guest test -s "/run/agentcluster/runs/$run.token"
-guest systemctl cat "$unit" >/dev/null
+guest() { sudo systemd-run --machine="$name" --quiet --wait --collect --pipe -- /run/current-system/sw/bin/test "$@"; }
+guest -d /workspace
+guest -s "/run/agentcluster/runs/$run.token"
+sudo systemctl --machine="$name" show "$unit" -p LoadState --value | grep -qx loaded
 echo "Testing $unit on $name"
 jq -n --arg model "$CODEX_MODEL" '{model:$model,goal:"Reply exactly agentcluster-ok. Do not use tools."}' |
   request -d @- "$base/runs/$run/turn"
@@ -35,9 +35,9 @@ for ((i=0; i<200; i++)); do
   if [[ "$(jq -r .status <<<"$result")" != running ]]; then
     jq '{status,runState,error}' <<<"$result"
     jq -e '.status=="succeeded" and .runState=="ended" and (.output | contains("agentcluster-ok"))' <<<"$result" >/dev/null
-    guest test ! -e "/run/ac-$run/rpc.sock"
+    guest ! -e "/run/ac-$run/rpc.sock"
     for ((j=0; j<30; j++)); do
-      if guest test ! -e "/run/agentcluster/runs/$run.token"; then
+      if guest ! -e "/run/agentcluster/runs/$run.token"; then
         echo "Codex returned agentcluster-ok, exited and released its credential."
         exit 0
       fi

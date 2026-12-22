@@ -27,6 +27,24 @@ fn command(program: &str, args: &[&str]) -> Result<String, RuntimeError> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+// nixos-container run starts a PAM login via su. Service management and
+// credential maintenance need no login session or shell environment.
+fn guest_command(name: &str, tool: &str, args: &[&str]) -> Result<String, RuntimeError> {
+    let machine = format!("--machine={name}");
+    let executable = format!("/run/current-system/sw/bin/{tool}");
+    let mut flags = vec![
+        machine.as_str(),
+        "--quiet",
+        "--wait",
+        "--collect",
+        "--pipe",
+        "--",
+        &executable,
+    ];
+    flags.extend_from_slice(args);
+    command("systemd-run", &flags).map_err(|err| format!("container {name}: {tool}: {err}").into())
+}
+
 fn system_flake(flake_ref: &str, system: &str) -> String {
     format!(
         r#"{{
@@ -268,13 +286,10 @@ impl RuntimeDriver for LocalNixos {
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid gateway token".into());
         }
-        command(
-            "nixos-container",
+        guest_command(
+            name,
+            "install",
             &[
-                "run",
-                name,
-                "--",
-                "install",
                 "-d",
                 "-m",
                 "0711",
@@ -313,16 +328,8 @@ impl RuntimeDriver for LocalNixos {
             let _ = self.remove_run_token(name, run_id);
             return Err(error);
         }
-        let configured = command(
-            "nixos-container",
-            &["run", name, "--", "chmod", "0600", &guest_path],
-        )
-        .and_then(|_| {
-            command(
-                "nixos-container",
-                &["run", name, "--", "chown", "agent:agent", &guest_path],
-            )
-        });
+        let configured = guest_command(name, "chmod", &["0600", &guest_path])
+            .and_then(|_| guest_command(name, "chown", &["agent:agent", &guest_path]));
         if configured.is_err() {
             let _ = self.remove_run_token(name, run_id);
         }
@@ -331,16 +338,13 @@ impl RuntimeDriver for LocalNixos {
 
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError> {
         let path = run_token_path(run_id)?;
-        command("nixos-container", &["run", name, "--", "rm", "-f", &path]).map(|_| ())
+        guest_command(name, "rm", &["-f", &path]).map(|_| ())
     }
 
     fn start_codex(&self, name: &str, run: &str) -> Result<PathBuf, RuntimeError> {
         run_token_path(run)?;
         let unit = format!("codex-agent@{run}.service");
-        command(
-            "nixos-container",
-            &["run", name, "--", "systemctl", "start", &unit],
-        )?;
+        command("systemctl", &["--machine", name, "start", &unit])?;
         let pid: u32 = command(
             "machinectl",
             &["show", name, "--property=Leader", "--value"],
@@ -352,10 +356,7 @@ impl RuntimeDriver for LocalNixos {
     fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError> {
         run_token_path(run)?;
         let unit = format!("codex-agent@{run}.service");
-        let stop = command(
-            "nixos-container",
-            &["run", name, "--", "systemctl", "stop", &unit],
-        );
+        let stop = command("systemctl", &["--machine", name, "stop", &unit]);
         if let Err(error) = stop {
             // A pre-upgrade container may not have the template. Never infer
             // exit from a failed control command alone.
@@ -368,12 +369,10 @@ impl RuntimeDriver for LocalNixos {
                 return Ok(());
             }
             let load = command(
-                "nixos-container",
+                "systemctl",
                 &[
-                    "run",
+                    "--machine",
                     name,
-                    "--",
-                    "systemctl",
                     "show",
                     &unit,
                     "-p",
