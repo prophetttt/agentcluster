@@ -49,6 +49,10 @@ const SCRIPTS: &[(&str, &str)] = &[
         "0011_execution",
         include_str!("../migrations/0011_execution.sql"),
     ),
+    (
+        "0012_codex_turns",
+        include_str!("../migrations/0012_codex_turns.sql"),
+    ),
 ];
 
 pub fn open(path: &std::path::Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {

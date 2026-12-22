@@ -278,12 +278,17 @@ pub fn mark_executing(db: &Connection, run: &str) -> rusqlite::Result<()> {
 
 pub fn stopped_after_exit(db: &mut Connection, run: &str) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
+    record_exit(&tx, run)?;
+    tx.commit()
+}
+
+pub fn record_exit(tx: &rusqlite::Transaction<'_>, run: &str) -> rusqlite::Result<()> {
     let changed=tx.execute("UPDATE task_runs SET state='ended',ended_at=unixepoch() WHERE run_id=? AND state IN ('executing','stopping')",[run])?;
     if changed != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     tx.execute("UPDATE agent_credentials SET revoked_at=unixepoch() WHERE run_id=? AND user_id IS NOT NULL AND revoked_at IS NULL",[run])?;
-    tx.commit()
+    Ok(())
 }
 
 pub fn credentials_to_remove(db: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
@@ -564,6 +569,7 @@ mod tests {
         for lease in [&a, &c] {
             store
                 .start_exchange(ExchangeStart {
+                    protocol: "openai-chat",
                     agent_id: &lease.agent_id,
                     instance_id: Some(&lease.instance_id),
                     run_id: Some(&lease.run_id),

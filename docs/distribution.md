@@ -103,7 +103,7 @@ containers.demo = agentcluster.lib.mkAgentContainer {
 
 宿主提供独立的持久目录、访问权限和网桥。目录声明只能使用已授予的引用，读写需要宿主同步授权。此适配器生成软件、基础网络、用户、挂载以及 /etc/agentcluster 下的配置文件，默认关闭自动启动。未支持的端口映射和独立出网策略会被拒绝。
 
-首次 Run 由 Rust 驱动构建 NixOS 系统、创建并启动容器；SQLite 记录 preparing、running、failed、stopped 状态。控制面目前只在 bridge 模式下执行普通环境变量、tmpfs 和 CPU、内存、进程数限制。实际引擎启动、网关协议适配、挂载、密钥解析、数据库授权、生命周期钩子、根目录只读和存储配额仍未实现；不支持的运行时绑定会在启动时拒绝。
+首次 Run 由 Rust 驱动构建 NixOS 系统、创建并启动容器；SQLite 记录 preparing、running、failed、stopped 状态。控制面目前只在 bridge 模式下执行普通环境变量、tmpfs 和 CPU、内存、进程数限制。Codex 通过 [Run 指令接口](../README.md#向-codex-下发指令) 按需启动并使用 Responses 网关。自定义目录挂载、密钥解析、数据库授权、生命周期钩子、根目录只读和存储配额仍未实现；不支持的运行时绑定会在启动时拒绝。
 
 ## 抖音数据 Agent 的落地顺序
 

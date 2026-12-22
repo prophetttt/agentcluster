@@ -10,10 +10,10 @@
 | 保存 | [控制面](../src/control.rs) 的 POST `/api/v1/agent-blueprints` 保存包、设置、Source 和资产需求 | 保存时不启动容器，也不授权资产 |
 | 申请 | POST `/api/v1/runs` 接收 blueprintId、userId、taskId、ttlSeconds。[scheduler](../src/scheduler.rs) 检查来源、重复任务和容量 | 可选 projectId 校验个人空间。事务内预留单实例单 Run，忙时扩容，达到上限返回 409，尚未排队 |
 | 构建 | [宿主驱动](../src/instance_runtime.rs) 生成 flake，调用 nix build，[mkAgent](../nix/mk-agent.nix) 组合引擎、软件、Skill 和清单 | 缓存键包含包文件、生成的 flake 和实际构建配置。首次构建期间 HTTP 请求等待 |
-| 启动 | nixos-container 接入全局 AGENTCLUSTER_BRIDGE，设置 CPU、内存、PID 限制，检查 systemd 单元 | running 仅表示容器启动。当前没有启动任务循环 |
+| 启动 | nixos-container 接入全局 AGENTCLUSTER_BRIDGE，设置 CPU、内存、PID 限制，检查 systemd 单元 | running 仅表示容器启动。提交 turn 后按需启动 Codex |
 | 凭证 | 每个 Run 的明文写入容器 /run/agentcluster/runs/&lt;runId&gt;.token，SQLite 只保存哈希、归属和交付状态 | 交付后才能认证。撤销和过期触发文件清理，不代表进程已经退出 |
-| 执行 | [ExecutionAdapter](../src/executor_adapter.rs) 定义提交、事件、结果和停止接口 | 只有 MemoryExecutor，控制面尚未调用真实执行器 |
-| 模型 | [Gateway](../src/model_gateway.rs) 校验凭证，转发 Chat Completions 并记录供应商报告的用量 | 尚未打通容器内 Codex 到 Gateway 的完整请求 |
+| 执行 | [ExecutionAdapter](../src/executor_adapter.rs) 定义提交、事件、结果和停止接口 | [宿主适配器](../src/codex.rs) 通过 Unix Socket 执行单轮任务，独立于 MemoryExecutor |
+| 模型 | [Gateway](../src/model_gateway.rs) 校验凭证，转发 Chat Completions 或 Responses 并记录供应商报告的用量 | [NixOS 全链路测试](../tests/nixos_codex_smoke.sh) 待实机验收 |
 
 旧基线 `6430bcd` 实测中，导入测试包返回 201，给 Run 请求加入 goal 返回 422。在 macOS 上合法请求进入启动阶段后返回 503，实例标记 failed，凭证数为零。[现有 smoke](../tests/nixos_instance_smoke.sh) 使用 [pkgs.hello](../tests/nix/runtime/agent.nix)，只检查容器、凭证文件及撤销请求，没有执行 hello。新版凭证交付仍需在 NixOS 验证。
 
@@ -21,9 +21,9 @@
 
 1. 可信服务根据会话确定用户、项目和可用蓝图。Scheduler AI 提交目标、Agent 和输入产物引用。Rust 校验权限及幂等键，持久化 Task 后返回 202 和 taskId。
 2. 调度器从队列取任务，在 SQLite 事务内预留用户网络、配额、实例和 Run。事务外执行网络与容器操作。记录每步结果，失败可重试或释放预留。
-3. 首次使用时创建用户网桥。复用兼容的空闲实例，或启动新容器。等待容器内 Rust Runtime 报告就绪，再交付 Run 凭证和任务输入。
-4. Runtime 在独立工作副本启动一个执行进程。Codex 使用当前 Run 凭证访问容器可达的 Gateway。模型请求按用户、Agent、实例、Task、Run 归属。
-5. Runtime 按序回传事件、结果和产物引用。Rust 校验当前 Run 身份与执行代次，持久化终态，通知 Scheduler AI。迟到的旧 Run 结果不得覆盖重试结果。
+3. 首次使用时创建用户网桥。复用兼容的空闲实例，或启动新容器。交付 Run 凭证，等待任务提交。
+4. 宿主 Rust 通过容器内 systemd 启动 Codex App Server，完成握手后下发指令。Codex 使用当前 Run 凭证访问容器可达的 Gateway。模型请求按用户、Agent、实例、Task、Run 归属。
+5. 宿主适配器按序回传事件、结果和产物引用。Rust 校验当前 Run 身份与执行代次，持久化终态，通知 Scheduler AI。迟到的旧 Run 结果不得覆盖重试结果。
 6. 停止残余进程，撤销凭证，清理文件、资产授权和会话，确认无在途工作后释放实例。清理失败时隔离或销毁实例。最后一个实例销毁后才开始网络回收倒计时。
 
 ## 分阶段实施与验收
@@ -72,7 +72,7 @@
 
 ### P0.3 跑通真实任务
 
-- [ ] 在生成的 NixOS 模块中以 agent 用户启动 Rust Runtime，接入 [执行器契约](executor-adapter-contract.md)。区分容器 running、Runtime ready 和 Run executing。只有 Runtime 握手并确认能力后才能派发任务。
+- [ ] 在 NixOS 验证按需 systemd 服务的挂载依赖、Unix Socket 握手、真实任务结果和进程组清理。
 - [ ] 先执行蓝图指定的 hello，采集真实标准输出、退出码和事件。实现取消、超时、心跳丢失和重启恢复。重启后无法确认进程已停止时禁止重复派发。
 - [ ] 接入测试模型上游，验证容器内凭证、Gateway 认证及用量归属，再接 Codex App Server。长任务需在有效期内续签或明确终止。避免将凭证写进 Nix Store、命令参数、事件或日志。
 - [ ] 提供受限工具 list_agents、submit_task、get_task、get_task_events、get_task_result、cancel_task。所有查询和取消操作检查任务归属。管理员接口仅供可信服务使用。

@@ -1,6 +1,6 @@
 # LLM 流分发架构
 
-当前独立 Rust 网关支持 OpenAI Chat Completions。容器运行时、更多平台协议、公平排队和故障切换属于后续设计。实现顺序见[执行路线图](agent-runtime-roadmap.md)。
+当前独立 Rust 网关支持 OpenAI Chat Completions 与 Responses。更多平台协议、公平排队和故障切换属于后续设计。实现顺序见[执行路线图](agent-runtime-roadmap.md)。
 
 ## 1. 核心决策
 
@@ -15,11 +15,11 @@ LLM 的同一条生成流不能按 token 轮询分给不同容器。容器缺少
 | 本地模型网关 | Agent 归属、模型路由、供应商凭证、调用并发、原生流转发、usage 与费用估算 | SQLite 历史，进程内并发/短期状态 |
 | 静态 Panel | 展示环境构造、分流、请求与用量；查询上述服务 | 浏览器筛选条件；不持有供应商凭证 |
 
-当前已实现独立模型网关；Agent runtime 与工具循环尚未实现。
+宿主 Rust 通过 Unix Socket 与容器内的 Codex App Server 通信。
 
 ## 2. 数据链路
 
-控制面签发 Run 凭证 → 容器内 Runtime 读取凭证 → 模型网关认证并选择 Source → 供应商返回响应 → 网关向原调用方转发并记录用量。容器内读取与发起请求的环节仍待接入。
+控制面签发 Run 凭证 → 容器内 Runtime 读取凭证 → 模型网关认证并选择 Source → 供应商返回响应 → 网关向原调用方转发并记录用量。容器链路的实机验证见 [Codex 测试](../tests/nixos_codex_smoke.sh)。
 
 ## 3. 网络与权限
 
@@ -35,7 +35,7 @@ LLM 的同一条生成流不能按 token 轮询分给不同容器。容器缺少
 
 ### 4.2 平台协议与路由
 
-当前只实现下表第一项，其余为候选协议。
+当前只实现下表前两项，其余为候选协议。
 
 | 平台协议 | 网关路径示例 | 行为 |
 | --- | --- | --- |
@@ -159,7 +159,7 @@ Agent 取消或连接断开 → 网关 cancellation token → 停止读取/关�
 
 `llm_attempts` 对 `(request_id, attempt_no)` 有唯一约束；`llm_requests` 按 Agent/Task/Run 与时间建立索引，尝试按请求/provider/实际模型建立索引。分页使用 UTC 时间+ID 游标；请求数从 `llm_requests` 统计，用量从 `llm_attempts` 统计，不能直接 join 尝试后 count 请求行。token 与费用列为 nullable：`NULL` 是未知，`0` 是已知为零。费用单位为整数 micro-USD，原始 usage 只允许受控 JSON 计数字段，不存模型正文。
 
-当前独立网关已对 OpenAI Chat Completions 写入请求/尝试终态，旁路读取已报告的 prompt/completion/cached/reasoning token。流中断或供应商未提供 usage 时保留未知值；重启将遗留在途记录标为 interrupted。按 Agent/Task 的基础汇总接口已实现；费用计算、其他平台协议、请求明细接口和高并发写入调度器仍待接入。
+当前独立网关已对 OpenAI Chat Completions 和 Responses 写入请求/尝试终态，旁路读取已报告的 prompt/completion/cached/reasoning token。流中断或供应商未提供 usage 时保留未知值；重启将遗留在途记录标为 interrupted。按 Agent/Task 的基础汇总接口已实现；费用计算、其他平台协议、请求明细接口和高并发写入调度器仍待接入。
 
 SQLite 历史与 NixOS StateDirectory 持久化。WAL 允许读写并存，但仍只有一个写者，需处理 SQLITE_BUSY；采用一个写入 actor、busy timeout 和迁移版本管理。[SQLite 官方说明](https://www.sqlite.org/wal.html)
 

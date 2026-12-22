@@ -103,14 +103,23 @@ pub struct TrackedStream {
 }
 
 impl TrackedStream {
-    pub fn new<S>(inner: S, tracking: Option<Tracking>, upstream_ok: bool, is_stream: bool) -> Self
+    pub fn new<S>(
+        inner: S,
+        tracking: Option<Tracking>,
+        upstream_ok: bool,
+        is_stream: bool,
+        responses: bool,
+    ) -> Self
     where
         S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
     {
         Self {
             inner: Box::pin(inner),
             tracking,
-            observer: UsageObserver::new(is_stream),
+            observer: UsageObserver {
+                responses,
+                ..UsageObserver::new(is_stream)
+            },
             first_byte_ms: None,
             upstream_ok,
             is_stream,
@@ -182,6 +191,7 @@ impl Drop for TrackedStream {
 
 struct UsageObserver {
     is_stream: bool,
+    responses: bool,
     line: Vec<u8>,
     data: Vec<u8>,
     body: Vec<u8>,
@@ -200,6 +210,7 @@ impl UsageObserver {
     fn new(is_stream: bool) -> Self {
         Self {
             is_stream,
+            responses: false,
             line: Vec::new(),
             data: Vec::new(),
             body: Vec::new(),
@@ -253,10 +264,15 @@ impl UsageObserver {
     }
 
     fn parse_event(&mut self) {
-        if self.data == b"[DONE]" {
+        if !self.responses && self.data == b"[DONE]" {
             self.done = true;
         } else if let Ok(value) = serde_json::from_slice::<Value>(&self.data) {
-            self.read_usage(&value);
+            if self.responses {
+                self.done |= value["type"] == "response.completed";
+                self.read_usage(&value["response"]);
+            } else {
+                self.read_usage(&value);
+            }
         }
         self.data.clear();
     }
@@ -288,15 +304,21 @@ impl UsageObserver {
             return;
         };
         let count = |key: &str| usage.get(key).and_then(Value::as_i64).filter(|n| *n >= 0);
-        self.input_tokens = count("prompt_tokens").or(self.input_tokens);
-        self.output_tokens = count("completion_tokens").or(self.output_tokens);
+        self.input_tokens = count("input_tokens")
+            .or_else(|| count("prompt_tokens"))
+            .or(self.input_tokens);
+        self.output_tokens = count("output_tokens")
+            .or_else(|| count("completion_tokens"))
+            .or(self.output_tokens);
         self.cache_read_tokens = usage
-            .pointer("/prompt_tokens_details/cached_tokens")
+            .pointer("/input_tokens_details/cached_tokens")
+            .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
             .and_then(Value::as_i64)
             .filter(|n| *n >= 0)
             .or(self.cache_read_tokens);
         self.reasoning_tokens = usage
-            .pointer("/completion_tokens_details/reasoning_tokens")
+            .pointer("/output_tokens_details/reasoning_tokens")
+            .or_else(|| usage.pointer("/completion_tokens_details/reasoning_tokens"))
             .and_then(Value::as_i64)
             .filter(|n| *n >= 0)
             .or(self.reasoning_tokens);
@@ -322,6 +344,16 @@ impl UsageObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_requires_completion_even_if_chat_terminator_is_present() {
+        let mut observer = UsageObserver {
+            responses: true,
+            ..UsageObserver::new(true)
+        };
+        observer.observe(b"data: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n\n");
+        assert!(!observer.done);
+    }
 
     #[test]
     fn parses_split_sse_usage_without_counting_twice() {

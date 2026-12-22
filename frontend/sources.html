@@ -6,7 +6,7 @@
   <div class="grid"><section class="panel full"><h2>管理连接</h2><p>管理员令牌只保存在当前浏览器标签页。</p><div class="row"><div class="field"><label for="token">管理员令牌</label><input id="token" type="password" autocomplete="off"></div><div class="actions"><button class="button secondary" id="connect" type="button">连接并刷新</button></div></div><div id="status" class="status" role="status"></div></section>
   <section class="panel"><h2>添加或更新 Source</h2><p>使用相同 ID 保存会更新该 Source。更新时留空密钥可保留原密钥。</p><form id="source-form" class="stack">
     <div class="row"><div class="field"><label for="source-id">Source ID</label><input id="source-id" required maxlength="64" pattern="[A-Za-z0-9._-]+" placeholder="openai-main"></div><div class="field"><label for="source-name">显示名称</label><input id="source-name" required maxlength="100" placeholder="主模型连接"></div></div>
-    <div class="field"><label for="source-protocol">协议</label><select id="source-protocol"><option value="openai-chat">OpenAI Chat Completions</option></select></div>
+    <div class="field"><label for="source-protocol">协议</label><select id="source-protocol"><option value="openai-chat">OpenAI Chat Completions</option><option value="openai-responses">OpenAI Responses (Codex)</option></select></div>
     <div class="field"><label for="source-upstream">API Base URL</label><input id="source-upstream" type="url" required placeholder="https://api.example.com/v1"></div>
     <div class="field"><label for="source-key">API Key</label><input id="source-key" type="password" autocomplete="new-password" placeholder="新建时填写；更新时留空则保留"></div>
     <div class="actions"><button class="button" type="submit">保存 Source</button><button class="button secondary" id="source-reset" type="button">清空表单</button></div>

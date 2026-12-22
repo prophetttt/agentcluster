@@ -32,7 +32,7 @@ pub struct Settings {
 pub struct Llm {
     mode: String,
     pub source_ref: Option<String>,
-    model: Option<String>,
+    pub model: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,7 +152,7 @@ pub struct Metadata {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Engine {
-    r#type: String,
+    pub r#type: String,
     package: String,
     pub executable: String,
     #[serde(default)]

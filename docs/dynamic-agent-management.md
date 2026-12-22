@@ -13,6 +13,7 @@ NGINX 提供网页，Rust 控制面校验管理员身份并将配置写入 SQLit
 | 修改设置 | PUT `/api/v1/agent-blueprints/{id}` | 准备中或有活动 Run 时拒绝，更新后退役空闲实例 |
 | 管理来源与资产 | `/api/v1/llm-sources`、`/api/v1/assets` | 绑定来源，登记资产引用，授权另行处理 |
 | 申请 Run | POST `/api/v1/runs` | 构建或复用容器，交付凭证，返回元数据 |
+| Codex 指令 | POST / GET `/api/v1/runs/{id}/turn` | 提交指令并查询单轮结果 |
 
 当前驱动使用宿主指定的全局网桥。现有 Run 接口没有任务目标字段，容器服务启动不代表引擎就绪。配置可保存的范围大于驱动可执行的范围，部署前应按驱动能力检查。
 

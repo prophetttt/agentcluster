@@ -35,7 +35,8 @@ pub fn router(database_path: PathBuf) -> Result<Router, String> {
             "/healthz",
             get(|| async { axum::Json(json!({"status":"ok"})) }),
         )
-        .route("/providers/openai/v1/chat/completions", post(chat))
+        .route("/providers/openai/v1/chat/completions", post(proxy))
+        .route("/providers/openai/v1/responses", post(proxy))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state))
 }
@@ -65,7 +66,17 @@ fn context_header<'a>(
     Ok(Some(value))
 }
 
-async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn proxy(
+    State(app): State<Arc<App>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (protocol, endpoint) = if uri.path().ends_with("/responses") {
+        ("openai-responses", "responses")
+    } else {
+        ("openai-chat", "chat/completions")
+    };
     let Some(token) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -118,7 +129,10 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let db_path = &app.database_path;
     let (config, revision) = match source_id {
         Some(id) => match source_store::resolve(db_path, id) {
-            Ok(Some(source)) => (source.config, Some(source.config_revision)),
+            Ok(Some(source)) if source.protocol == protocol => {
+                (source.config, Some(source.config_revision))
+            }
+            Ok(Some(_)) => return error(StatusCode::BAD_REQUEST, "source protocol mismatch"),
             Ok(None) => return error(StatusCode::FORBIDDEN, "source unavailable"),
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "source unavailable"),
         },
@@ -136,7 +150,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         return error(StatusCode::SERVICE_UNAVAILABLE, "invalid source");
     };
     let provider_key = config.provider_key.as_str();
-    let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
+    let path = format!("{}/{endpoint}", url.path().trim_end_matches('/'));
     url.set_path(&path);
     let body_json = serde_json::from_slice::<serde_json::Value>(&body).ok();
     let requested_model = body_json
@@ -156,6 +170,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         };
         let profile_id = source_id.map(|id| format!("source:{id}"));
         let ids = match store.start_exchange(ExchangeStart {
+            protocol,
             agent_id,
             instance_id,
             run_id,
@@ -200,6 +215,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         tracking,
         status.is_success(),
         is_stream,
+        protocol == "openai-responses",
     )));
     *response.status_mut() = status;
     if let Some(value) = content_type {
@@ -258,7 +274,12 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(
                 provider_listener,
-                Router::new().route("/v1/chat/completions", post(provider)),
+                Router::new().route("/v1/chat/completions", post(provider))
+                    .route("/v1/responses",post(|headers:HeaderMap|async move{
+                        assert_eq!(headers[header::AUTHORIZATION],"Bearer provider-secret");
+                        ([(header::CONTENT_TYPE,"text/event-stream")],
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":19,\"input_tokens_details\":{\"cached_tokens\":5},\"output_tokens\":7,\"output_tokens_details\":{\"reasoning_tokens\":2}}}}\n\n")
+                    })),
             )
             .await
             .unwrap();
@@ -353,6 +374,47 @@ mod tests {
         );
         let attempt: (String, i64, i64, i64) = db.query_row("SELECT provider_profile_id, input_tokens, cache_read_tokens, output_tokens FROM llm_attempts", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
         assert_eq!(attempt, ("source:primary".into(), 12, 3, 4));
+        let responses = format!("http://{gateway_addr}/providers/openai/v1/responses");
+        assert_eq!(
+            client
+                .post(&responses)
+                .bearer_auth(&issued.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        source_store::save(
+            &db_path,
+            source_store::SourceInput {
+                id: "primary".into(),
+                name: "Primary".into(),
+                protocol: "openai-responses".into(),
+                upstream_base: format!("http://{provider_addr}/v1"),
+                provider_key: None,
+            },
+        )
+        .unwrap();
+        let response = client
+            .post(responses)
+            .bearer_auth(&issued.token)
+            .json(&json!({"model":"test","stream":true,"input":"hello"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("response.completed")
+        );
+        let usage:(i64,i64,i64,i64)=db.query_row("SELECT input_tokens,cache_read_tokens,output_tokens,reasoning_tokens
+            FROM llm_attempts JOIN llm_requests USING(request_id) WHERE protocol='openai-responses' AND llm_requests.status='succeeded'",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(usage, (19, 5, 7, 2));
         revoke(&admin, issued.id).unwrap();
         assert_eq!(
             client

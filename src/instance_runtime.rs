@@ -40,7 +40,8 @@ fn system_flake(flake_ref: &str, system: &str) -> String {
             settings = builtins.fromJSON (builtins.readFile ./settings.json);
         in {{ packages.${{system}}.system = (nixpkgs.lib.nixosSystem {{
           inherit system;
-          modules = [ {{
+          modules = [ (if settings ? gatewayUrl then
+            (import ./codex-service.nix {{ inherit pkgs bundle settings; }}) else {{}}) {{
             boot.isContainer = true;
             system.stateVersion = "25.11";
             networking.interfaces.eth0.useDHCP = true;
@@ -80,6 +81,8 @@ pub trait RuntimeDriver: Send + Sync {
     fn is_active(&self, name: &str) -> bool;
     fn deliver_run_token(&self, name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError>;
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError>;
+    fn start_codex(&self, name: &str, run: &str) -> Result<PathBuf, RuntimeError>;
+    fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError>;
 }
 
 pub struct LocalNixos;
@@ -145,8 +148,25 @@ impl RuntimeDriver for LocalNixos {
         let cpu = settings.resources.cpu_percent()?;
         let pids = settings.resources.pids.to_string();
         let flake = system_flake(&flake_ref, system);
-        let build_inputs = settings.build_inputs();
-        let source = serde_json::to_vec(&(&package.files, &build_inputs, &flake))?;
+        let mut build_inputs = settings.build_inputs();
+        let service = include_str!("codex-service.nix");
+        if preview.build.engine.r#type == "codex" {
+            let base = std::env::var("AGENTCLUSTER_GATEWAY_URL").map_err(
+                |_| "Codex requires AGENTCLUSTER_GATEWAY_URL (container-reachable OpenAI base URL)",
+            )?;
+            let url = reqwest::Url::parse(&base)?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !matches!(url.path(), "/providers/openai/v1" | "/providers/openai/v1/")
+            {
+                return Err("invalid AGENTCLUSTER_GATEWAY_URL".into());
+            }
+            build_inputs["gatewayUrl"] = url.as_str().trim_end_matches('/').into();
+        }
+        let source = serde_json::to_vec(&(&package.files, &build_inputs, &flake, service))?;
         let hash = digest(&SHA256, &source);
         let revision = hash.as_ref()[..12]
             .iter()
@@ -170,6 +190,7 @@ impl RuntimeDriver for LocalNixos {
                 serde_json::to_vec(&build_inputs)?,
             )?;
             fs::write(build_dir.join("flake.nix"), flake)?;
+            fs::write(build_dir.join("codex-service.nix"), service)?;
             let built = command(
                 "nix",
                 &[
@@ -311,5 +332,70 @@ impl RuntimeDriver for LocalNixos {
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError> {
         let path = run_token_path(run_id)?;
         command("nixos-container", &["run", name, "--", "rm", "-f", &path]).map(|_| ())
+    }
+
+    fn start_codex(&self, name: &str, run: &str) -> Result<PathBuf, RuntimeError> {
+        run_token_path(run)?;
+        let unit = format!("codex-agent@{run}.service");
+        command(
+            "nixos-container",
+            &["run", name, "--", "systemctl", "start", &unit],
+        )?;
+        let pid: u32 = command(
+            "machinectl",
+            &["show", name, "--property=Leader", "--value"],
+        )?
+        .parse()?;
+        Ok(format!("/proc/{pid}/root/run/ac-{run}/rpc.sock").into())
+    }
+
+    fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError> {
+        run_token_path(run)?;
+        let unit = format!("codex-agent@{run}.service");
+        let stop = command(
+            "nixos-container",
+            &["run", name, "--", "systemctl", "stop", &unit],
+        );
+        if let Err(error) = stop {
+            // A pre-upgrade container may not have the template. Never infer
+            // exit from a failed control command alone.
+            let container = format!("container@{name}.service");
+            let inactive = command(
+                "systemctl",
+                &["show", &container, "-p", "ActiveState", "--value"],
+            );
+            if matches!(inactive.as_deref(), Ok("inactive" | "failed")) {
+                return Ok(());
+            }
+            let load = command(
+                "nixos-container",
+                &[
+                    "run",
+                    name,
+                    "--",
+                    "systemctl",
+                    "show",
+                    &unit,
+                    "-p",
+                    "LoadState",
+                    "--value",
+                ],
+            );
+            if !matches!(load.as_deref(), Ok("not-found")) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn generated_system_and_codex_unit_parse_as_nix() {
+    for source in [
+        system_flake("path:/nix/store/test", "aarch64-linux"),
+        include_str!("codex-service.nix").to_owned(),
+    ] {
+        let parsed = rnix::Root::parse(&source);
+        assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
     }
 }

@@ -125,6 +125,7 @@ pub struct GatewayStore {
 }
 
 pub struct ExchangeStart<'a> {
+    pub protocol: &'a str,
     pub agent_id: &'a str,
     pub instance_id: Option<&'a str>,
     pub run_id: Option<&'a str>,
@@ -238,7 +239,7 @@ impl GatewayStore {
                     task_id: input.task_id,
                     run_id: input.run_id,
                     client_request_id: input.client_request_id,
-                    protocol: "openai-chat",
+                    protocol: input.protocol,
                     requested_model: input.requested_model,
                     status: "running",
                 })

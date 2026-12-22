@@ -1,3 +1,4 @@
+mod turns;
 use crate::blueprint::{Package, Preview, Settings};
 use crate::instance_runtime;
 use agentcluster::{
@@ -57,6 +58,7 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             .lock()
             .map_err(|_| "control database lock poisoned")?;
         scheduler::recover_undelivered(&db)?;
+        turns::recover(&state, &db)?;
         scheduler::recover_preparing(&db)?
     };
     let cleanup_driver = state.runtime.clone();
@@ -113,6 +115,10 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             axum::routing::post(preview_blueprint),
         )
         .route("/api/v1/runs", axum::routing::post(start_run))
+        .route(
+            "/api/v1/runs/{id}/turn",
+            get(turns::result).post(turns::submit),
+        )
         .route("/api/v1/projects", get(list).post(create))
         .route("/api/v1/llm-sources", get(list_sources).post(save_source))
         .route(
@@ -453,7 +459,6 @@ async fn save_source(
     if !source_store::valid_id(&input.id)
         || input.name.trim().is_empty()
         || input.name.chars().count() > 100
-        || input.protocol != "openai-chat"
         || input
             .provider_key
             .as_ref()

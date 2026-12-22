@@ -1,6 +1,7 @@
 use agentcluster::api_config::{self, ApiConfig};
 use std::{env, error::Error};
 mod blueprint;
+mod codex;
 mod control;
 mod instance_runtime;
 

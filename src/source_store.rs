@@ -30,6 +30,7 @@ pub struct SourceSummary {
 }
 
 pub struct ResolvedSource {
+    pub protocol: String,
     pub config: ApiConfig,
     pub config_revision: i32,
 }
@@ -55,8 +56,8 @@ pub fn save(path: &Path, input: SourceInput) -> Result<SourceSummary, Box<dyn Er
     if !valid_id(&input.id) || input.name.trim().is_empty() || input.name.chars().count() > 100 {
         return Err("invalid LLM source ID or name".into());
     }
-    if input.protocol != "openai-chat" {
-        return Err("only openai-chat sources are supported".into());
+    if !matches!(input.protocol.as_str(), "openai-chat" | "openai-responses") {
+        return Err("unsupported OpenAI protocol".into());
     }
     let profile_id = format!("source:{}", input.id);
     let config_id = profile_id.clone();
@@ -146,19 +147,24 @@ pub fn resolve(path: &Path, source_id: &str) -> Result<Option<ResolvedSource>, B
     let mut store = GatewayStore::open(path)?;
     use api_config::api_configs::dsl as configs;
     use provider_profiles::dsl as profiles;
-    let profile: Option<(String, i32)> = profiles::provider_profiles
+    let profile: Option<(String, i32, String)> = profiles::provider_profiles
         .filter(profiles::id.eq(format!("source:{source_id}")))
         .filter(profiles::status.eq("active"))
-        .select((profiles::api_config_id, profiles::config_revision))
+        .select((
+            profiles::api_config_id,
+            profiles::config_revision,
+            profiles::protocol,
+        ))
         .first(&mut store.db)
         .optional()?;
     match profile {
-        Some((config_id, config_revision)) => Ok(configs::api_configs
+        Some((config_id, config_revision, protocol)) => Ok(configs::api_configs
             .filter(configs::id.eq(config_id))
             .select(ApiConfig::as_select())
             .first(&mut store.db)
             .optional()?
             .map(|config| ResolvedSource {
+                protocol,
                 config,
                 config_revision,
             })),
