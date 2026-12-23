@@ -50,6 +50,7 @@ impl Tracking {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         self,
         request_status: &'static str,

@@ -89,12 +89,12 @@ fn configure_api(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             _ => return Err(api_config_usage().into()),
         };
         if args[0] == "delete" {
-            if !api_config::delete(db_path, &id)? {
+            if !api_config::delete(db_path, id)? {
                 return Err(format!("API configuration not found: {id}").into());
             }
             eprintln!("deleted API configuration for {id}");
         } else {
-            let config = api_config::load(db_path, &id)?
+            let config = api_config::load(db_path, id)?
                 .ok_or_else(|| format!("API configuration not found: {id}"))?;
             println!(
                 "{}",

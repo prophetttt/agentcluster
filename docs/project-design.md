@@ -1,6 +1,6 @@
 # Agentcluster 项目设计
 
-本文描述目标架构。部署与调度遵循 [ADR 0007](adr/0007-user-networks-and-scale-out.md)，实现进度和验收步骤见[执行路线图](agent-runtime-roadmap.md)。另见[术语](../GLOSSARY.md)、[设计访谈](design-interview.md)和[共享资源生命周期](../agent-cluster-shared-resource-design.md)。
+本文描述目标架构。部署与调度遵循 [ADR 0007](adr/0007-user-networks-and-scale-out.md)，实现进度和验收步骤见[执行路线图](agent-runtime-roadmap.md)。另见[术语](../GLOSSARY.md)、[设计访谈](design-interview.md)和[共享资源生命周期](agent-cluster-shared-resource-design.md)。
 
 ## 产品与首版范围
 
@@ -37,6 +37,8 @@ flowchart TD
     A --> O
     U -->|查看或下载| A
 ```
+
+> **微服务与 NixOS 硬依赖边界**：整体架构支持微服务化拆分——静态前端、Rust 控制服务、独立 Rust 模型网关及各 Agent 工作负载可按职责独立部署与演进；但**核心容器运行层硬依赖 NixOS**（依赖 `nixos-container`、`machinectl`、`systemd` 与 `boot.enableContainers` 等宿主能力），无法脱离 NixOS 宿主运行。
 
 | 组件 | 负责 | 边界 |
 | --- | --- | --- |

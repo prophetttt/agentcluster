@@ -143,7 +143,7 @@ code. Hyperloom protects its own coordination layer by isolating those component
 separate processes and sandboxes, serializing ownership of scarce resources, and making
 all cross-agent decisions explicit in the Blackboard.
 
-## Source map(root dir is '/Users/zhangyifu/GitHub/Hyperloom')
+## Source map (external reference repository: Hyperloom)
 
 - Session model: `docs/conceptual/optimization-loop.md`
 - Integrator: `src/hyperloom/scheduling/integrator.py`

@@ -89,10 +89,10 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
                 let removed =
                     tokio::task::spawn_blocking(move || driver.remove_run_token(&name, &run_id))
                         .await;
-                if matches!(removed, Ok(Ok(()))) {
-                    if let Ok(db) = state.db.lock() {
-                        let _ = scheduler::credential_file_removed(&db, credential_id);
-                    }
+                if matches!(removed, Ok(Ok(())))
+                    && let Ok(db) = state.db.lock()
+                {
+                    let _ = scheduler::credential_file_removed(&db, credential_id);
                 }
             }
             let retired = if let Ok(db) = state.db.lock() {
@@ -386,30 +386,39 @@ async fn revoke_credential(
 fn authorized(headers: &HeaderMap, state: &Control, writing: bool) -> Result<(), StatusCode> {
     let supplied = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    if supplied != Some(format!("Bearer {}", state.token).as_str()) {
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let valid = supplied.is_some_and(|token| {
+        let a = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+        let b = ring::digest::digest(&ring::digest::SHA256, state.token.as_bytes());
+        let diff = a
+            .as_ref()
+            .iter()
+            .zip(b.as_ref().iter())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y));
+        diff == 0
+    });
+    if !valid {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    if writing {
-        if let Some(origin) = headers.get(header::ORIGIN) {
-            let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-            let host = headers
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(StatusCode::FORBIDDEN)?;
-            let url = reqwest::Url::parse(origin).map_err(|_| StatusCode::FORBIDDEN)?;
-            let origin_host = match url.port() {
-                Some(port) => format!("{}:{port}", url.host_str().unwrap_or("")),
-                None => url.host_str().unwrap_or("").to_string(),
-            };
-            if !matches!(url.scheme(), "http" | "https")
-                || origin_host != host
-                || url.path() != "/"
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
+    if writing && let Some(origin) = headers.get(header::ORIGIN) {
+        let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(StatusCode::FORBIDDEN)?;
+        let url = reqwest::Url::parse(origin).map_err(|_| StatusCode::FORBIDDEN)?;
+        let origin_host = match url.port() {
+            Some(port) => format!("{}:{port}", url.host_str().unwrap_or("")),
+            None => url.host_str().unwrap_or("").to_string(),
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || origin_host != host
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(StatusCode::FORBIDDEN);
         }
     }
     Ok(())

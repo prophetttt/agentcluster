@@ -26,16 +26,16 @@ an old execution from its replacement.
 
 ## Reference patterns in Hyperloom
 
-- [Blackboard](/Users/zhangyifu/GitHub/Hyperloom/src/hyperloom/blackboard/local/blackboard.py) checks writer roles
+- `Hyperloom` blackboard (`src/hyperloom/blackboard/local/blackboard.py`) checks writer roles
   for different state families. This informs ownership of task, result, and lease
   updates. Application checks do not replace database permissions.
-- [Claims](/Users/zhangyifu/GitHub/Hyperloom/src/hyperloom/blackboard/local/claims.py) use generations and expiry
+- `Hyperloom` claims (`src/hyperloom/blackboard/local/claims.py`) use generations and expiry
   to coordinate competing owners. A database implementation should use atomic
   transactions or conditional updates instead of claim files.
-- [Branch leases](/Users/zhangyifu/GitHub/Hyperloom/src/hyperloom/toolbox/branch_leases.py) distinguish a request
+- `Hyperloom` branch leases (`src/hyperloom/toolbox/branch_leases.py`) distinguish a request
   to release a GPU from confirmation that the resource is reusable. The same
   distinction matters when cancelling queries and reclaiming connections.
-- [Integrator](/Users/zhangyifu/GitHub/Hyperloom/src/hyperloom/scheduling/integrator.py) evaluates candidate
+- `Hyperloom` integrator (`src/hyperloom/scheduling/integrator.py`) evaluates candidate
   changes before publishing a shared result. This pattern is useful for conflicting
   business proposals, but unnecessary for independent database writes.
 

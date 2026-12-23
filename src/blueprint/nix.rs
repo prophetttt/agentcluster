@@ -63,9 +63,9 @@ fn read(expr: Expr, field: &str, depth: usize) -> Result<Value> {
                 "engine.package" | "software" | "engine.instructions" | "skills.source"
             ) =>
         {
-            return Err(format!(
+            Err(format!(
                 "{field} 需要 pkgs 软件包或包内相对路径，不能使用字符串"
-            ));
+            ))
         }
         Expr::Str(s) => {
             let mut value = String::new();

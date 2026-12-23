@@ -2,7 +2,16 @@
 name = "agentcluster"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 default-run = "agentcluster"
+authors = ["prophetttt"]
+description = "Declarative AI Agent Clusters on NixOS with a Rust control plane and streaming LLM gateway"
+license = "Apache-2.0"
+readme = "README.md"
+homepage = "https://github.com/prophetttt/agentcluster"
+repository = "https://github.com/prophetttt/agentcluster"
+keywords = ["nixos", "nix", "ai-agents", "containers", "llm-gateway"]
+categories = ["command-line-utilities", "development-tools", "virtualization"]
 
 [dependencies]
 ipnet = "2"

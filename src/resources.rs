@@ -62,13 +62,12 @@ fn check(
     {
         return Err(Failure::Conflict);
     }
-    if let Some(l) = new {
-        if count == q.max_instances
+    if let Some(l) = new
+        && (count == q.max_instances
             || cpu + i64::from(l.cpu_percent) > i64::from(q.max_cpu_percent)
-            || l.memory_bytes > q.max_memory_bytes - memory
-        {
-            return Err(Failure::Conflict);
-        }
+            || l.memory_bytes > q.max_memory_bytes - memory)
+    {
+        return Err(Failure::Conflict);
     }
     Ok(())
 }

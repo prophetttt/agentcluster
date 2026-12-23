@@ -21,11 +21,19 @@
         buildInputs = [ pkgs.sqlite ];
         # HTTP integration tests use only loopback, including in Nix's sandbox.
         doCheck = true;
+        meta = with pkgs.lib; {
+          description = "Declarative AI Agent Clusters on NixOS with a Rust control plane and streaming LLM gateway";
+          homepage = "https://github.com/prophetttt/agentcluster";
+          license = licenses.asl20;
+          mainProgram = "agentcluster";
+          platforms = systems;
+        };
       };
     in {
       default = runtime;
       agentcluster = runtime;
     });
+    formatter = eachSystem (system: (import nixpkgs { inherit system; }).nixfmt-rfc-style);
     devShells = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in {
       default = pkgs.mkShell {
         packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.curl pkgs.git pkgs.python3 pkgs.sqlite ];

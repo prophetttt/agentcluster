@@ -86,6 +86,8 @@ lifecycle = { onCreate = ./scripts/init.sh; };
 
 ## 宿主侧配置
 
+> 注意：Agentcluster 架构本身支持微服务部署（控制面、模型网关、前端静态托管可分离），但**核心容器层硬依赖 NixOS 宿主**（`boot.enableContainers`、`nixos-container`、`systemd` / `machinectl`）。
+
 受信任的 NixOS 配置可使用以下形式生成容器选项。这里假定 agentcluster 和 bundle 已由宿主 flake 提供。
 
 ```nix

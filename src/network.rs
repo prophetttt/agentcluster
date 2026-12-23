@@ -251,17 +251,15 @@ mod tests {
                 Err(Failure::Invalid)
             ));
         }
-        let a = Some("10.247.0.16/32");
-        let b = Some("10.247.0.32/32");
-        set(&mut db, "alice", a).unwrap();
-        set(&mut db, "bob", b).unwrap();
-        for value in ["10.247.0.16/32"] {
-            assert!(matches!(
-                set(&mut db, "bob", Some(value)),
-                Err(Failure::Conflict)
-            ));
-            assert_eq!(assigned(&db, "bob").unwrap().as_deref(), b);
-        }
+        let a = "10.247.0.16/32";
+        let b = "10.247.0.32/32";
+        set(&mut db, "alice", Some(a)).unwrap();
+        set(&mut db, "bob", Some(b)).unwrap();
+        assert!(matches!(
+            set(&mut db, "bob", Some(a)),
+            Err(Failure::Conflict)
+        ));
+        assert_eq!(assigned(&db, "bob").unwrap().as_deref(), Some(b));
         let ids = crate::installations::fixtures(&mut db, &["alice", "bob"], &[blueprint_id]);
         let req = |user: &str| scheduler::Start {
             user_agent_id: ids[&(user.into(), blueprint_id)].clone(),
@@ -275,7 +273,7 @@ mod tests {
             set(&mut db, "alice", None),
             Err(Failure::Conflict)
         ));
-        set(&mut db, "alice", a).unwrap();
+        set(&mut db, "alice", Some(a)).unwrap();
         let owner: (String, String) = db
             .query_row(
                 "SELECT user_id,assigned_cidr FROM user_instances WHERE instance_id=?",
@@ -283,13 +281,10 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(owner, ("alice".into(), a.unwrap().into()));
+        assert_eq!(owner, ("alice".into(), a.into()));
         scheduler::ready(&db, &p.instance_id, &p.container_name, "/nix/store/mock").unwrap();
         let lease = scheduler::start(&mut db, &p.run_id, 60).unwrap();
-        assert_eq!(
-            serde_json::to_value(lease).unwrap()["assignedCidr"],
-            a.unwrap()
-        );
+        assert_eq!(serde_json::to_value(lease).unwrap()["assignedCidr"], a);
         assert!(matches!(
             set(&mut db, "alice", Some("10.247.0.64/32")),
             Err(Failure::Conflict)
@@ -299,7 +294,7 @@ mod tests {
             scheduler::prepare(&mut db, &req("bob"), None),
             Err(Failure::Conflict)
         ));
-        set(&mut db, "bob", b).unwrap();
+        set(&mut db, "bob", Some(b)).unwrap();
         let other = scheduler::prepare(&mut db, &req("bob"), None).unwrap();
         assert!(db.execute("UPDATE agent_instances SET user_agent_id=(SELECT user_agent_id FROM agent_instances WHERE id=?) WHERE id=?",params![p.instance_id,other.instance_id]).is_err());
         assert!(db.execute("INSERT INTO agent_instances(id,agent_id,user_agent_id,state,revision_id,assigned_cidr)
@@ -315,7 +310,7 @@ mod tests {
             scheduler::start(&mut db, &other.run_id, 60)
                 .unwrap()
                 .assigned_cidr,
-            b.unwrap()
+            b
         );
         drop(db);
         std::fs::remove_file(path).unwrap();

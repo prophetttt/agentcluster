@@ -1,8 +1,75 @@
 # agentcluster
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+Declarative AI Agent Clusters on NixOS.
+Pack every Agent's Skills + Software dependencies into reproducible nix-container units.
+
+基于 NixOS 与 nix-container 的声明式 AI Agent 集群：像打包软件一样，把 Agent 的 Skill 与依赖工具一次性锁死、随处复现。
+
 Rust 控制面与独立 LLM 流式网关。配置和用量保存在 SQLite；Agent Nix 定义可导入数据库。在 NixOS 宿主上，首次 Run 会构建系统并启动容器。
 
 从[项目设计](docs/project-design.md)了解组件与权限，按[多用户网络、实例调度与任务执行路线图](docs/agent-runtime-roadmap.md)实施[用户 IP 与端口预留](docs/adr/0007-user-networks-and-scale-out.md)，并完成 NixOS 验收。
+
+## Why Nix?
+
+| 痛点 | 传统方式（Docker / 本地裸跑） | agentcluster（Nix + nix-container） |
+| --- | --- | --- |
+| Skill 能跑吗？ | 只复制了 `SKILL.md`，缺 `ffmpeg` / `python` / `rg` 等依赖 | Skill 与所需软件包在同一个 Nix 表达式里声明，开箱即用 |
+| 环境一致性 | “在我机器上能跑，换台机器就报错” | Flake 锁定输入版本，跨机器可复现 |
+| 隔离与安全 | Agent 裸跑在宿主机，随时可能误删或读走密钥 | 每个 Agent 跑在独立的 `nix-container` 中，边界清晰 |
+| 多 Agent 编排 | 多个 Dockerfile 又重又难维护 | 轻量共享 `/nix/store`，缓存命中后快速构建与启停多个容器 |
+
+> **架构与平台依赖**：架构本身支持微服务拆分（前端静态资源、Rust 控制面、独立模型网关与 Agent 工作负载均可解耦部署）；但**核心容器层硬依赖 NixOS**（依赖 `boot.enableContainers`、`nixos-container`、`machinectl` 与 `systemd-run` 等宿主能力）。底层为 NixOS 共享内核容器，尚不提供面向不可信代码的强隔离；草稿保存不会自动构建、授权或启动容器，详见[当前运行说明](#运行)与[分发说明](docs/distribution.md)。
+
+## 核心概念：声明式 Agent 单元
+
+一个 `agent.nix` 把引擎、Skill（目录内须含 `SKILL.md`）与软件依赖打包进同一个 Nix derivation（`agentcluster.lib.mkAgent`），再由 `agentcluster.lib.mkAgentContainer` 生成宿主侧容器配置。以下摘自仓库真实示例 [agents/douyin/agent.nix](agents/douyin/agent.nix) 的核心字段：
+
+```nix
+{ pkgs, ... }:
+{
+  schemaVersion = 1;
+  metadata = {
+    name = "douyin-agent";
+    version = "1.0.0";
+  };
+  engine = {
+    type = "codex";
+    package = pkgs.codex;
+    executable = "codex";
+    instructions = ./AGENTS.md;
+  };
+  skills = [
+    { name = "douyin-data"; source = ./skills; }
+  ];
+  software = with pkgs; [ curl jq ];
+  network = { mode = "bridge"; ports = [ ]; };
+}
+```
+
+- **Skill 与软件强绑定**：`skills`、`software` 与 `engine.package` 一起进入同一个 `/nix/store` 产物，并写入 `share/agentcluster/manifest.json`（记录软件版本及传入的 `nixpkgsRev`）。
+- **凭证与包分离**：包内文件均视作公开内容并进入 Nix Store；API 凭证由 SQLite 与控制面管理，`secrets` / `databases` 只声明引用，不会自动授予访问权。
+- 完整字段与覆盖规则见 [Agent v1 定义和分发](docs/distribution.md)。
+
+## 快速开始
+
+在支持 Nix Flakes 的 Linux 环境（`x86_64-linux` / `aarch64-linux`）下：
+
+```sh
+# 1. 验证运行时、Agent 包与容器配置求值
+nix flake check github:prophetttt/agentcluster
+
+# 2. 克隆仓库并打包内置示例 Agent（生成可分发 JSON）
+git clone https://github.com/prophetttt/agentcluster.git
+cd agentcluster
+nix run . -- pack agents/douyin > douyin.agent.json
+
+# 3. 启动 Rust 控制面（SQLite 默认 ./agentcluster.sqlite3）
+AGENTCLUSTER_ADMIN_TOKEN=your-token nix run . -- control --host 127.0.0.1 --port 8080
+```
+
+> 仅在本地开发环境使用 Cargo 启动、配置独立模型网关或在 NixOS 宿主运行容器，见下方[运行](#运行)与[向 Codex 下发指令](#向-codex-下发指令)。
 
 ## 运行
 
@@ -189,3 +256,11 @@ nix flake check path:.
 Nix 检查需安装 Nix；真实供应商请求和目标宿主机的网络、容器运行还需单独验收。
 
 在配置好 bridge、NixOS 容器支持及上述控制面环境变量的独立开发数据库上，可运行 `bash tests/nixos_instance_smoke.sh`。它经 HTTP 导入测试包、启动容器并检查 systemd 状态，随后撤销 Run 凭证。该测试会向数据库写入一个 Source 和 Agent 定义。控制面使用自定义数据库路径时，运行脚本也要设置相同的 `AGENTCLUSTER_DB`；Run 失败时，脚本会尝试从该数据库打印实例错误，若数据库仅 root 可读则给出查询命令。
+
+## Topics
+
+`nixos` · `nix-flakes` · `nix-container` · `ai-agents` · `agent-skills` · `reproducible`
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository shall be licensed under Apache-2.0 (see [CONTRIBUTING.md](CONTRIBUTING.md)).
