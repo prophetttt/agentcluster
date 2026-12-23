@@ -38,7 +38,7 @@ pub(super) async fn submit(
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(internal)?;
         let (name,credential,package,settings,protocol):(String,i64,String,String,String)=tx.query_row(
-            "SELECT i.container_name,c.id,b.package_files,b.runtime_settings,p.protocol FROM task_runs r
+            "SELECT i.container_name,c.id,b.package_files,i.runtime_snapshot,p.protocol FROM task_runs r
              JOIN agent_instances i ON i.id=r.instance_id
              JOIN blueprint_revisions b ON b.id=r.revision_id
              JOIN agent_credentials c ON c.run_id=r.run_id AND c.instance_id=i.id AND c.user_id=r.user_id
@@ -183,6 +183,7 @@ async fn finish(state: Arc<Control>, job: Job, result: Outcome) {
                 .ok()
                 .is_some_and(|mut db| save(&mut db, &job, &result).is_ok());
             if saved {
+                state.cleanup.notify_one();
                 return;
             }
         }
@@ -276,13 +277,23 @@ mod tests {
         let id = db.last_insert_rowid();
         agentcluster::revisions::publish(&db, id).unwrap();
         let input = scheduler::Start {
-            blueprint_id: id,
+            user_agent_id: agentcluster::installations::install(
+                &mut db,
+                "alice",
+                agentcluster::installations::Install {
+                    blueprint_id: id,
+                    display_name: "test".into(),
+                    revision_id: None,
+                },
+            )
+            .unwrap()
+            .user_agent_id,
             user_id: "alice".into(),
             task_id: "one".into(),
             project_id: None,
             ttl_seconds: 60,
         };
-        let pending = scheduler::prepare(&mut db, &input).unwrap();
+        let pending = scheduler::prepare(&mut db, &input, Some("10.247.0.128/25")).unwrap();
         scheduler::ready(
             &db,
             &pending.instance_id,
@@ -294,6 +305,7 @@ mod tests {
         scheduler::delivered(&db, lease.credential.id).unwrap();
         let run = lease.run_id;
         let state = Arc::new(Control {
+            cleanup: Default::default(),
             runtime: Arc::new(instance_runtime::LocalNixos),
             db: Mutex::new(db),
             db_path: path.clone(),
@@ -319,7 +331,7 @@ mod tests {
         assert_eq!(request(headers).await, Err(StatusCode::CONFLICT));
         let mut db = state.db.lock().unwrap();
         scheduler::cancel(&db, lease.credential.id).unwrap();
-        assert!(scheduler::prepare(&mut db, &input).is_err());
+        assert!(scheduler::prepare(&mut db, &input, Some("10.247.0.128/25")).is_err());
         let job = Job {
             run: run.clone(),
             name: pending.container_name,
@@ -334,7 +346,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, ("cancelled".into(), None));
-        assert!(scheduler::prepare(&mut db, &input).is_ok());
+        assert!(scheduler::prepare(&mut db, &input, Some("10.247.0.128/25")).is_ok());
         drop(db);
         std::fs::remove_file(path).unwrap();
     }

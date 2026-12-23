@@ -48,11 +48,14 @@ in
       dns = option (types.listOf types.str) [ ];
       ports = option (types.listOf (record {
         container = required types.port;
+        name = option (types.nullOr id) null;
+        environment = option (types.nullOr types.str) null;
+        editable = option types.bool false;
         protocol = option (types.enum [
           "tcp"
           "udp"
         ]) "tcp";
-        host = option (types.either types.port (types.enum [ "auto" ])) "auto";
+        host = option (types.enum [ "auto" ]) "auto";
       })) [ ];
     };
     filesystem = {
@@ -88,17 +91,11 @@ in
       mode = option (types.enum [
         "per-user"
         "per-task"
-        "shared"
       ]) "per-user";
       maxInstances = option types.ints.positive 20;
       maxConcurrentTasks = option types.ints.positive 1;
       idleTimeoutSeconds = option types.ints.unsigned 600;
       destroyOnIdle = option types.bool true;
-    };
-    resources = {
-      cpu = option (types.either types.int types.float) 1;
-      memory = option size "512MiB";
-      pids = option types.ints.positive 128;
     };
     lifecycle = lib.genAttrs [ "onCreate" "onStart" "onStop" ] (
       _: option (types.nullOr (types.either types.path types.str)) null

@@ -1,9 +1,13 @@
 pub mod api_config;
 pub mod credentials;
+pub mod deployment;
 pub mod executor_adapter;
 pub mod gateway_store;
+pub mod installations;
 pub mod migrations;
+pub mod network;
 pub mod ownership;
+pub mod resources;
 pub mod revisions;
 pub mod scheduler;
 pub mod source_store;

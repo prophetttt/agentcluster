@@ -111,13 +111,111 @@ async function refreshAssets() {
   if (!assets.length) list.textContent = '尚无资产';
 }
 
+function openDeployment(blueprint) {
+  const panel = el('user-deployment');
+  const user = el('deployment-user');
+  const form = el('deployment-edit');
+  const status = el('deployment-status');
+  const load = el('deployment-load');
+  panel.hidden = false;
+  form.hidden = true;
+  status.textContent = '';
+  el('deployment-title').textContent = '用户部署 · ' + blueprint.name;
+  panel.scrollIntoView({block:'start'});
+  user.focus();
+  let request = 0;
+  user.oninput = () => { request++; form.hidden = true; status.textContent = ''; };
+  load.onsubmit = async event => {
+    event.preventDefault();
+    const current = ++request;
+    const id = user.value.trim();
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id) || ['.', '..'].includes(id)) {
+      status.textContent = '用户 ID 无效';
+      return;
+    }
+    const url = '/api/v1/users/' + encodeURIComponent(id) + '/agents/' + blueprint.id + '/settings';
+    const active = () => current === request && user.oninput === invalidate;
+    const invalidate = user.oninput;
+    form.hidden = true;
+    status.textContent = '正在读取…';
+    try {
+      const [data, sources] = await Promise.all([api(url), api('/api/v1/llm-sources')]);
+      if (!active()) return;
+      const {defaults, overrides, configRevision, blueprintRevision} = data;
+      const source = el('deployment-source');
+      source.replaceChildren(new Option('跟随蓝图 · ' + (defaults.llm.sourceRef || '未绑定'), ''));
+      for (const s of sources) source.add(new Option(s.name, s.id));
+      const fields = [];
+      function field(parent, kind, key, label, fallback, editable) {
+        const row = document.createElement('label');
+        row.className = 'field';
+        row.textContent = label;
+        const input = document.createElement('input');
+        if (kind === 'ports') Object.assign(input, {type:'number', min:1, max:65535});
+        input.disabled = !editable;
+        input.placeholder = String(fallback);
+        row.append(input);
+        parent.append(row);
+        if (editable) fields.push({kind,key,input});
+      }
+      const ports = el('deployment-ports');
+      ports.replaceChildren();
+      for (const p of defaults.network.ports) {
+        field(ports, 'ports', p.name, [p.name, p.protocol, p.environment, p.editable ? '' : '固定'].filter(Boolean).join(' · '), p.container, p.editable);
+      }
+      if (!ports.children.length) ports.textContent = '此蓝图未声明监听端口';
+      const env = el('deployment-env');
+      env.replaceChildren();
+      for (const [key,value] of Object.entries(defaults.environment)) field(env,'environment',key,key,value,true);
+      function fill(values) {
+        selectRef(source, values.sourceRef || '');
+        el('deployment-model').value = values.model ?? '';
+        el('deployment-model').placeholder = defaults.llm.model || '跟随蓝图';
+        el('deployment-idle').value = values.idleTimeoutSeconds ?? '';
+        el('deployment-idle').placeholder = defaults.instancePolicy.idleTimeoutSeconds;
+        el('deployment-reap').value = String(values.destroyOnIdle ?? '');
+        for (const {kind,key,input} of fields) input.value = values[kind]?.[key] ?? '';
+      }
+      fill(overrides);
+      el('deployment-reset').onclick = () => fill({});
+      el('deployment-version').textContent = id + ' · 蓝图版本 ' + blueprintRevision + ' · 用户配置版本 ' + configRevision;
+      form.hidden = false;
+      status.textContent = '';
+      form.onsubmit = async event => {
+        event.preventDefault();
+        if (!active()) return;
+        const idle = el('deployment-idle').value;
+        const reap = el('deployment-reap').value;
+        const values = {ports:Object.create(null),environment:Object.create(null),sourceRef:source.value || null,
+          model:el('deployment-model').value.trim() || null, idleTimeoutSeconds:idle === '' ? null : Number(idle),
+          destroyOnIdle:reap === '' ? null : reap === 'true'};
+        for (const {kind,key,input} of fields) {
+          if (input.value !== '') values[kind][key] = kind === 'ports' ? input.valueAsNumber : input.value;
+        }
+        const save = form.querySelector('button');
+        save.disabled = true;
+        try {
+          const result = await api(url, 'PUT', {blueprintRevision,configRevision,overrides:values});
+          if (!active()) return;
+          form.hidden = true;
+          status.textContent = result.configRevision === configRevision ? '生效配置未变化。' :
+            '已保存版本 ' + result.configRevision + '。旧实例已停止接收新 Run。';
+        } catch (error) {
+          if (active()) status.textContent = error.message.includes('409') ? '保存冲突，请检查端口占用、Source、旧版容器或重新读取配置。' : error.message;
+        } finally { save.disabled = false; }
+      };
+    } catch (error) { if (active()) status.textContent = error.message; }
+  };
+}
+
 async function refreshBlueprints() {
   const blueprints = await api('/api/v1/agent-blueprints');
   const list = document.getElementById('blueprint-list');
   list.replaceChildren();
   for (const blueprint of blueprints) {
     list.append(item(blueprint.name, `#${blueprint.id} · ${blueprint.agentId} · ${blueprint.instancePolicy.mode} · ${blueprint.nixFileName} · Source ${blueprint.llmSourceId || '未绑定'} · ${blueprint.networkMode} · ${blueprint.filesystemMode} · engine ${blueprint.streamLoopEngine}`, [
-      button('配置', 'secondary', () => openPackage(blueprint.id)),
+      button('蓝图配置', 'secondary', () => openPackage(blueprint.id)),
+      button('用户部署', 'secondary', () => openDeployment(blueprint)),
       button('导出原包', 'secondary', () => exportPackage(blueprint.id)),
       button('部署参数', 'secondary', () => exportPackage(blueprint.id, true)),
       button('查看 Nix', 'secondary', async () => {
@@ -237,7 +335,7 @@ function addBinding(kind, data = {}) {
 }
 
 function fillSettings(settings) {
-  const { llm, network, resources, filesystem, instancePolicy, environment, databases, secrets } = settings;
+  const { llm, network, filesystem, instancePolicy, environment, databases, secrets } = settings;
   selectRef(el('blueprint-source'), llm.sourceRef);
   el('network-mode').value = network.mode;
   el('policy').value = instancePolicy.mode;
@@ -245,14 +343,14 @@ function fillSettings(settings) {
   el('max-tasks').value = 1;
   el('idle').value = instancePolicy.idleTimeoutSeconds;
   el('reap').checked = instancePolicy.destroyOnIdle;
-  for (const key of ['cpu', 'memory', 'pids']) el(key).value = resources[key];
   el('env').value = Object.entries(environment).map(([k,v]) => k + '=' + v).join('\n');
   el('mounts').replaceChildren();
   el('bindings').replaceChildren();
   for (const m of filesystem.mounts) addBinding('mounts', m);
   for (const db of databases) addBinding('bindings', db);
   const { mounts, ...storage } = filesystem;
-  const { mode, ...routing } = network;
+  const { mode, ports, ...routing } = network;
+  el('listeners').textContent = ports.map(p => p.protocol + '/' + p.container).join(', ') || '无';
   el('advanced').value = JSON.stringify({ network: routing, filesystem: storage, secrets, model: llm.model }, null, 2);
   el('editor-message').textContent = '';
 }
@@ -269,14 +367,13 @@ function readSettings() {
   const { network, filesystem, secrets, model } = JSON.parse(el('advanced').value);
   network.mode = el('network-mode').value;
   if (network.mode === 'none') { network.internet = false; network.dns = []; }
-  if (network.mode !== 'bridge') network.ports = [];
+  network.ports = editing.settings.network.ports;
   const rows = id => Array.from(el(id).children, row => Array.from(row.querySelectorAll('input,select'), input => input.value.trim()));
   filesystem.mounts = rows('mounts').map(([sourceRef,target,mode]) => ({sourceRef,target,mode}));
   return {
     network, filesystem, environment, secrets,
     llm: { mode: 'gateway', sourceRef: el('blueprint-source').value || null, model },
     databases: rows('bindings').map(([assetRef,env,access]) => ({assetRef,env,access})),
-    resources: { cpu: el('cpu').valueAsNumber, memory: el('memory').value.trim(), pids: el('pids').valueAsNumber },
     instancePolicy: {
       mode: el('policy').value, maxInstances: el('max-instances').valueAsNumber,
       maxConcurrentTasks: el('max-tasks').valueAsNumber, idleTimeoutSeconds: el('idle').valueAsNumber,

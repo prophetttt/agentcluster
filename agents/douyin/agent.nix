@@ -29,6 +29,7 @@
   };
   network = {
     mode = "bridge";
+    ports = [ ];
     internet = true;
   };
   filesystem = {
@@ -59,10 +60,5 @@
     maxConcurrentTasks = 1;
     idleTimeoutSeconds = 300;
     destroyOnIdle = true;
-  };
-  resources = {
-    cpu = 1;
-    memory = "512MiB";
-    pids = 128;
   };
 }

@@ -8,7 +8,6 @@ pub enum Mode {
     #[default]
     PerUser,
     PerTask,
-    Shared,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,16 +37,14 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn valid(&self) -> bool {
-        self.max_instances > 0
-            && self.max_concurrent_tasks == 1
-            && !matches!(self.mode, Mode::Shared)
+        self.max_instances > 0 && self.max_concurrent_tasks == 1
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Start {
-    pub blueprint_id: i64,
+    pub user_agent_id: String,
     pub project_id: Option<i64>,
     pub user_id: String,
     pub task_id: String,
@@ -59,11 +56,19 @@ pub struct Lease {
     pub revision_id: i64,
     pub generation: i64,
     pub agent_id: String,
+    pub user_agent_id: String,
     pub instance_id: String,
     pub container_name: String,
     pub run_id: String,
+    pub assigned_cidr: String,
     #[serde(flatten)]
     pub credential: Issued,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct UserNetwork {
+    pub tenant_id: String,
+    pub cidr: String,
 }
 
 pub struct Preparation {
@@ -73,10 +78,16 @@ pub struct Preparation {
     pub container_name: String,
     pub package: String,
     pub settings: String,
-    pub needs_start: bool,
+    pub network: UserNetwork,
+    pub workspace_key: String,
+    pub initial_limits: Option<crate::resources::Limits>,
 }
 
-pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failure> {
+pub fn prepare(
+    db: &mut Connection,
+    input: &Start,
+    pool: Option<&str>,
+) -> Result<Preparation, Failure> {
     if !crate::source_store::valid_id(&input.user_id)
         || !crate::source_store::valid_id(&input.task_id)
         || !(1..=3600).contains(&input.ttl_seconds)
@@ -85,20 +96,34 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     reap(&tx)?;
+    let rev = crate::revisions::installed(&tx, &input.user_id, &input.user_agent_id)?
+        .ok_or(Failure::Conflict)?;
+    let (version, overrides) = crate::deployment::load(&tx, &input.user_id, &input.user_agent_id)?;
+    let source = crate::deployment::profile(&tx, &rev, &overrides)?;
+    let defaults = serde_json::from_str(&rev.settings).map_err(|_| Failure::Storage)?;
+    let settings = crate::deployment::resolve(&defaults, &overrides)?.to_string();
     let crate::revisions::Revision {
-        key,
+        blueprint_id,
         revision_id,
         schema_version,
         policy,
         package,
-        settings,
-    } = crate::revisions::current(&tx, input.blueprint_id)?.ok_or(Failure::Conflict)?;
-    let policy: Policy = serde_json::from_str(&policy).map_err(|_| Failure::Storage)?;
+        ..
+    } = rev;
+    let mut policy: Policy = serde_json::from_str(&policy).map_err(|_| Failure::Storage)?;
+    if let Some(v) = overrides.destroy_on_idle {
+        policy.destroy_on_idle = v
+    }
+    if let Some(v) = overrides.idle_timeout_seconds {
+        policy.idle_timeout_seconds = v
+    }
     if !policy.valid() || schema_version != 1 {
         return Err(Failure::Conflict);
     }
     let space = crate::workspace::personal(&tx, &input.user_id)?;
-    let agent = crate::revisions::agent(&tx, &space.tenant_id, &key)?;
+    let workspace_key:String=tx.query_row("SELECT storage_key FROM storage_bindings WHERE workspace_id=? AND node_id='local' AND backend='local'",[&space.workspace_id],|r|r.get(0)).optional()?.ok_or(Failure::Conflict)?;
+    let assigned_cidr = crate::network::allocate(&tx, &input.user_id, &space.tenant_id, pool)?;
+    let agent = &input.user_agent_id;
     if let Some(project) = input.project_id {
         let owned: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND workspace_id=?)",
@@ -118,7 +143,6 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
     let pool = match policy.mode {
         Mode::PerUser => format!("user:{}", input.user_id),
         Mode::PerTask => format!("task:{}:{}", input.user_id, input.task_id),
-        Mode::Shared => return Err(Failure::Conflict),
     };
     let busy: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM active_runs WHERE user_id=? AND task_id=?)",
@@ -130,16 +154,17 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
     }
     let existing:Option<(String,String)>=tx.query_row(
         "SELECT id,container_name FROM agent_instances i
-         WHERE agent_id=?1 AND pool_key=?2 AND revision_id=?3 AND node_id='local' AND project_id IS ?4
+         WHERE config_revision=?6 AND workspace_key=?7 AND user_agent_id=?1 AND assigned_cidr IS ?5 AND pool_key=?2 AND revision_id=?3 AND node_id='local' AND project_id IS ?4
          AND state='running' AND retired_at IS NULL AND container_name IS NOT NULL
+         AND EXISTS(SELECT 1 FROM instance_limits WHERE instance_id=i.id AND changing=0)
          AND NOT EXISTS(SELECT 1 FROM active_runs WHERE instance_id=i.id)
          AND NOT EXISTS(SELECT 1 FROM agent_credentials WHERE instance_id=i.id AND file_removed_at IS NULL)
          AND NOT EXISTS(SELECT 1 FROM busy_model_instances WHERE instance_id=i.id)
-         LIMIT 1",params![agent,pool,revision_id,input.project_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let (instance_id, container_name, needs_start) = if let Some((id, name)) = existing {
-        (id, name, false)
+         LIMIT 1",params![agent,pool,revision_id,input.project_id,assigned_cidr,version,workspace_key],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (instance_id, container_name, initial_limits) = if let Some((id, name)) = existing {
+        (id, name, None)
     } else {
-        let total:u32=tx.query_row("SELECT count(*) FROM agent_instances WHERE blueprint_id=? AND state IN ('preparing','running') AND retired_at IS NULL",[input.blueprint_id],|r|r.get(0))?;
+        let total:u32=tx.query_row("SELECT count(*) FROM agent_instances WHERE blueprint_id=? AND state IN ('preparing','running') AND retired_at IS NULL",[blueprint_id],|r|r.get(0))?;
         if total >= policy.max_instances {
             return Err(Failure::Conflict);
         }
@@ -165,9 +190,11 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
         let idle = policy
             .destroy_on_idle
             .then_some(policy.idle_timeout_seconds);
-        tx.execute("INSERT INTO agent_instances(id,agent_id,pool_key,state,blueprint_id,container_name,revision_id,idle_seconds,project_id)
-        VALUES (?1,?2,?3,'preparing',?4,?5,?6,?7,?8)",params![instance_id,agent,pool,input.blueprint_id,container_name,revision_id,idle,input.project_id])?;
-        (instance_id, container_name, true)
+        tx.execute("INSERT INTO agent_instances(id,agent_id,pool_key,state,blueprint_id,container_name,revision_id,idle_seconds,project_id,user_agent_id,assigned_cidr,config_revision,runtime_snapshot,source_snapshot,workspace_key)
+        VALUES (?1,?2,?3,'preparing',?4,?5,?6,?7,?8,?2,?9,?10,?11,?12,?13)",params![instance_id,agent,pool,blueprint_id,container_name,revision_id,idle,input.project_id,assigned_cidr,version,settings,source,workspace_key])?;
+        crate::network::reserve_ports(&tx, &space.tenant_id, &instance_id, &settings)?;
+        let limits = crate::resources::allocate(&tx, &space.tenant_id, &instance_id)?;
+        (instance_id, container_name, Some(limits))
     };
     let run_id=tx.query_row("INSERT INTO task_runs(user_id,task_id,instance_id,revision_id,generation,state)
         VALUES (?1,?2,?3,?4,(SELECT coalesce(max(generation),0)+1 FROM task_runs WHERE user_id=?1 AND task_id=?2),'reserved')
@@ -178,7 +205,12 @@ pub fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failur
         container_name,
         package,
         settings,
-        needs_start,
+        workspace_key,
+        network: UserNetwork {
+            tenant_id: space.tenant_id,
+            cidr: assigned_cidr,
+        },
+        initial_limits,
         run_id,
         schema_version,
     })
@@ -324,8 +356,10 @@ pub fn reap(db: &Connection) -> rusqlite::Result<usize> {
         WHERE state='running' AND node_id='local' AND retired_at IS NULL
         AND NOT EXISTS(SELECT 1 FROM active_runs WHERE instance_id=i.id)
         AND NOT EXISTS(SELECT 1 FROM busy_model_instances WHERE instance_id=i.id)
+        AND NOT EXISTS(SELECT 1 FROM instance_limits WHERE instance_id=i.id AND changing=1)
         AND ( (idle_seconds IS NOT NULL AND coalesce((SELECT max(ended_at) FROM task_runs WHERE instance_id=i.id),started_at)+idle_seconds<=unixepoch())
-        OR revision_id<>(SELECT max(id) FROM blueprint_revisions WHERE blueprint_key=(SELECT blueprint_key FROM user_agents WHERE id=i.agent_id)))",[])
+        OR config_revision<>(SELECT config_revision FROM user_agents WHERE id=i.user_agent_id)
+        OR NOT EXISTS(SELECT 1 FROM user_agents a WHERE a.id=i.user_agent_id AND a.status='active' AND a.installed_revision_id=i.revision_id))",[])
 }
 
 pub fn start(db: &mut Connection, run: &str, ttl_seconds: i64) -> Result<Lease, Failure> {
@@ -333,13 +367,15 @@ pub fn start(db: &mut Connection, run: &str, ttl_seconds: i64) -> Result<Lease, 
         return Err(Failure::Invalid);
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (instance,container_name,agent,user,task,profile,revision_id,generation):
-        (String,String,String,String,String,String,i64,i64)=tx.query_row(
-        "SELECT i.id,i.container_name,i.agent_id,r.user_id,r.task_id,b.source_ref,r.revision_id,r.generation
+    let (instance,container_name,agent,user,task,profile,revision_id,generation,assigned_cidr):
+        (String,String,String,String,String,String,i64,i64,String)=tx.query_row(
+        "SELECT i.id,i.container_name,i.agent_id,r.user_id,r.task_id,i.source_snapshot,r.revision_id,r.generation,i.assigned_cidr
          FROM task_runs r JOIN agent_instances i ON i.id=r.instance_id AND i.revision_id=r.revision_id
+         JOIN user_instances owner ON owner.instance_id=i.id AND owner.user_id=r.user_id
+         JOIN tasks t ON t.user_id=r.user_id AND t.task_id=r.task_id AND t.agent_id=i.user_agent_id AND t.project_id IS i.project_id
          JOIN blueprint_revisions b ON b.id=r.revision_id
-         WHERE r.run_id=? AND r.state='reserved' AND i.state='running' AND i.retired_at IS NULL",
-         [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))
+         WHERE r.run_id=? AND r.state='reserved' AND i.config_revision=(SELECT config_revision FROM user_agents WHERE id=i.user_agent_id) AND i.state='running' AND i.retired_at IS NULL",
+         [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
          .optional()?.ok_or(Failure::Conflict)?;
     let source = profile.strip_prefix("source:").ok_or(Failure::Conflict)?;
     let credential = issue_in(
@@ -363,6 +399,8 @@ pub fn start(db: &mut Connection, run: &str, ttl_seconds: i64) -> Result<Lease, 
     )?;
     tx.commit()?;
     Ok(Lease {
+        assigned_cidr,
+        user_agent_id: agent.clone(),
         agent_id: agent,
         instance_id: instance,
         container_name,
@@ -376,6 +414,9 @@ pub fn start(db: &mut Connection, run: &str, ttl_seconds: i64) -> Result<Lease, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn prepare(db: &mut Connection, input: &Start) -> Result<Preparation, Failure> {
+        super::prepare(db, input, Some("10.247.0.128/25"))
+    }
     use crate::{credentials, source_store};
 
     #[test]
@@ -414,13 +455,7 @@ mod tests {
     }
     #[test]
     fn shared_instances_cannot_deliver_isolated_run_tokens() {
-        assert!(
-            !Policy {
-                mode: Mode::Shared,
-                ..Policy::default()
-            }
-            .valid()
-        );
+        assert!(serde_json::from_str::<Policy>(r#"{"mode":"shared"}"#).is_err());
     }
     #[test]
     fn concurrent_reservation_pins_exact_revision() {
@@ -440,6 +475,7 @@ mod tests {
         db.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,llm_source_id,network_mode,filesystem_mode,package_files,runtime_settings) VALUES ('a','agent.nix','{}','engine','source:primary','bridge','isolated','{}','{}')",[]).unwrap();
         let id = db.last_insert_rowid();
         let rev = crate::revisions::publish(&db, id).unwrap();
+        let ids = crate::installations::fixtures(&mut db, &["alice"], &[id]);
         let barrier = std::sync::Barrier::new(2);
         let reserve = || {
             let mut db = Connection::open(&path).unwrap();
@@ -447,7 +483,7 @@ mod tests {
             prepare(
                 &mut db,
                 &Start {
-                    blueprint_id: id,
+                    user_agent_id: ids[&("alice".into(), id)].clone(),
                     project_id: None,
                     user_id: "alice".into(),
                     task_id: "race".into(),
@@ -497,8 +533,10 @@ mod tests {
         db.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,llm_source_id,network_mode,filesystem_mode,instance_policy,package_files,runtime_settings) VALUES ('a','a.nix','{}','engine','source:primary','bridge','isolated',?1,'{}','{}')",[r#"{"maxInstances":4,"maxConcurrentTasks":2,"idleTimeoutSeconds":0}"#]).unwrap();
         let id = db.last_insert_rowid();
         let first = crate::revisions::publish(&db, id).unwrap();
+        let ids =
+            crate::installations::fixtures(&mut db, &["alice", "bob", "cat", "denied"], &[id]);
         let req = |u: &str, t: &str| Start {
-            blueprint_id: id,
+            user_agent_id: ids[&(u.into(), id)].clone(),
             project_id: None,
             user_id: u.into(),
             task_id: t.into(),
@@ -509,7 +547,7 @@ mod tests {
             let input = req(user, task);
             let pending = prepare(db, &input).unwrap();
             assert!(pending.container_name.len() <= 11);
-            if pending.needs_start {
+            if pending.initial_limits.is_some() {
                 ready(
                     db,
                     &pending.instance_id,
@@ -683,7 +721,8 @@ mod tests {
         let retry = launch(&mut db, "alice", "1");
         assert_ne!(retry.instance_id, a.instance_id);
         assert_eq!(retry.generation, 2);
-        assert_eq!(retry.revision_id, next);
+        assert_eq!(retry.revision_id, first);
+        assert_ne!(retry.revision_id, next);
         lost(&mut db, &retry.instance_id).unwrap();
         assert!(
             credentials::authenticate(&path, &retry.credential.token)

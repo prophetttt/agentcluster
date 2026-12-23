@@ -12,6 +12,7 @@
       AGENTCLUSTER_GATEWAY_URL = settings.gatewayUrl;
     };
     serviceConfig = {
+      EnvironmentFile = "/opt/agentcluster.env";
       User = "agent";
       Group = "agent";
       WorkingDirectory = "/workspace";

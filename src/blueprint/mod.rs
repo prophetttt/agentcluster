@@ -24,7 +24,9 @@ pub struct Settings {
     pub environment: BTreeMap<String, String>,
     pub secrets: BTreeMap<String, Secret>,
     pub databases: Vec<Database>,
-    pub resources: Resources,
+    // Older immutable revisions contain this field. Never trust or re-emit limits.
+    #[serde(default, rename = "resources", skip_serializing)]
+    _legacy_resources: Option<serde::de::IgnoredAny>,
     pub instance_policy: Policy,
 }
 #[derive(Serialize, Deserialize)]
@@ -40,12 +42,20 @@ pub struct Network {
     pub mode: String,
     internet: bool,
     dns: Vec<std::net::IpAddr>,
-    ports: Vec<Port>,
+    pub ports: Vec<Port>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Port {
+#[derive(PartialEq)]
+pub struct Port {
+    #[serde(alias = "default")]
     container: u16,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    editable: bool,
+    #[serde(default)]
+    environment: Option<String>,
     protocol: String,
     host: Value,
 }
@@ -96,37 +106,6 @@ pub struct Database {
     pub access: String,
     env: String,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Resources {
-    cpu: f64,
-    memory: String,
-    pub pids: u32,
-}
-
-impl Resources {
-    pub fn memory_bytes(&self) -> Result<u64, String> {
-        for (suffix, shift) in [("KiB", 10), ("MiB", 20), ("GiB", 30)] {
-            if let Some(value) = self.memory.strip_suffix(suffix) {
-                return value
-                    .parse::<u64>()
-                    .map_err(|e| e.to_string())?
-                    .checked_mul(1u64 << shift)
-                    .ok_or_else(|| "memory limit overflow".into());
-            }
-        }
-        Err("invalid memory limit".into())
-    }
-
-    pub fn cpu_percent(&self) -> Result<u32, String> {
-        let value = self.cpu * 100.0;
-        if !value.is_finite() || value <= 0.0 || value > u32::MAX as f64 {
-            return Err("invalid CPU limit".into());
-        }
-        Ok(value.ceil() as u32)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Build {
@@ -206,14 +185,40 @@ impl Settings {
             _ => Err(serde::de::Error::custom("unsupported settings schema")),
         }
     }
+    pub fn runtime_environment(&self) -> BTreeMap<String, String> {
+        let mut env = self.environment.clone();
+        for port in &self.network.ports {
+            if let Some(key) = &port.environment {
+                env.insert(key.clone(), port.container.to_string());
+            }
+        }
+        env
+    }
+    pub fn matches_declaration(&self, defaults: &Settings) -> bool {
+        self.network.ports.len() == defaults.network.ports.len()
+            && self
+                .network
+                .ports
+                .iter()
+                .zip(&defaults.network.ports)
+                .all(|(p, d)| {
+                    p == d
+                        || (d.editable
+                            && p.name == d.name
+                            && p.protocol == d.protocol
+                            && p.environment == d.environment
+                            && p.editable
+                            && p.host == d.host)
+                })
+    }
     pub fn build_inputs(&self) -> Value {
-        serde_json::json!({"network":{"dns":self.network.dns},"filesystem":{"tmpfs":self.filesystem.tmpfs},"environment":self.environment})
+        serde_json::json!({"network":{"dns":self.network.dns},"filesystem":{"tmpfs":self.filesystem.tmpfs},"environment":{}})
     }
 
     pub fn bridge_runtime_supported(&self) -> bool {
         self.network.mode == "bridge"
             && self.network.internet
-            && self.network.ports.is_empty()
+            && self.network.ports.iter().all(|p| p.host == "auto")
             && self.filesystem.home.persistent
             && self.filesystem.workspace.persistent
             && self.filesystem.home.quota.is_none()
@@ -226,26 +231,27 @@ impl Settings {
         {
             return Err("LLM Source 无效".into());
         }
-        if !self.instance_policy.valid()
-            || !self.resources.cpu.is_finite()
-            || self.resources.cpu <= 0.0
-            || !size(&self.resources.memory)
-            || self.resources.pids == 0
-        {
-            return Err("检查实例策略和资源上限，内存示例为 512MiB".into());
+        if !self.instance_policy.valid() {
+            return Err("检查实例调度策略".into());
         }
         let net = &self.network;
+        let mut names = HashSet::new();
+        let mut listeners = std::collections::HashSet::new();
         if !matches!(net.mode.as_str(), "host" | "bridge" | "none")
             || (net.mode == "none" && (net.internet || !net.dns.is_empty()))
             || (net.mode != "bridge" && !net.ports.is_empty())
             || net.ports.iter().any(|p| {
                 p.container == 0
+                    || p.name
+                        .as_ref()
+                        .is_some_and(|name| !valid_id(name) || !names.insert(name))
+                    || (p.editable && (p.name.is_none() || p.environment.is_none()))
                     || !matches!(p.protocol.as_str(), "tcp" | "udp")
-                    || (p.host != "auto"
-                        && !p.host.as_u64().is_some_and(|v| (1..=65535).contains(&v)))
+                    || p.host != "auto"
+                    || !listeners.insert((&p.protocol, p.container))
             })
         {
-            return Err("网络配置冲突。仅 bridge 支持端口映射，none 需关闭外网和 DNS".into());
+            return Err("网络配置冲突。仅 bridge 支持声明监听端口，协议和端口不能重复，none 需关闭外网和 DNS".into());
         }
         let fs = &self.filesystem;
         if fs.workspace.path != "/workspace"
@@ -281,6 +287,7 @@ impl Settings {
         for key in self
             .environment
             .keys()
+            .chain(net.ports.iter().filter_map(|p| p.environment.as_ref()))
             .chain(self.secrets.keys())
             .chain(self.databases.iter().map(|d| &d.env))
         {
@@ -339,10 +346,11 @@ impl Package {
         }
         let mut spec = nix::parse(source)?;
         let fields = spec.as_object_mut().ok_or("Agent 定义必须为属性集")?;
+        fields.remove("resources");
         let mut runtime = json!({
             "llm":{"mode":"gateway"},"network":{"mode":"bridge","internet":true,"ports":[],"dns":[]},
             "filesystem":{"rootReadOnly":true,"home":{"persistent":true},"workspace":{"path":"/workspace","persistent":true},"mounts":[],"tmpfs":[]},
-            "resources":{"cpu":1,"memory":"512MiB","pids":128},"instancePolicy":{},
+            "instancePolicy":{},
             "environment":{},"secrets":{},"databases":[]
         });
         for (key, default) in runtime.as_object_mut().unwrap() {
@@ -417,6 +425,28 @@ mod runtime_tests {
     use super::*;
 
     #[test]
+    fn blueprint_cannot_select_host_limits() {
+        let source = include_str!("../../tests/nix/runtime/agent.nix").replace(
+            "schemaVersion =",
+            r#"resources = { cpu = 999; memory = "999GiB"; pids = 999; }; schemaVersion ="#,
+        );
+        assert!(source.contains("999GiB"));
+        let package = Package {
+            files: [("agent.nix".into(), source)].into(),
+        };
+        let mut settings = serde_json::to_value(package.preview().unwrap().settings).unwrap();
+        assert!(settings.get("resources").is_none());
+        settings["resources"] = json!({"cpu":999,"memory":"999GiB","pids":999});
+        let decoded = Settings::decode(1, &settings.to_string()).unwrap();
+        assert!(
+            serde_json::to_value(decoded)
+                .unwrap()
+                .get("resources")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn versioned_settings_separate_build_inputs() {
         let package = Package {
             files: [(
@@ -426,6 +456,16 @@ mod runtime_tests {
             .into(),
         };
         let settings = package.preview().unwrap().settings;
+        assert_eq!(settings.network.ports[0].container, 8080);
+        let mut duplicate = serde_json::to_value(&settings).unwrap();
+        let ports = duplicate["network"]["ports"].as_array_mut().unwrap();
+        ports.push(ports[0].clone());
+        assert!(
+            serde_json::from_value::<Settings>(duplicate)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
         let input = serde_json::to_string(&settings).unwrap();
         assert!(Settings::decode(2, &input).is_err());
         let mut changed = Settings::decode(1, &input).unwrap();
@@ -433,7 +473,12 @@ mod runtime_tests {
         changed.llm.source_ref = Some("different".into());
         assert_eq!(settings.build_inputs(), changed.build_inputs());
         changed.environment.insert("LANG".into(), "C".into());
-        assert_ne!(settings.build_inputs(), changed.build_inputs());
+        changed.network.ports[0].container = 9090;
+        assert!(changed.matches_declaration(&settings));
+        assert_eq!(changed.runtime_environment()["PORT"], "9090");
+        assert_eq!(settings.build_inputs(), changed.build_inputs());
+        changed.network.ports[0].environment = Some("OTHER".into());
+        assert!(!changed.matches_declaration(&settings));
     }
 
     #[test]
@@ -454,10 +499,6 @@ mod runtime_tests {
         for (pointer, value) in [
             ("/network/mode", json!("host")),
             ("/network/internet", json!(false)),
-            (
-                "/network/ports",
-                json!([{"container":8080,"protocol":"tcp","host":"auto"}]),
-            ),
             ("/filesystem/home/persistent", json!(false)),
         ] {
             let mut changed = settings.clone();

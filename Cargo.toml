@@ -5,6 +5,7 @@ edition = "2024"
 default-run = "agentcluster"
 
 [dependencies]
+ipnet = "2"
 ring = "0.17"
 axum = "0.8"
 diesel = { version = "2.2", features = ["sqlite"] }

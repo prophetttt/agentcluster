@@ -1,3 +1,6 @@
+mod deployments;
+mod limits;
+mod networks;
 mod turns;
 use crate::blueprint::{Package, Preview, Settings};
 use crate::instance_runtime;
@@ -19,6 +22,7 @@ use std::{
 };
 
 struct Control {
+    cleanup: Arc<tokio::sync::Notify>,
     runtime: Arc<dyn instance_runtime::RuntimeDriver>,
     db: Mutex<Connection>,
     db_path: PathBuf,
@@ -47,6 +51,7 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
     let db = Connection::open(path)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")?;
     let state = Arc::new(Control {
+        cleanup: Default::default(),
         runtime: Arc::new(instance_runtime::LocalNixos),
         db: Mutex::new(db),
         db_path: path.to_path_buf(),
@@ -57,10 +62,12 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             .db
             .lock()
             .map_err(|_| "control database lock poisoned")?;
+        db.execute("UPDATE instance_limits SET changing=2 WHERE changing=1", [])?;
         scheduler::recover_undelivered(&db)?;
         turns::recover(&state, &db)?;
         scheduler::recover_preparing(&db)?
     };
+    let cleanup = state.cleanup.clone();
     let cleanup_driver = state.runtime.clone();
     let weak = Arc::downgrade(&state);
     tokio::spawn(async move {
@@ -70,7 +77,7 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         }
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
-            timer.tick().await;
+            tokio::select! { _ = timer.tick()=>{}, _=cleanup.notified()=>{} }
             let Some(state) = weak.upgrade() else { break };
             let expired = if let Ok(db) = state.db.lock() {
                 scheduler::credentials_to_remove(&db).unwrap_or_default()
@@ -113,6 +120,36 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
         .route(
             "/api/v1/agent-blueprints/preview",
             axum::routing::post(preview_blueprint),
+        )
+        .route(
+            "/api/v1/users/{user}/resources",
+            get(limits::get).put(limits::set_quota),
+        )
+        .route(
+            "/api/v1/users/{user}/instances/{id}/resources",
+            axum::routing::put(limits::resize),
+        )
+        .route(
+            "/api/v1/users/{user}/network",
+            get(networks::get)
+                .put(networks::put)
+                .delete(networks::clear),
+        )
+        .route(
+            "/api/v1/users/{user}/agents/{user_agent_id}/settings",
+            get(deployments::get).put(deployments::put),
+        )
+        .route(
+            "/api/v1/users/{user}/agents",
+            get(deployments::list).post(deployments::install),
+        )
+        .route(
+            "/api/v1/users/{user}/agents/{user_agent_id}",
+            axum::routing::delete(deployments::remove),
+        )
+        .route(
+            "/api/v1/users/{user}/agents/{user_agent_id}/upgrade",
+            axum::routing::post(deployments::upgrade),
         )
         .route("/api/v1/runs", axum::routing::post(start_run))
         .route(
@@ -158,7 +195,8 @@ async fn start_run(
                 .db
                 .lock()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            scheduler::prepare(&mut db, &input).map_err(|e| match e {
+            let pool = std::env::var("AGENTCLUSTER_IP_POOL").ok();
+            scheduler::prepare(&mut db, &input, pool.as_deref()).map_err(|e| match e {
                 credentials::Failure::Invalid => StatusCode::BAD_REQUEST,
                 credentials::Failure::Conflict => StatusCode::CONFLICT,
                 credentials::Failure::Storage => StatusCode::INTERNAL_SERVER_ERROR,
@@ -171,6 +209,7 @@ async fn start_run(
                 .db
                 .lock()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            state.cleanup.notify_one();
             scheduler::abort_reservation(&db, &run_id)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
@@ -186,7 +225,7 @@ async fn launch(
     preparation: scheduler::Preparation,
     ttl_seconds: i64,
 ) -> Result<scheduler::Lease, StatusCode> {
-    if preparation.needs_start {
+    if let Some(limits) = preparation.initial_limits {
         let decoded = serde_json::from_str::<Package>(&preparation.package).and_then(|package| {
             Settings::decode(preparation.schema_version, &preparation.settings)
                 .map(|settings| (package, settings))
@@ -200,9 +239,16 @@ async fn launch(
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
         };
-        let id = preparation.instance_id.clone();
-        let name = preparation.container_name.clone();
-        provision_instance(state.clone(), id, name, package, settings).await?;
+        let request = instance_runtime::Provision {
+            id: preparation.instance_id,
+            name: preparation.container_name,
+            package,
+            settings,
+            limits,
+            network: preparation.network,
+            workspace_key: preparation.workspace_key,
+        };
+        provision_instance(state.clone(), request).await?;
     } else {
         let name = preparation.container_name;
         let checked_name = name.clone();
@@ -242,9 +288,12 @@ async fn deliver_credential(
     let name = lease.container_name.clone();
     let run_id = lease.run_id.clone();
     let token = std::mem::take(&mut lease.credential.token);
+    let cidr = lease.assigned_cidr.clone();
     let driver = state.runtime.clone();
-    let delivered =
-        tokio::task::spawn_blocking(move || driver.deliver_run_token(&name, &run_id, &token)).await;
+    let delivered = tokio::task::spawn_blocking(move || {
+        driver.deliver_run_token(&name, &run_id, &token, &cidr)
+    })
+    .await;
     if !matches!(delivered, Ok(Ok(()))) {
         if let Ok(db) = state.db.lock() {
             let _ = scheduler::cancel(&db, credential_id);
@@ -274,18 +323,11 @@ async fn deliver_credential(
 
 async fn provision_instance(
     state: Arc<Control>,
-    id: String,
-    name: String,
-    package: Package,
-    settings: Settings,
+    request: instance_runtime::Provision,
 ) -> Result<(), StatusCode> {
-    let run_id = id.clone();
+    let id = request.id.clone();
     let driver = state.runtime.clone();
-    let started = match tokio::task::spawn_blocking(move || {
-        driver.provision(&run_id, &name, &package, &settings)
-    })
-    .await
-    {
+    let started = match tokio::task::spawn_blocking(move || driver.provision(request)).await {
         Ok(value) => value,
         Err(error) => {
             if let Ok(db) = state.db.lock() {
@@ -333,7 +375,10 @@ async fn revoke_credential(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match scheduler::cancel(&db, id) {
         Ok(0) => Err(StatusCode::NOT_FOUND),
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Ok(_) => {
+            state.cleanup.notify_one();
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -814,6 +859,24 @@ fn save_settings(
     settings: &Settings,
 ) -> Result<Blueprint, ImportError> {
     settings.validate().map_err(bad_definition)?;
+    let raw: String = tx
+        .query_row(
+            "SELECT package_files FROM agent_blueprints WHERE id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    let package: Package = serde_json::from_str(&raw).map_err(storage_error)?;
+    if settings.network.ports
+        != package
+            .preview()
+            .map_err(bad_definition)?
+            .settings
+            .network
+            .ports
+    {
+        return Err(bad_definition("监听端口只能在 agent.nix 中声明".into()));
+    }
     let profile = settings
         .llm
         .source_ref
@@ -915,7 +978,7 @@ async fn delete_blueprint(
     let tx = db
         .transaction()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_instances WHERE blueprint_id=?1 AND state='preparing' UNION ALL SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.blueprint_id=?1)",[id],|r|r.get(0)).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM user_agents a JOIN agent_blueprints b ON b.agent_key=a.blueprint_key WHERE b.id=?1 AND a.status='active' UNION ALL SELECT 1 FROM agent_instances WHERE blueprint_id=?1 AND (state='preparing' OR id IN (SELECT instance_id FROM instance_limits WHERE changing=1)) UNION ALL SELECT 1 FROM active_runs r JOIN agent_instances i ON i.id=r.instance_id WHERE i.blueprint_id=?1)",[id],|r|r.get(0)).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
     if active {
         return Err(StatusCode::CONFLICT);
     }
@@ -944,6 +1007,7 @@ mod tests {
         ));
         let _app = router(&path, "secret".into()).unwrap();
         let state = Arc::new(Control {
+            cleanup: Default::default(),
             runtime: Arc::new(instance_runtime::LocalNixos),
             db: Mutex::new(Connection::open(&path).unwrap()),
             db_path: path.clone(),
@@ -999,6 +1063,7 @@ mod tests {
         .1
         .0;
         let reopened = Arc::new(Control {
+            cleanup: Default::default(),
             runtime: Arc::new(instance_runtime::LocalNixos),
             db: Mutex::new(Connection::open(&path).unwrap()),
             db_path: path.clone(),
@@ -1039,6 +1104,7 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         let state = Arc::new(Control {
+            cleanup: Default::default(),
             runtime: Arc::new(instance_runtime::LocalNixos),
             db: Mutex::new(db),
             db_path: path.clone(),
@@ -1109,11 +1175,27 @@ mod tests {
         );
         #[cfg(not(target_os = "linux"))]
         {
+            agentcluster::network::set(
+                &mut state.db.lock().unwrap(),
+                "alice",
+                Some("10.247.0.16/32"),
+            )
+            .unwrap();
+            let installation = agentcluster::installations::install(
+                &mut state.db.lock().unwrap(),
+                "alice",
+                agentcluster::installations::Install {
+                    blueprint_id: created.id,
+                    display_name: "test".into(),
+                    revision_id: None,
+                },
+            )
+            .unwrap();
             let result = start_run(
                 State(state.clone()),
                 headers.clone(),
                 Json(scheduler::Start {
-                    blueprint_id: created.id,
+                    user_agent_id: installation.user_agent_id.clone(),
                     project_id: None,
                     user_id: "alice".into(),
                     task_id: "task-1".into(),
@@ -1131,6 +1213,13 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(count, 0);
+            drop(db);
+            agentcluster::installations::remove(
+                &mut state.db.lock().unwrap(),
+                "alice",
+                &installation.user_agent_id,
+            )
+            .unwrap();
         }
         assert_eq!(
             get_blueprint(State(state.clone()), RoutePath(created.id), headers.clone())

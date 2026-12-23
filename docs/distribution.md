@@ -29,7 +29,7 @@
 | --- | --- | --- |
 | `metadata`、`engine`、`software`、`skills`、`lifecycle` | 构建版本、引擎、软件、行为定义 | 只读，变更后发布新版本 |
 | `llm` | Gateway Source 和模型偏好 | 选择本地 Source，未绑定时不能调度 |
-| `network` | bridge、host 或 none，DNS 和端口 | 只允许 bridge 配置端口。none 要求 internet 为 false 且 DNS 为空 |
+| `network` | bridge、host 或 none，DNS 和端口 | 仅 bridge 支持在 Nix 中声明端口，按用户预留 TCP/UDP。声明 editable 的端口允许通过[用户部署](adr/0009-user-deployment-settings.md)覆盖。none 要求 internet 为 false 且 DNS 为空 |
 | `filesystem` | Home、工作目录、挂载及 tmpfs | 工作目录固定为 /workspace，外部挂载位于 /mnt 下，临时目录位于 /tmp 下 |
 | `environment`、`secrets` | 单行普通变量和密钥引用 | 同名或系统保留变量被拒绝 |
 | `databases` | 资产引用、访问模式和目标变量 | 每个引用须在本机登记 |
@@ -80,7 +80,7 @@ lifecycle = { onCreate = ./scripts/init.sh; };
 }
 ```
 
-在本仓库使用 `nix build path:.#douyin-agent`。产物包括引擎、软件、share/agentcluster/manifest.json、Skill 和可选的 AGENTS.md。首次 Run 会求值管理员导入的 Nix 源码并构建系统；管理员应先审核来源与内容，不向普通用户开放导入或 Run 权限。
+在上述独立仓库中运行 `nix build .`。平台根 flake 只发布运行时和通用构建函数，新增 Agent 无需在其中注册。产物包括引擎、软件、share/agentcluster/manifest.json、Skill 和可选的 AGENTS.md。首次 Run 会求值管理员导入的 Nix 源码并构建系统；管理员应先审核来源与内容，不向普通用户开放导入或 Run 权限。
 
 开发环境可运行 `bash tests/nix_cli.sh`：先通过 `agentcluster pack` 的 CLI 集成测试检查单个 `agent.nix` 与完整目录的打包、引用缺失和符号链接等错误，再用 Nix CLI 构建两个测试 Agent 包并求值容器实例配置。Nix 检查需要 x86_64-linux 或 aarch64-linux；它验证可构建的包和容器声明，不会启动正在运行的容器。
 
@@ -92,7 +92,7 @@ lifecycle = { onCreate = ./scripts/init.sh; };
 containers.demo = agentcluster.lib.mkAgentContainer {
   inherit bundle;
   stateVersion = "26.05";
-  bridge = "br0";
+  networkNamespace = "/run/netns/acu-0af70011";
   homePath = "/var/lib/agentcluster/users/alice/demo/home";
   workspacePath = "/var/lib/agentcluster/users/alice/demo/workspace";
   grants.projects = { path = "/srv/alice/projects"; writable = false; };
@@ -101,9 +101,9 @@ containers.demo = agentcluster.lib.mkAgentContainer {
 };
 ```
 
-宿主提供独立的持久目录、访问权限和网桥。目录声明只能使用已授予的引用，读写需要宿主同步授权。此适配器生成软件、基础网络、用户、挂载以及 /etc/agentcluster 下的配置文件，默认关闭自动启动。未支持的端口映射和独立出网策略会被拒绝。
+宿主提供独立的持久目录、访问权限和已连接网桥的用户网络命名空间。独立使用此适配器不会触发 Rust 的 SQLite 端口预留。目录声明只能使用已授予的引用，读写需要宿主同步授权。此适配器生成软件、基础网络、用户、挂载以及 /etc/agentcluster 下的配置文件，默认关闭自动启动。未支持的端口映射和独立出网策略会被拒绝。
 
-首次 Run 由 Rust 驱动构建 NixOS 系统、创建并启动容器；SQLite 记录 preparing、running、failed、stopped 状态。控制面目前只在 bridge 模式下执行普通环境变量、tmpfs 和 CPU、内存、进程数限制。Codex 通过 [Run 指令接口](../README.md#向-codex-下发指令) 按需启动并使用 Responses 网关。自定义目录挂载、密钥解析、数据库授权、生命周期钩子、根目录只读和存储配额仍未实现；不支持的运行时绑定会在启动时拒绝。
+首次 Run 由 Rust 驱动构建 NixOS 系统、创建并启动容器；SQLite 记录 preparing、running、failed、stopped 状态。控制面目前只在 bridge 模式下执行用户工作区绑定、普通环境变量、tmpfs 和 CPU、内存、进程数限制。Codex 通过 [Run 指令接口](../README.md#向-codex-下发指令) 按需启动并使用 Responses 网关。自定义目录挂载、密钥解析、数据库授权、生命周期钩子、根目录只读和存储配额仍未实现；不支持的运行时绑定会在启动时拒绝。
 
 ## 抖音数据 Agent 的落地顺序
 

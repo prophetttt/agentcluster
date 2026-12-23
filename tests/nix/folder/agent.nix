@@ -17,7 +17,7 @@
       source = ./skills/review;
     }
   ];
-  software = [ pkgs.jq ];
+  software = [ pkgs.curl pkgs.jq ];
   network.mode = "bridge";
   filesystem.mounts = [
     {

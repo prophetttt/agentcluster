@@ -5,11 +5,20 @@
 definition:
 let
   inherit (pkgs) lib;
+  # "default" is the author-facing port value. The runtime uses "container".
+  normalize = p: if p ? default then
+    assert !(p ? container);
+    (builtins.removeAttrs p [ "default" ]) // { container = p.default; }
+    else p;
+  raw = builtins.removeAttrs definition [ "resources" ];
+  normalized = raw // lib.optionalAttrs (raw ? network.ports) {
+    network = raw.network // { ports = map normalize raw.network.ports; };
+  };
   spec =
     (lib.evalModules {
       modules = [
         ./agent-module.nix
-        { config = definition; }
+        { config = normalized; }
       ];
     }).config;
   inherit (spec)
@@ -18,6 +27,8 @@ let
     skills
     software
     ;
+  portNames = map (p: p.name) (builtins.filter (p: p.name != null) spec.network.ports);
+  listeners = map (p: "${p.protocol}/${toString p.container}") spec.network.ports;
   skillNames = map (s: s.name) skills;
   validEnv =
     key:
@@ -27,6 +38,7 @@ let
       == null;
   envKeys =
     builtins.attrNames spec.environment
+    ++ map (p: p.environment) (builtins.filter (p: p.environment != null) spec.network.ports)
     ++ builtins.attrNames spec.secrets
     ++ map (db: db.env) spec.databases;
   manifest = pkgs.writeTextDir "share/agentcluster/manifest.json" (
@@ -59,7 +71,12 @@ let
     }
   );
 in
-assert lib.assertMsg (spec.resources.cpu > 0) "CPU limit must be positive";
+assert lib.assertMsg (
+  (listeners == [ ] || spec.network.mode == "bridge")
+  && lib.unique listeners == listeners
+  && lib.unique portNames == portNames
+  && lib.all (p: p.container > 0 && (!p.editable || (p.name != null && p.environment != null))) spec.network.ports
+) "Agent listeners require bridge mode and unique nonzero protocol/port pairs";
 assert lib.assertMsg (
   lib.all validEnv envKeys && lib.unique envKeys == envKeys
 ) "Invalid, duplicate or reserved environment variable";
@@ -86,7 +103,6 @@ pkgs.symlinkJoin {
         secrets
         databases
         instancePolicy
-        resources
         ;
     };
   };

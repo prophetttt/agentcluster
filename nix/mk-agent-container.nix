@@ -2,7 +2,7 @@
 {
   bundle,
   stateVersion,
-  bridge ? null,
+  networkNamespace ? null,
   homePath ? null,
   workspacePath ? null,
   grants ? { },
@@ -49,15 +49,17 @@ assert builtins.elem network.mode [
   "bridge"
   "none"
 ];
-assert network.mode != "bridge" || bridge != null;
+assert network.mode != "bridge" || (
+  networkNamespace != null && builtins.match "/run/netns/[a-zA-Z0-9_-]+" networkNamespace != null
+);
 assert network.internet == (network.mode != "none");
-assert network.ports == [ ];
+assert network.ports == bundle.runtimeDefaults.network.ports;
 assert filesystem.workspace.path == "/workspace";
 assert builtins.length mounts == builtins.length (builtins.attrNames (builtins.listToAttrs mounts));
 {
   autoStart = false;
-  privateNetwork = network.mode != "host";
-  hostBridge = if network.mode == "bridge" then bridge else null;
+  privateNetwork = network.mode == "none";
+  networkNamespace = if network.mode == "bridge" then networkNamespace else null;
   bindMounts = builtins.listToAttrs mounts;
   config =
     { ... }:
@@ -73,6 +75,8 @@ assert builtins.length mounts == builtins.length (builtins.attrNames (builtins.l
       environment.etc."agentcluster/manifest.json".source = "${bundle}/share/agentcluster/manifest.json";
       environment.etc."agentcluster/settings.json".text = builtins.toJSON settings;
       networking.nameservers = network.dns;
+      networking.useDHCP = false;
+      networking.firewall.enable = false;
       systemd.tmpfiles.rules = [ "d /workspace 0700 agent agent -" ];
     };
 }

@@ -7,7 +7,7 @@
 - 首版包含专业 Agent 分工，各角色分别配置模型、工具环境与独立上下文，见 [ADR 0001](adr/0001-specialist-collaboration-from-first-release.md)。
 - 例子包括 Figma MCP 设计角色、npm 前端角色、Java 后端角色、配备数据库与 Redis 的测试角色；模型可分别选 Gemini、GPT、DeepSeek。这是用户提出的组合，不是硬编码绑定或已经验证的适配能力。
 - 软件开发和自媒体制作都属于目标场景。首个验收采用带数据库的任务看板：设计角色交付 Figma 设计，前后端按接口约定开发，测试角色启动依赖并验证，失败后交回对应角色修复。验收包含一次真实返工与角色上下文隔离检查。
-- 单机支持多个用户。每个活跃用户一个 Bridge，各实例独立 IP。默认按方案 B 扩容，配额用尽后排队。
+- 宿主共用一座网桥。每个用户有一个私有 IPv4，同用户的容器共用网络命名空间、localhost 和一对 veth。Agent 在 agent.nix 中声明监听端口，同一用户不能同时重复占用相同协议和端口。
 - 协调 Agent 直接在网页中与使用者对话，通过工具与其他 Agent 通信，不具备宿主 shell 访问能力。见 [ADR 0003](adr/0003-separate-coordination-from-execution.md)。
 - 专业 Agent 的执行程序确定为使用者定制的 Codex fork，由使用者定义包括 LLM stream loop 在内的角色实现；不再将 pi agent 留作当前选型分支。Codex fork 计划移除 sandbox、subagent 等功能，容器内上下文管理由该执行程序负责。
 - 角色配置是核心能力，包含 LLM stream loop、skill、MCP 工具与软件环境。角色包与个人配置分开管理，角色包整体更新、在途任务固定包版本，个人凭证与工作数据独立保存。未来可能收费，首版仅支持本地安装与版本管理，不实现支付、订阅或商店。见 [ADR 0004](adr/0004-version-role-packages-separately-from-personal-config.md)。

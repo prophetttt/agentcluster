@@ -20,21 +20,40 @@
     <form id="blueprint-form" class="stack">
     <div class="row"><div class="field"><label for="blueprint-source">LLM Source</label><select id="blueprint-source"><option value="">暂不绑定</option></select></div>
     <div class="field"><label for="network-mode">网络模式</label><select id="network-mode"><option value="bridge">Bridge</option><option value="host">Host</option><option value="none">None · 关闭网络</option></select></div></div>
-    <div class="row"><div class="field"><label for="cpu">CPU 核数</label><input id="cpu" type="number" step="any" min="0.001" required></div><div class="field"><label for="memory">内存上限</label><input id="memory" required placeholder="512MiB"></div></div>
-    <div class="field"><label for="pids">进程数上限</label><input id="pids" type="number" min="1" required></div>
     <div class="field"><label for="env">环境变量 · 每行 KEY=value</label><textarea id="env" spellcheck="false" placeholder="TZ=Asia/Shanghai"></textarea></div>
     <div><h3>文件挂载</h3><div id="mounts" class="stack"></div><button class="button secondary small" id="add-mount" type="button">添加挂载</button></div>
     <div><h3>数据库绑定</h3><div id="bindings" class="stack"></div><button class="button secondary small" id="add-binding" type="button">绑定资产</button></div>
     <h3>调度策略</h3>
-    <div class="field"><label for="policy">实例分配</label><select id="policy"><option value="per-user">每用户一个实例</option><option value="per-task">每任务一个实例</option></select></div>
+    <div class="field">Nix 声明的监听端口 <output id="listeners"></output></div>
+    <div class="field"><label for="policy">实例分配</label><select id="policy"><option value="per-user">仅复用本用户空闲实例</option><option value="per-task">每任务一个实例</option></select></div>
     <div class="row"><label>实例上限<input id="max-instances" type="number" min="1" value="20" required></label><label>每实例并发上限<input id="max-tasks" type="number" value="1" readonly></label></div>
     <label>空闲回收时间（秒）<input id="idle" type="number" min="0" value="600" required></label>
     <label><input id="reap" type="checkbox" checked>空闲后回收调度实例</label>
-    <details><summary>高级配置 · DNS、端口、持久化、临时目录与密钥引用</summary>
+    <details><summary>高级配置 · DNS、持久化、临时目录与密钥引用</summary>
     <div class="field"><label for="advanced">JSON 配置，仅填写密钥引用</label><textarea id="advanced" rows="14" spellcheck="false"></textarea></div></details>
-    <div class="notice-box">保存后 Source 和调度策略对新 Run 生效。当前容器驱动支持 bridge、普通环境变量、tmpfs 和 CPU、内存、进程数限制；挂载、密钥与数据库绑定会在启动时被拒绝。</div>
+    <div class="notice-box">保存后 Source 和调度策略对新 Run 生效。CPU、内存和任务数由宿主机按租户配额分配。当前容器驱动支持 bridge、普通环境变量和 tmpfs。挂载、密钥与数据库绑定会在启动时被拒绝。</div>
     <div id="editor-message" role="status" class="status"></div>
     <div class="actions"><button class="button" type="submit">保存部署配置</button><button class="button secondary" id="restore" type="button">恢复包内默认值</button><button class="button secondary" id="cancel" type="button">取消</button></div>
   </form></section>
+  <section id="user-deployment" class="panel full" hidden>
+    <h2 id="deployment-title">用户部署</h2>
+    <form id="deployment-load" class="actions">
+      <label for="deployment-user">用户 ID</label>
+      <input id="deployment-user" required maxlength="64" placeholder="例如 alice">
+      <button class="button secondary">读取配置</button>
+    </form>
+    <form id="deployment-edit" hidden>
+      <p id="deployment-version"></p>
+      <div id="deployment-ports"></div>
+      <div class="field"><label for="deployment-source">LLM Source</label><select id="deployment-source"></select></div>
+      <div class="field"><label for="deployment-model">模型</label><input id="deployment-model" maxlength="128"></div>
+      <div class="field"><label for="deployment-idle">空闲超时（秒）</label><input id="deployment-idle" type="number" min="0" max="4294967295"></div>
+      <div class="field"><label for="deployment-reap">自动回收</label><select id="deployment-reap"><option value="">跟随蓝图</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+      <div id="deployment-env"></div>
+      <p>留空跟随蓝图。仅填写普通环境变量，请勿填写密钥。保存变更会立即回收空闲实例，已有 Run 结束后回收。仅 /workspace 随新实例保留。</p>
+      <div class="actions"><button class="button">保存用户配置</button><button class="button secondary" type="button" id="deployment-reset">恢复蓝图默认值</button></div>
+    </form>
+    <div id="deployment-status" class="status" role="status"></div>
+  </section>
   <section class="panel full"><h2>已导入 Agent</h2><p>“导出原包”仅包含原始文件。“部署参数”另存当前设置，供本机部署使用。</p><div id="blueprint-list" class="list"></div><div id="blueprint-detail" hidden><h2 style="margin-top:24px">Nix 文件内容</h2><pre id="blueprint-code" class="preview"></pre></div></section></div>
 </div></body></html>

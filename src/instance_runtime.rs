@@ -1,9 +1,11 @@
 use crate::blueprint::{Package, Settings};
+use agentcluster::{resources::Limits, scheduler::UserNetwork};
 use ring::digest::{SHA256, digest};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{error::Error, fs, io::Write, path::PathBuf, process::Command};
 
+mod user_network;
 type RuntimeError = Box<dyn Error + Send + Sync>;
 
 pub struct Running {
@@ -66,16 +68,23 @@ fn system_flake(flake_ref: &str, system: &str) -> String {
             (import ./codex-service.nix {{ inherit pkgs bundle settings; }}) else {{}}) {{
             boot.isContainer = true;
             system.stateVersion = "25.11";
-            networking.interfaces.eth0.useDHCP = true;
+            networking.useDHCP = false;
+            networking.firewall.enable = false;
             networking.nameservers = settings.network.dns;
             fileSystems = builtins.listToAttrs (map (t: {{
               name = t.target;
               value = {{ device = "tmpfs"; fsType = "tmpfs"; options = [ "size=${{t.size}}" "mode=1777" ]; }};
             }}) settings.filesystem.tmpfs);
             users.groups.agent = {{ }};
-            users.users.agent = {{ isNormalUser = true; group = "agent"; home = "/home/agent"; }};
+            users.users.agent = {{ uid = 1000; isNormalUser = true; group = "agent"; home = "/home/agent"; }};
             environment.systemPackages = [ bundle ];
-            environment.sessionVariables = settings.environment;
+            environment.extraInit = ''
+              if [ "$(id -u)" = 1000 ] && [ -r /opt/agentcluster.env ]; then
+                set -a
+                . /opt/agentcluster.env
+                set +a
+              fi
+            '';
             environment.etc."agentcluster/manifest.json".source = "${{bundle}}/share/agentcluster/manifest.json";
             environment.etc."agentcluster/settings.json".text = builtins.toJSON settings;
           }} ];
@@ -91,32 +100,97 @@ fn run_token_path(run_id: &str) -> Result<String, RuntimeError> {
     Ok(format!("/run/agentcluster/runs/{run_id}.token"))
 }
 
+pub struct Provision {
+    pub id: String,
+    pub name: String,
+    pub package: Package,
+    pub settings: Settings,
+    pub limits: Limits,
+    pub network: UserNetwork,
+    pub workspace_key: String,
+}
 pub trait RuntimeDriver: Send + Sync {
-    fn provision(
-        &self,
-        id: &str,
-        name: &str,
-        package: &Package,
-        settings: &Settings,
-    ) -> Result<Running, RuntimeError>;
+    fn provision(&self, request: Provision) -> Result<Running, RuntimeError>;
+    fn memory_current(&self, name: &str) -> Result<i64, RuntimeError>;
+    fn set_limits(&self, name: &str, limits: Limits) -> Result<(), RuntimeError>;
     fn destroy(&self, name: &str) -> Result<(), RuntimeError>;
     fn is_active(&self, name: &str) -> bool;
-    fn deliver_run_token(&self, name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError>;
+    fn deliver_run_token(
+        &self,
+        name: &str,
+        run_id: &str,
+        token: &str,
+        assigned_cidr: &str,
+    ) -> Result<(), RuntimeError>;
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError>;
     fn start_codex(&self, name: &str, run: &str) -> Result<PathBuf, RuntimeError>;
     fn codex_exit(&self, name: &str, run: &str) -> Option<&'static str>;
     fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError>;
 }
 
+fn workspace_path(root: &std::path::Path, key: &str) -> Result<PathBuf, RuntimeError> {
+    if key.len() != 32 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid workspace key".into());
+    }
+    let root = root.canonicalize()?;
+    if !root.to_str().is_some_and(|s| {
+        s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(&c))
+    }) {
+        return Err("unsupported workspace path".into());
+    }
+    let base = root.join("workspaces");
+    fs::create_dir_all(&base)?;
+    let path = base.join(key);
+    if base.is_symlink() || path.is_symlink() {
+        return Err("invalid workspace directory".into());
+    }
+    if !path.try_exists()? {
+        command(
+            "install",
+            &["-d", "-m", "0700", "-o", "1000", path.to_str().unwrap()],
+        )?;
+    }
+    if !path.is_dir() {
+        return Err("invalid workspace".into());
+    }
+    Ok(path)
+}
+// Check the actual mount sources before the scheduler can issue a Run.
+fn verify_mounts(name: &str, workspace: &std::path::Path) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::MetadataExt;
+    let pid = command(
+        "machinectl",
+        &["show", name, "--property=Leader", "--value"],
+    )?
+    .parse::<u32>()?;
+    let root = PathBuf::from(format!("/proc/{pid}/root"));
+    let env = PathBuf::from(format!("/run/agentcluster-links/{name}.env"));
+    for (host, guest) in [
+        (workspace, "workspace"),
+        (env.as_path(), "opt/agentcluster.env"),
+    ] {
+        let a = fs::metadata(host)?;
+        let b = fs::metadata(root.join(guest))?;
+        if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            return Err(format!("incorrect guest mount: /{guest}").into());
+        }
+    }
+    Ok(())
+}
 pub struct LocalNixos;
 impl RuntimeDriver for LocalNixos {
-    fn provision(
-        &self,
-        id: &str,
-        name: &str,
-        package: &Package,
-        settings: &Settings,
-    ) -> Result<Running, RuntimeError> {
+    fn provision(&self, request: Provision) -> Result<Running, RuntimeError> {
+        let Provision {
+            id,
+            ref name,
+            ref package,
+            ref settings,
+            limits,
+            ref network,
+            ref workspace_key,
+        } = request;
+        let name = name.as_str();
         if name.len() > 11
             || !name.starts_with("ac-")
             || !name
@@ -126,6 +200,9 @@ impl RuntimeDriver for LocalNixos {
             return Err("invalid container name".into());
         }
         let preview = package.preview()?;
+        if !settings.matches_declaration(&preview.settings) {
+            return Err("listener declarations must match agent.nix".into());
+        }
         if !preview.build.lifecycle.is_empty() {
             return Err("this container driver does not support lifecycle hooks".into());
         }
@@ -167,9 +244,7 @@ impl RuntimeDriver for LocalNixos {
         if !root.is_absolute() {
             return Err("AGENTCLUSTER_INSTANCE_ROOT must be absolute".into());
         }
-        let memory = settings.resources.memory_bytes()?;
-        let cpu = settings.resources.cpu_percent()?;
-        let pids = settings.resources.pids.to_string();
+        let workspace = workspace_path(&root, workspace_key)?;
         let flake = system_flake(&flake_ref, system);
         let mut build_inputs = settings.build_inputs();
         let service = include_str!("codex-service.nix");
@@ -242,25 +317,14 @@ impl RuntimeDriver for LocalNixos {
             ],
         )?;
         let unit = format!("container@{name}.service");
-        let limits = [
-            format!("MemoryMax={memory}"),
-            format!("CPUQuota={cpu}%"),
-            format!("TasksMax={pids}"),
-        ];
-        if let Err(err) = command(
-            "systemctl",
-            &[
-                "set-property",
-                "--runtime",
-                &unit,
-                &limits[0],
-                &limits[1],
-                &limits[2],
-            ],
-        )
-        .and_then(|_| command("nixos-container", &["start", name]))
-        .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
+        let guard = user_network::lock(&network.cidr)?;
+        if let Err(err) = user_network::attach(name, network, &bridge, &workspace, settings)
+            .and_then(|_| self.set_limits(name, limits))
+            .and_then(|_| command("nixos-container", &["start", name]))
+            .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
+            .and_then(|_| verify_mounts(name, &workspace))
         {
+            drop(guard);
             let _ = self.destroy(name);
             return Err(err);
         }
@@ -270,12 +334,42 @@ impl RuntimeDriver for LocalNixos {
         })
     }
 
+    fn memory_current(&self, name: &str) -> Result<i64, RuntimeError> {
+        Ok(command(
+            "systemctl",
+            &[
+                "show",
+                &format!("container@{name}.service"),
+                "--property=MemoryCurrent",
+                "--value",
+            ],
+        )?
+        .parse()?)
+    }
+
+    fn set_limits(&self, name: &str, limits: Limits) -> Result<(), RuntimeError> {
+        let unit = format!("container@{name}.service");
+        command(
+            "systemctl",
+            &[
+                "set-property",
+                "--runtime",
+                &unit,
+                &format!("MemoryMax={}", limits.memory_bytes),
+                &format!("CPUQuota={}%", limits.cpu_percent),
+                &format!("TasksMax={}", limits.tasks_max),
+            ],
+        )?;
+        Ok(())
+    }
+
     fn destroy(&self, name: &str) -> Result<(), RuntimeError> {
         let _ = command("nixos-container", &["stop", name]);
         let result = command("nixos-container", &["destroy", name]);
         let unit = format!("container@{name}.service");
         let _ = command("systemctl", &["revert", &unit]);
-        result.map(|_| ())
+        result?;
+        user_network::release(name)
     }
 
     fn is_active(&self, name: &str) -> bool {
@@ -283,10 +377,17 @@ impl RuntimeDriver for LocalNixos {
         command("systemctl", &["is-active", "--quiet", &unit]).is_ok()
     }
 
-    fn deliver_run_token(&self, name: &str, run_id: &str, token: &str) -> Result<(), RuntimeError> {
+    fn deliver_run_token(
+        &self,
+        name: &str,
+        run_id: &str,
+        token: &str,
+        assigned_cidr: &str,
+    ) -> Result<(), RuntimeError> {
         if !cfg!(target_os = "linux") {
             return Err("credential delivery requires Linux".into());
         }
+        user_network::verify(name, assigned_cidr)?;
         let guest_path = run_token_path(run_id)?;
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid gateway token".into());
@@ -305,6 +406,23 @@ impl RuntimeDriver for LocalNixos {
                 "/run/agentcluster/runs",
             ],
         )?;
+        // Keep the control DB on the host. Publish only this instance's
+        // non-secret allocation, including after a guest /run reset.
+        {
+            guest_command(
+                name,
+                "bash",
+                &[
+                    "-c",
+                    r#"set -eu
+umask 022
+echo "$1" > /run/agentcluster/assigned-cidr.tmp
+mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
+                    "assigned-cidr",
+                    assigned_cidr,
+                ],
+            )?;
+        }
         let staging = PathBuf::from("/run/agentcluster/credential-staging");
         fs::create_dir_all(&staging)?;
         #[cfg(unix)]
@@ -456,6 +574,9 @@ fn generated_system_and_codex_unit_parse_as_nix() {
     for source in [
         system_flake("path:/nix/store/test", "aarch64-linux"),
         include_str!("codex-service.nix").to_owned(),
+        include_str!("../nix/mk-agent.nix").to_owned(),
+        include_str!("../nix/agent-module.nix").to_owned(),
+        include_str!("../tests/nix/checks.nix").to_owned(),
     ] {
         let parsed = rnix::Root::parse(&source);
         assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());

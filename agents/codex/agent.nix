@@ -1,6 +1,7 @@
 { pkgs, ... }:
 {
   schemaVersion = 1;
+  network = { ports = [ ]; };
   metadata = {
     name = "codex";
     version = "1.0.0";

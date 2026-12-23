@@ -2,7 +2,7 @@
 
 Rust 控制面与独立 LLM 流式网关。配置和用量保存在 SQLite；Agent Nix 定义可导入数据库。在 NixOS 宿主上，首次 Run 会构建系统并启动容器。
 
-从[项目设计](docs/project-design.md)了解组件与权限，按[多用户网络、实例调度与任务执行路线图](docs/agent-runtime-roadmap.md)实施方案 B 和 NixOS 验收。
+从[项目设计](docs/project-design.md)了解组件与权限，按[多用户网络、实例调度与任务执行路线图](docs/agent-runtime-roadmap.md)实施[用户 IP 与端口预留](docs/adr/0007-user-networks-and-scale-out.md)，并完成 NixOS 验收。
 
 ## 运行
 
@@ -46,11 +46,85 @@ AGENTCLUSTER_ADMIN_TOKEN=your-token cargo run -- control --host 127.0.0.1 --port
 
 有效期为 1 至 3600 秒。首次请求先构建并启动容器，成功后才返回 agentId、instanceId、containerName、runId、凭证 id 和 expiresAt；响应不含网关 token。控制面把一次性 token 交付到容器内 `/run/agentcluster/runs/<runId>.token`，数据库只保存哈希及交付状态。交付成功后凭证才可用于网关认证。构建、启动或交付失败返回 503，凭证不生效。重复活动任务、容量不足或未绑定可用 Source 返回 409。使用 DELETE `/api/v1/agent-credentials/{id}` 取消当前租约。执行中的 Run 需确认进程退出才释放名额，已开始的流可继续；过期或撤销的 token 文件由控制面定期清理。重试会获得新的 Run。用量接口支持 userId 筛选。
 
-宿主需启用 NixOS 的 `boot.enableContainers`，提供 `AGENTCLUSTER_BRIDGE`、绝对路径的 `AGENTCLUSTER_INSTANCE_ROOT` 和指向不可变 `/nix/store` flake 源码的 `AGENTCLUSTER_FLAKE_REF`。控制进程需要 `nix`、`nixos-container`、`machinectl`、`systemd-run`、`systemctl` 命令及创建容器的宿主权限。当前驱动仅支持 bridge、普通环境变量、tmpfs 与 CPU、内存、进程数限制；挂载、密钥和数据库绑定会在启动时拒绝。构建结果由 Nix store 缓存，缓存键包含包文件、生成的 flake 和实际构建配置。单独修改调度配额或模型绑定不会改变构建键；当前请求会等待构建和启动完成。Codex 蓝图还需配置下文的 Gateway 地址。
+宿主需启用 NixOS 的 `boot.enableContainers`，提供 `AGENTCLUSTER_BRIDGE`、绝对路径的 `AGENTCLUSTER_INSTANCE_ROOT` 和指向不可变 `/nix/store` flake 源码的 `AGENTCLUSTER_FLAKE_REF`。控制进程需要 `nix`、`nixos-container`、`machinectl`、`systemd-run`、`systemctl` 命令及创建容器的宿主权限。当前驱动支持 bridge、用户工作区、普通环境变量、tmpfs 与 CPU、内存、进程数限制。自定义挂载、密钥和数据库绑定会在启动时拒绝。构建结果由 Nix store 缓存，缓存键包含包文件、生成的 flake 和实际构建配置。单独修改调度配额或模型绑定不会改变构建键；当前请求会等待构建和启动完成。Codex 蓝图还需配置下文的 Gateway 地址。
 
 Codex 服务启动时读取容器内的凭证文件，以 `Authorization: Bearer <token>` 请求容器可达的模型网关地址。网关自动填充 Agent、实例、Source、Task 和 Run。对应的 X-* 请求头可省略，冲突返回 403，凭证无效或过期返回 401。X-Client-Request-ID 仍由调用方提供。凭证文件由同一实例内的 `agent` 账号读取，因此实例策略当前只允许按用户或按任务隔离。
 
 `/sources` 的用量概览调用 `GET /api/v1/usage/summary`。请求与尝试记录写入 SQLite，供以后按 Agent、Task 和 Run 统计。
+
+## 用户部署配置
+
+在 /agent-import 的「已导入 Agent」选择「用户部署」，输入用户 ID 并读取配置。可调整蓝图开放的端口、普通环境变量、模型来源、模型及空闲回收策略。此页面需要管理员权限。详见 [用户配置、API 和验收步骤](docs/adr/0009-user-deployment-settings.md)。
+
+**升级前先备份旧容器的 /workspace 并排空旧实例。** 迁移 0017 不自动搬迁旧文件。保存生效变更后，控制服务立即安排销毁该用户的空闲旧实例，已有 Run 结束后回收忙碌实例。重复保存相同配置不会触发重建。
+
+## 用户 IP、实例与端口
+
+迁移 0015 为已有个人租户建立 users 记录，调度实例通过 agent_instances.user_agent_id 引用 user_agents。agent_id 继续用于 Gateway。仅能核实归属的历史容器进入 user_instances 视图。users 用于记录身份关联，登录鉴权仍由可信控制方负责。
+
+控制进程需要 iproute2 的 ip 和 bridge 命令。可在启动前设置 `export AGENTCLUSTER_IP_POOL=10.247.0.128/25`，通过 sudo 时也要保留该变量。示例假设 br-agent 为 10.247.0.1/24，且该地址池已从 DHCP 和其他用途排除。首次运行自动分配，之后持久保留。未设置地址池时需先手动分配，否则启动返回 409。
+
+升级前排空旧容器。已登记的旧网段需要重新指定为单个私网 /32。管理员也可按如下方式手动绑定。
+
+```sh
+url=http://127.0.0.1:8080/api/v1/users/alice/network
+auth="Authorization: Bearer $AGENTCLUSTER_ADMIN_TOKEN"
+curl -fsS -H "$auth" -H 'Content-Type: application/json' -X PUT -d '{"cidr":"10.247.0.16/32"}' "$url"
+curl -fsS -H "$auth" "$url"
+```
+
+同一路径的 DELETE 释放地址。非私网 /32 返回 400，地址冲突或用户有存活实例时修改返回 409。重复登记相同地址可安全重试。
+
+同用户的所有容器共享一个 IP 和 localhost。Rust 在 SQLite 事务中分配地址并预留监听端口，Run 返回 assignedCidr，容器内可以查看 /run/agentcluster/assigned-cidr。/32 表示地址归属，eth0 使用网桥前缀。详见 [ADR 0007](docs/adr/0007-user-networks-and-scale-out.md)。
+
+在 agent.nix 顶层声明监听端口。无 TCP 或 UDP 服务时可写 `network = { ports = [ ]; };`，Codex 的 Unix Socket 无需预留端口。
+
+```nix
+network = {
+  mode = "bridge";
+  ports = [
+    { name = "web"; default = 8080; protocol = "tcp"; environment = "PORT"; editable = true; }
+    { container = 5353; protocol = "udp"; }
+  ];
+};
+```
+
+相同用户的另一实例占用相同协议和端口时，创建 Run 返回 409。空闲实例仍占用端口。声明不会自动启动服务、修改程序监听地址或开放宿主端口。查询用户和实例可使用下方 SQL。
+
+```sql
+SELECT u.id AS user_id, n.cidr AS current_cidr, i.user_agent_id, i.instance_id,
+       i.container_name, i.state, i.assigned_cidr AS instance_cidr
+FROM users u LEFT JOIN tenant_networks n ON n.tenant_id=u.tenant_id
+LEFT JOIN user_instances i ON i.user_id=u.id
+WHERE u.id='alice';
+```
+
+在独立测试库可设置 `AGENTCLUSTER_SMOKE_CIDR=10.247.0.16/32` 运行 `tests/nixos_instance_smoke.sh`。脚本会为 smoke-user 登记并保留该地址，核对接口、Run 和容器文件的一致性。
+
+## 宿主机资源配额
+
+升级前排空 Run，备份 SQLite，停止 Control 与 Gateway。两端使用同一数据库，启动时自动执行迁移 0013 至 0015。更新 Nix 构建产物、`AGENTCLUSTER_FLAKE_REF` 及 NGINX 托管的前端。未提交的新文件可用 `nix build path:.` 构建，注意只在不含数据库、令牌等私密文件的源码目录使用。
+
+Agent 包和部署设置中的旧 `resources` 会被忽略。迁移按已有实例固定的版本回填原上限。新实例由 Rust 分配 100% CPU、512 MiB 和 128 个任务（进程与线程合计）。默认租户额度为 20 个实例、2000% CPU 和 10 GiB，跨蓝图统计。每个蓝图的实例数上限仍单独生效。租户总额小于单实例默认值时，新实例的 CPU、内存上限取两者中的较小值。任一额度为零时禁止新建。
+
+以下接口使用管理员 Bearer 令牌。GET 返回预算和实例预留值，实时用量可在宿主机用 `systemd-cgtop` 查看。
+
+```sh
+url=http://127.0.0.1:8080/api/v1/users/alice
+auth="Authorization: Bearer $AGENTCLUSTER_ADMIN_TOKEN"
+curl -fsS -H "$auth" "$url/resources"
+curl -fsS -H "$auth" -H 'Content-Type: application/json' -X PUT \
+  -d '{"maxInstances":4,"maxCpuPercent":400,"maxMemoryBytes":4294967296}' "$url/resources"
+
+# INSTANCE_ID 取自上方 GET 或创建 Run 返回的 instanceId
+curl -fsS -H "$auth" -H 'Content-Type: application/json' -X PUT \
+  -d '{"cpuPercent":150,"memoryBytes":1073741824,"tasksMax":192}' \
+  "$url/instances/$INSTANCE_ID/resources"
+```
+
+配额按已分配的上限求和，创建中和等待销毁的实例占用额度。修改总额不会重配现有容器。额度不足或降额低于已分配量返回 409。单实例调整通过 systemd 立即生效，无需重建。缩容前检查 MemoryCurrent，低于当前用量的请求返回 409。用量可能继续增长，建议空闲时缩容。宿主机重启会清除 systemd 的 `--runtime` 设置，当前未实现常驻容器恢复。
+
+调额失败时保留新旧上限中的较大值。GET 中 `allocation=retry` 表示需要重试 PUT，成功前暂停复用该实例。`unknown` 表示旧版本缺少可回填的限制，需先回收相关实例。请通过 Control 调额，手工覆盖 systemd 属性会导致额度记录和实际限制不一致。
 
 ## 向 Codex 下发指令
 
@@ -80,7 +154,7 @@ curl -sS "${auth[@]}" "$turn"
 
 POST 返回 202 后轮询 GET。status 为 running 时继续等待，成功时读取 output。failed、expired、cancelled 和 interrupted 为终态。每个 Run 只接受一次提交，重复执行需新建 Run。DELETE /api/v1/agent-credentials/{id} 取消执行。控制面重启会停止未完成的服务并标记 interrupted，不自动重放。结果文本保存在 SQLite，按用户和 Run 查询。
 
-容器 PID 1 仍为 systemd。提交时才启动 `codex-agent@<runId>.service`，以 agent 用户在 /workspace 工作。服务等待本地文件系统及 /workspace 和 /home/agent 依赖，独立 CODEX_HOME 和 Unix Socket 位于 `/run/ac-<runId>`。宿主通过 machinectl 查询容器 Leader，经 `/proc/<pid>/root` 访问 Socket。没有向网桥开放 Codex 控制端口。每次执行创建临时线程，采用 workspace-write 和 never 审批策略，不支持交互式审批。服务退出后清理进程组和运行目录，凭证文件由控制面定期清理。/workspace 在同一容器内复用，容器销毁后不保证保留。自定义宿主挂载仍需独立的资产授权。
+容器 PID 1 仍为 systemd。提交时才启动 `codex-agent@<runId>.service`，以 agent 用户在 /workspace 工作。服务等待本地文件系统及 /workspace 和 /home/agent 依赖，独立 CODEX_HOME 和 Unix Socket 位于 `/run/ac-<runId>`。宿主通过 machinectl 查询容器 Leader，经 `/proc/<pid>/root` 访问 Socket。没有向网桥开放 Codex 控制端口。每次执行创建临时线程，采用 workspace-write 和 never 审批策略，不支持交互式审批。服务退出后清理进程组和运行目录，凭证文件由控制面定期清理。新实例将同用户的宿主目录挂载到 /workspace，容器销毁后保留，用户内的项目尚未隔离。/home/agent 和会话不保证保留。自定义宿主挂载仍需独立的资产授权。
 
 在 NixOS 上用以下命令验收。脚本会新建蓝图、创建 Run 并向指定来源发起真实模型调用。
 
