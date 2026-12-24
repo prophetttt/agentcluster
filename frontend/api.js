@@ -423,26 +423,25 @@
       const key = NixParser.slugifyKey(blueprintKey || parsed.metadata.name);
       const name = (displayName || parsed.metadata.displayName || key).trim();
       if (this.isLive()) {
-        // Attempt legacy control-plane import endpoint if available
-        try {
-          await this.fetchJson('/api/v1/agent-blueprints', {
-            method: 'POST',
-            body: JSON.stringify({
-              package: { files: { 'agent.nix': parsed.nixSource, ...extraFiles } },
-              settings: {
-                network: parsed.network,
-                filesystem: { mounts: [], tmpfs: [{ target: '/tmp', size: '128MiB' }], rootReadOnly: true, home: { persistent: true }, workspace: { path: '/workspace', persistent: true } },
-                environment: parsed.environment,
-                secrets: {},
-                llm: parsed.llm,
-                databases: [],
-                instancePolicy: parsed.instancePolicy,
-              },
-            }),
-          });
-        } catch (err) {
-          console.warn('Live blueprint import fallback:', err.message);
-        }
+        const pkg = { files: { 'agent.nix': parsed.nixSource, ...extraFiles } };
+        const created = await this.fetchJson('/api/v1/agent-blueprints', {
+          method: 'POST',
+          body: JSON.stringify({ package: pkg }),
+        });
+        const bp = {
+          id: created.id,
+          blueprintKey: created.agentKey || key,
+          name: created.name || name,
+          latestRevisionId: created.latestRevisionId || 1,
+          parsed: { ...parsed, metadata: { ...parsed.metadata, name: created.agentKey || key, displayName: created.name || name } },
+          extraFiles,
+          createdAt: nowIso(),
+        };
+        const idx = this.state.blueprints.findIndex(b => b.blueprintKey === bp.blueprintKey);
+        if (idx >= 0) this.state.blueprints[idx] = bp;
+        else this.state.blueprints.unshift(bp);
+        this.persist();
+        return bp;
       }
       const existing = this.state.blueprints.find(b => b.blueprintKey === key);
       const rev = this.state.nextRevisionId++;
