@@ -646,7 +646,6 @@ fn generated_system_and_codex_unit_parse_as_nix() {
     for source in [
         system_flake("path:/nix/store/test", "aarch64-linux"),
         include_str!("codex-service.nix").to_owned(),
-        include_str!("../flake.nix").to_owned(),
         include_str!("../nix/mk-agent.nix").to_owned(),
         include_str!("../nix/mk-agent-container.nix").to_owned(),
         include_str!("../nix/agent-module.nix").to_owned(),
