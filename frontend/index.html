@@ -91,9 +91,9 @@
           </div>
         </div>
         <div class="topbar-right">
-          <button class="mode-badge" id="api-mode-btn" type="button" title="API 连接模式设置">
+          <button class="mode-badge" id="api-mode-btn" type="button" title="配置后端 API 地址与令牌">
             <span class="mode-dot"></span>
-            <span id="api-mode-text">本地模拟 · OpenAPI v1</span>
+            <span id="api-mode-text">连接中…</span>
           </button>
           <button class="btn secondary small" id="quick-import-btn" type="button">＋ 导入 agent.nix</button>
           <button class="btn primary small" id="quick-debug-btn" type="button">打开调试台</button>
@@ -101,6 +101,17 @@
       </header>
 
       <main class="content">
+        <div class="admin-lock-banner" id="backend-error-banner" hidden style="margin-bottom:16px;background:#feecec;border-color:#f5c2c2">
+          <div class="lock-icon" aria-hidden="true">⚠️</div>
+          <div style="flex:1">
+            <h3 style="color:#991b1b">无法连接到 Agentcluster 后端</h3>
+            <p id="backend-error-text">请确认后端已启动（免认证调试请加 <code>--no-auth</code>），或配置正确的后端 Base URL。</p>
+          </div>
+          <div class="actions">
+            <button class="btn secondary small" id="retry-connect-btn" type="button">重试连接</button>
+            <button class="btn primary small" id="open-conn-btn" type="button">配置地址</button>
+          </div>
+        </div>
         <!-- ==================== VIEW 1: WORKSPACE ==================== -->
         <section class="view active" id="view-workspace" data-view-panel="workspace">
           <!-- Workspace summary bar -->
@@ -131,9 +142,9 @@
             <!-- Left: /workspace Folder Explorer -->
             <div class="card explorer-card">
               <div class="card-header">
-                <div>
-                  <h2>Workspace 文件夹</h2>
-                  <div class="breadcrumbs" id="ws-breadcrumbs"></div>
+                <div class="card-header compact">
+                  <h3>待上传 / 本地草稿</h3>
+                  <span class="badge-mini" style="background:#f1f5f9;color:#475569">后端暂无 /workspace API</span>
                 </div>
                 <div class="actions">
                   <label class="btn ghost small file-label">
@@ -545,40 +556,24 @@
     </div>
     <form id="settings-form" class="modal-body stack-sm">
       <div class="notice">
-        当前版本<strong>暂时没有用户验证</strong>，默认以 <code>admin</code> &amp;&amp; <code>user</code> 双重权限直接进入工作区。
+        本前端已<strong>移除模拟后端模式</strong>，必须连接真实的 Agentcluster 控制面 API 才能使用。后端开启 <code>--no-auth</code> 时令牌可留空。
       </div>
 
       <label class="field">
-        <span>运行模式</span>
-        <select id="cfg-mode">
-          <option value="mock">本地模拟模式（推荐 · 离线可用 · 遵循 OpenAPI v1 结构）</option>
-          <option value="live">连接真实后端 API（/api/v1/me/** · /api/v1/admin/**）</option>
-        </select>
+        <span>后端 Base URL（留空表示与当前页面同源）</span>
+        <input id="cfg-base-url" type="url" placeholder="http://172.16.22.155:8080">
       </label>
 
       <label class="field">
-        <span>后端 Base URL（仅真实后端模式）</span>
-        <input id="cfg-base-url" type="url" placeholder="http://127.0.0.1:8080">
-      </label>
-
-      <label class="field">
-        <span>可选 Bearer Token（真实后端开启鉴权时填写）</span>
+        <span>可选 Bearer Token（后端未启用 --no-auth 时填写）</span>
         <input id="cfg-token" type="password" autocomplete="off" placeholder="留空表示免验证请求">
       </label>
 
-      <label class="field">
-        <span>角色权限预览</span>
-        <select id="cfg-role-mode">
-          <option value="admin_user">默认：管理员 && 用户 (admin, user)</option>
-          <option value="user_only">仅普通用户 (user · 用于验证隐藏调试面板)</option>
-        </select>
-      </label>
-
       <div class="modal-footer">
-        <button class="btn danger ghost" id="cfg-reset-mock-btn" type="button">重置模拟数据</button>
+        <span style="font-size:12px;color:var(--text-muted)">对齐 OpenAPI v1</span>
         <div class="actions">
           <button class="btn secondary" id="cfg-cancel-btn" type="button">取消</button>
-          <button class="btn primary" type="submit">保存设置</button>
+          <button class="btn primary" type="submit">保存并连接</button>
         </div>
       </div>
     </form>

@@ -7,13 +7,19 @@
 
   const ui = {
     view: 'workspace',
-    cwd: '/workspace',
-    selectedFile: '/workspace/README.md',
-    selectedProjectId: 1,
+    selectedProjectId: null,
     activeRunId: null,
     activeDbgTab: 'software',
     customizingBlueprint: null,
     importExtraFiles: {},
+    localDrafts: [
+      {
+        path: '/workspace/agent.nix',
+        type: 'file',
+        content: NixParser.SAMPLE_DOUYIN_NIX,
+      },
+    ],
+    selectedFile: '/workspace/agent.nix',
     cache: {
       me: null,
       resources: null,
@@ -26,6 +32,8 @@
       runs: [],
       auditLog: [],
       adminInstances: [],
+      activeEvents: [],
+      activeResult: null,
     },
   };
 
@@ -35,7 +43,7 @@
     el.className = `toast ${kind}`;
     el.textContent = message;
     stack.append(el);
-    setTimeout(() => el.remove(), 3200);
+    setTimeout(() => el.remove(), 3600);
   }
 
   function formatBytes(bytes) {
@@ -52,27 +60,12 @@
     return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
-  function renderRichText(text) {
-    const parts = String(text || '').split(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g);
-    let html = '';
-    for (let i = 0; i < parts.length; i += 3) {
-      let prose = esc(parts[i] || '');
-      prose = prose.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      prose = prose.replace(/`([^`]+)`/g, '<code>$1</code>');
-      html += prose;
-      if (parts[i + 2] !== undefined) {
-        html += `<pre><code>${esc(parts[i + 2])}</code></pre>`;
-      }
-    }
-    return html;
-  }
-
   const VIEW_META = {
-    workspace: ['Workspace 工作区', '浏览 /workspace 目录内容，选择已导入的 Agent 并个性化配置后实例化'],
-    agents: ['Agent 列表与导入', '导入 agent.nix 内容到 Agent 列表，并管理所有可用蓝图'],
-    tasks: ['任务与运行', '查看异步任务队列、重试/取消/验收，并可跳转调试台'],
-    debug: ['调试面板（管理员专用）', '手动实例化 Agent，在实例中交互对话并 debug 软件环境'],
-    audit: ['审计与实例', '管理员查看所有用户实例与平台审计日志'],
+    workspace: ['Workspace 工作区', '连接真实 Agentcluster 控制面，选择已导入的 Agent 并个性化配置后创建任务'],
+    agents: ['Agent 列表与导入', '导入 agent.nix 到后端蓝图目录并管理已有蓝图'],
+    tasks: ['任务与运行', 'GET /api/v1/me/tasks · 支持重试、取消、验收'],
+    debug: ['调试面板（管理员专用）', '手动实例化 Agent、派发调试任务、查看事件流与运行结果'],
+    audit: ['审计与实例', 'GET /api/v1/admin/users/{userId}/instances & /api/v1/admin/audit-log'],
   };
 
   function switchView(view) {
@@ -90,20 +83,33 @@
     renderCurrentView();
   }
 
+  function setBackendError(err) {
+    const banner = $('backend-error-banner');
+    if (!err) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    $('backend-error-text').textContent = `${err.message}（目标：${client.getBaseUrl() || window.location.origin}）`;
+  }
+
   async function refreshAll() {
+    const badge = $('api-mode-btn');
     try {
-      const [me, resources, network, usage, projects, blueprints, installations, tasksPage, runs] = await Promise.all([
-        client.getMe(),
-        client.getResources(),
-        client.getNetwork(),
-        client.getUsageSummary(),
-        client.listProjects(),
-        client.listBlueprints(),
-        client.listInstallations(),
-        client.listTasks($('task-state-filter')?.value || ''),
-        client.adminListRuns(),
-      ]);
+      const me = await client.getMe();
       ui.cache.me = me;
+      setBackendError(null);
+
+      const [resources, network, usage, projects, blueprints, installations, tasksPage] = await Promise.all([
+        client.getResources().catch(() => null),
+        client.getNetwork().catch(() => null),
+        client.getUsageSummary().catch(() => null),
+        client.listProjects().catch(() => []),
+        client.listBlueprints().catch(() => []),
+        client.listInstallations().catch(() => []),
+        client.listTasks({ state: $('task-state-filter')?.value || '' }).catch(() => ({ items: [] })),
+      ]);
+
       ui.cache.resources = resources;
       ui.cache.network = network;
       ui.cache.usage = usage;
@@ -111,58 +117,80 @@
       ui.cache.blueprints = blueprints || [];
       ui.cache.installations = installations || [];
       ui.cache.tasks = tasksPage?.items || [];
-      ui.cache.runs = runs || [];
 
       if (client.isAdmin()) {
-        const [auditLog, adminInstances] = await Promise.all([
-          client.adminAuditLog(),
-          client.adminListUserInstances(),
+        const [runs, auditLog, adminInstances] = await Promise.all([
+          client.adminListRuns().catch(() => []),
+          client.adminAuditLog().catch(() => []),
+          client.adminListUserInstances(me.userId).catch(() => []),
         ]);
+        ui.cache.runs = runs || [];
         ui.cache.auditLog = auditLog || [];
         ui.cache.adminInstances = adminInstances || [];
+      } else {
+        ui.cache.runs = [];
+        ui.cache.auditLog = [];
+        ui.cache.adminInstances = [];
       }
 
       if (!ui.activeRunId && ui.cache.runs.length) {
         const live = ui.cache.runs.find((r) => r.phase !== 'ended');
         ui.activeRunId = (live || ui.cache.runs[0]).runId;
       }
-      if (!ui.cache.projects.some((p) => p.projectId === ui.selectedProjectId) && ui.cache.projects.length) {
-        ui.selectedProjectId = ui.cache.projects[0].projectId;
+      if (!ui.cache.projects.some((p) => p.projectId === ui.selectedProjectId)) {
+        ui.selectedProjectId = ui.cache.projects[0]?.projectId ?? null;
       }
 
-      renderChrome();
-      renderCurrentView();
+      badge.classList.add('live');
+      $('api-mode-text').textContent = `已连接 · ${client.getBaseUrl() || '同源'}`;
+
+      if (ui.activeRunId) await loadActiveRunDetails();
     } catch (err) {
-      toast(`数据刷新失败：${err.message}`, 'error');
+      badge.classList.remove('live');
+      $('api-mode-text').textContent = '未连接后端';
+      setBackendError(err);
+      toast(`后端连接失败：${err.message}`, 'error');
     }
+
+    renderChrome();
+    renderCurrentView();
+  }
+
+  async function loadActiveRunDetails() {
+    const run = ui.cache.runs.find((r) => r.runId === ui.activeRunId);
+    if (!run) {
+      ui.cache.activeEvents = [];
+      ui.cache.activeResult = null;
+      return;
+    }
+    const [events, result] = await Promise.all([
+      run.taskId ? client.listTaskEvents(run.taskId).catch(() => []) : [],
+      client.getRunResult(run.runId).catch(() => null),
+    ]);
+    ui.cache.activeEvents = events || [];
+    ui.cache.activeResult = result || null;
   }
 
   function renderChrome() {
     const me = ui.cache.me;
-    const isAdmin = (me?.platformRoles || []).includes('admin');
-    const rolesText = (me?.platformRoles || []).join(' · ') || 'user';
+    const isAdmin = client.isAdmin();
+    const rolesText = (me?.platformRoles || []).join(' · ') || '—';
 
-    $('user-display-name').textContent = me?.displayName || '默认管理员';
-    $('user-roles-text').textContent = rolesText;
-    $('user-avatar').textContent = isAdmin ? 'AD' : 'US';
-    $('ws-user-handle').textContent = me?.handle || 'admin';
-    $('ws-user-roles').textContent = `权限：${(me?.platformRoles || []).join(', ')}（免登录默认）`;
-
-    const modeBadge = $('api-mode-btn');
-    const live = client.isLive();
-    modeBadge.classList.toggle('live', live);
-    $('api-mode-text').textContent = live ? '已连接后端 · Live API' : '本地模拟 · OpenAPI v1';
+    $('user-display-name').textContent = me?.displayName || '未连接';
+    $('user-roles-text').textContent = me ? rolesText : '请先连接后端';
+    $('user-avatar').textContent = me ? (isAdmin ? 'AD' : 'US') : '??';
+    $('ws-user-handle').textContent = me?.handle || '—';
+    $('ws-user-roles').textContent = me ? `权限：${(me.platformRoles || []).join(', ')}` : '尚未连接到后端';
 
     $('nav-agent-count').textContent = String(ui.cache.blueprints.length);
     $('nav-task-count').textContent = String(ui.cache.tasks.length);
     const activeRunsCount = ui.cache.runs.filter((r) => r.phase !== 'ended').length;
     $('nav-live-dot').hidden = activeRunsCount === 0;
 
-    // Quota sidebar
     const res = ui.cache.resources;
     if (res?.quota) {
       const q = res.quota;
-      $('quota-cidr').textContent = ui.cache.network?.cidr || '—';
+      $('quota-cidr').textContent = ui.cache.network?.cidr || '未分配';
       const instPct = Math.min(100, (res.allocatedInstances / Math.max(1, q.maxInstances)) * 100);
       const cpuPct = Math.min(100, (res.allocatedCpuPercent / Math.max(1, q.maxCpuPercent)) * 100);
       const memPct = Math.min(100, (res.allocatedMemoryBytes / Math.max(1, q.maxMemoryBytes)) * 100);
@@ -172,12 +200,13 @@
       $('quota-inst-text').textContent = `${res.allocatedInstances} / ${q.maxInstances}`;
       $('quota-cpu-text').textContent = `${res.allocatedCpuPercent}% / ${q.maxCpuPercent}%`;
       $('quota-mem-text').textContent = `${formatBytes(res.allocatedMemoryBytes)} / ${formatBytes(q.maxMemoryBytes)}`;
+    } else {
+      $('quota-cidr').textContent = '—';
     }
 
-    // Admin lock banners
-    $('debug-lock-banner').hidden = isAdmin;
+    $('debug-lock-banner').hidden = !me || isAdmin;
     $('debug-workspace').hidden = !isAdmin;
-    $('audit-lock-banner').hidden = isAdmin;
+    $('audit-lock-banner').hidden = !me || isAdmin;
     $('audit-content').hidden = !isAdmin;
   }
 
@@ -191,108 +220,46 @@
 
   /* ==================== WORKSPACE VIEW ==================== */
   function renderWorkspace() {
-    const files = client.listWorkspaceFiles();
     const usage = ui.cache.usage || {};
-    $('ws-file-count').textContent = String(files.filter((f) => f.type === 'file').length);
+    $('ws-file-count').textContent = String(ui.localDrafts.length);
     $('ws-blueprint-count').textContent = String(ui.cache.blueprints.length);
-    $('ws-installed-count').textContent = `已个性化配置 ${ui.cache.installations.length} 个`;
+    $('ws-installed-count').textContent = `已安装配置 ${ui.cache.installations.length} 个`;
     const totalTokens = (usage.inputTokensKnown || 0) + (usage.outputTokensKnown || 0);
     $('ws-token-count').textContent = totalTokens.toLocaleString('zh-CN');
     $('ws-req-count').textContent = `请求 ${usage.requestCount || 0} 次`;
 
-    renderBreadcrumbs();
-    renderFileExplorer(files);
+    renderFileExplorer();
     renderProjects();
     renderMiniInstallations();
     renderWorkspaceAgents();
   }
 
-  function renderBreadcrumbs() {
-    const box = $('ws-breadcrumbs');
-    const segments = ui.cwd.split('/').filter(Boolean);
-    box.innerHTML = '';
-    let acc = '';
-    segments.forEach((seg, idx) => {
-      acc += '/' + seg;
-      const target = acc;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `crumb ${idx === segments.length - 1 ? 'current' : ''}`;
-      btn.textContent = seg;
-      if (idx < segments.length - 1) {
-        btn.onclick = () => { ui.cwd = target; renderWorkspace(); };
-      }
-      box.append(btn);
-      if (idx < segments.length - 1) {
-        const sep = document.createElement('span');
-        sep.textContent = '/';
-        box.append(sep);
-      }
-    });
-  }
-
-  function renderFileExplorer(allFiles) {
+  function renderFileExplorer() {
     const list = $('ws-file-list');
     list.innerHTML = '';
-    const prefix = ui.cwd.endsWith('/') ? ui.cwd : `${ui.cwd}/`;
-
-    if (ui.cwd !== '/workspace') {
-      const parent = ui.cwd.slice(0, ui.cwd.lastIndexOf('/')) || '/workspace';
-      const up = document.createElement('button');
-      up.type = 'button';
-      up.className = 'file-row';
-      up.innerHTML = `<span class="file-icon">↩</span><span class="file-name">..（返回上一级）</span>`;
-      up.onclick = () => { ui.cwd = parent; renderWorkspace(); };
-      list.append(up);
-    }
-
-    const children = allFiles.filter((f) => {
-      if (!f.path.startsWith(prefix)) return false;
-      const rest = f.path.slice(prefix.length);
-      return rest && !rest.includes('/');
-    });
-
-    if (!children.length) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.textContent = '此目录为空';
-      list.append(empty);
-    } else {
-      for (const entry of children) {
-        const name = entry.path.slice(prefix.length);
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = `file-row ${ui.selectedFile === entry.path ? 'active' : ''}`;
-        const icon = entry.type === 'dir' ? '📁' : name.endsWith('.nix') ? '❄️' : name.endsWith('.json') ? '🧾' : '📄';
-        const meta = entry.type === 'dir' ? '目录' : `${(entry.content || '').length} B`;
-        row.innerHTML = `<span class="file-icon">${icon}</span><span class="file-name">${esc(name)}</span><span class="file-meta">${meta}</span>`;
-        row.onclick = () => {
-          if (entry.type === 'dir') {
-            ui.cwd = entry.path;
-            ui.selectedFile = null;
-          } else {
-            ui.selectedFile = entry.path;
-          }
-          renderWorkspace();
-        };
-        list.append(row);
-      }
+    for (const entry of ui.localDrafts) {
+      const name = entry.path.split('/').pop();
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = `file-row ${ui.selectedFile === entry.path ? 'active' : ''}`;
+      row.innerHTML = `<span class="file-icon">${name.endsWith('.nix') ? '❄️' : '📄'}</span><span class="file-name">${esc(name)}</span><span class="file-meta">${(entry.content || '').length} B</span>`;
+      row.onclick = () => { ui.selectedFile = entry.path; renderFileExplorer(); };
+      list.append(row);
     }
 
     const preview = $('ws-file-preview');
-    const selected = allFiles.find((f) => f.path === ui.selectedFile && f.type === 'file');
+    const selected = ui.localDrafts.find((f) => f.path === ui.selectedFile);
     if (!selected) {
-      preview.innerHTML = `<div class="file-preview-empty">选择左侧文件以查看或编辑内容${ui.cwd !== '/workspace' ? '' : '<br><small>支持上传或编辑 .nix 文件后直接导入 Agent 列表</small>'}</div>`;
+      preview.innerHTML = `<div class="file-preview-empty">后端 OpenAPI v1 暂未提供 /workspace 文件浏览 API；可上传本地 .nix 文件并一键导入后端。</div>`;
       return;
     }
-
     const isNix = selected.path.endsWith('.nix');
     preview.innerHTML = `
       <div class="file-preview-head">
         <strong title="${esc(selected.path)}">${esc(selected.path)}</strong>
         <div class="actions">
-          ${isNix ? `<button class="btn secondary small" id="ws-import-this-nix" type="button">导入为 Agent</button>` : ''}
-          <button class="btn ghost small" id="ws-save-file-btn" type="button">保存</button>
+          ${isNix ? `<button class="btn secondary small" id="ws-import-this-nix" type="button">导入到后端</button>` : ''}
+          <button class="btn ghost small" id="ws-save-file-btn" type="button">更新草稿</button>
           <button class="btn danger ghost small" id="ws-del-file-btn" type="button">删除</button>
         </div>
       </div>
@@ -301,26 +268,23 @@
     const editor = $('ws-file-editor');
     editor.value = selected.content || '';
     $('ws-save-file-btn').onclick = () => {
-      client.upsertWorkspaceFile(selected.path, editor.value);
-      toast(`已保存 ${selected.path}`, 'success');
-      renderWorkspace();
+      selected.content = editor.value;
+      toast('已更新草稿内容', 'success');
+      renderFileExplorer();
     };
     $('ws-del-file-btn').onclick = () => {
-      if (!confirm(`确定删除 ${selected.path}？`)) return;
-      client.deleteWorkspaceEntry(selected.path);
-      ui.selectedFile = null;
-      toast('已删除文件');
+      ui.localDrafts = ui.localDrafts.filter((f) => f.path !== selected.path);
+      ui.selectedFile = ui.localDrafts[0]?.path || null;
       renderWorkspace();
     };
     if (isNix) {
       $('ws-import-this-nix').onclick = async () => {
         try {
-          const parsed = NixParser.parseAgentNix(editor.value);
-          const bp = await client.importBlueprint({ parsed });
-          toast(`已导入 Agent「${bp.name}」到列表`, 'success');
+          const created = await client.importBlueprint({ nixSource: editor.value });
+          toast(`已导入蓝图 #${created.id} (${created.name})`, 'success');
           await refreshAll();
         } catch (err) {
-          toast(`解析失败：${err.message}`, 'error');
+          toast(`导入失败：${err.message}`, 'error');
         }
       };
     }
@@ -329,6 +293,10 @@
   function renderProjects() {
     const box = $('ws-project-list');
     box.innerHTML = '';
+    if (!ui.cache.projects.length) {
+      box.innerHTML = `<div class="empty-state">暂无项目，点击右上角「＋ 项目」创建</div>`;
+      return;
+    }
     for (const p of ui.cache.projects) {
       const el = document.createElement('div');
       el.className = `project-item ${p.projectId === ui.selectedProjectId ? 'active' : ''}`;
@@ -342,31 +310,37 @@
     const box = $('ws-installation-list');
     box.innerHTML = '';
     if (!ui.cache.installations.length) {
-      box.innerHTML = `<div class="empty-state">尚未保存个性化配置</div>`;
+      box.innerHTML = `<div class="empty-state">尚未安装任何 Agent 配置</div>`;
       return;
     }
-    for (const inst of ui.cache.installations.slice(0, 4)) {
+    for (const inst of ui.cache.installations.slice(0, 5)) {
       const el = document.createElement('div');
       el.className = 'mini-inst';
       el.innerHTML = `
         <div style="min-width:0">
           <strong>${esc(inst.displayName)}</strong>
-          <small>${esc(inst.blueprintKey)} · rev ${inst.configRevision}${inst.overrides?.model ? ` · ${esc(inst.overrides.model)}` : ''}</small>
+          <small>${esc(inst.blueprintKey)} · rev ${inst.installedRevisionId} · cfg ${inst.configRevision}</small>
         </div>
-        <button class="btn secondary small" type="button">启动</button>
+        <button class="btn secondary small" type="button">派发任务</button>
       `;
       el.querySelector('button').onclick = async () => {
-        const res = await client.createTaskAndRun({
-          projectId: ui.selectedProjectId,
-          installationId: inst.installationId,
-          title: `${inst.displayName} · 快速运行`,
-          goal: '从 Workspace 快速实例化启动',
-          isDebug: true,
-        });
-        ui.activeRunId = res.run?.runId || ui.activeRunId;
-        toast(`已启动实例 ${res.run?.containerName || ''}`, 'success');
-        await refreshAll();
-        if (client.isAdmin()) switchView('debug');
+        if (ui.selectedProjectId == null) {
+          toast('请先在上方创建一个项目', 'error');
+          return;
+        }
+        try {
+          const task = await client.createTask({
+            projectId: ui.selectedProjectId,
+            installationId: inst.installationId,
+            title: `${inst.displayName} · 快速运行`,
+            goal: '从 Workspace 发起的任务',
+          });
+          toast(`已创建任务 ${task.taskId}`, 'success');
+          if (task.currentRunId) ui.activeRunId = task.currentRunId;
+          await refreshAll();
+        } catch (err) {
+          toast(`创建任务失败：${err.message}`, 'error');
+        }
       };
       box.append(el);
     }
@@ -377,36 +351,30 @@
     const q = ($('ws-agent-search')?.value || '').trim().toLowerCase();
     const list = ui.cache.blueprints.filter((bp) => {
       if (!q) return true;
-      const hay = `${bp.name} ${bp.blueprintKey} ${bp.parsed?.metadata?.description || ''} ${(bp.parsed?.software || []).join(' ')}`.toLowerCase();
-      return hay.includes(q);
+      return `${bp.name} ${bp.blueprintKey} ${bp.streamLoopEngine || ''}`.toLowerCase().includes(q);
     });
     grid.innerHTML = '';
     if (!list.length) {
-      grid.innerHTML = `<div class="empty-state">没有匹配的 Agent，请先导入 agent.nix</div>`;
+      grid.innerHTML = `<div class="empty-state">后端暂无已导入的 Agent 蓝图，请先导入 agent.nix</div>`;
       return;
     }
     for (const bp of list) {
-      const parsed = bp.parsed || {};
-      const sw = parsed.software || [];
-      const skills = parsed.skills || [];
       const card = document.createElement('article');
       card.className = 'agent-card';
       const iconCls = bp.blueprintKey.includes('douyin') ? 'douyin' : bp.blueprintKey.includes('codex') ? 'codex' : '';
-      const initial = (bp.name || bp.blueprintKey || 'A').slice(0, 1).toUpperCase();
       card.innerHTML = `
         <div class="agent-card-top">
-          <div class="agent-icon ${iconCls}">${esc(initial)}</div>
+          <div class="agent-icon ${iconCls}">${esc((bp.name || 'A').slice(0, 1).toUpperCase())}</div>
           <div class="agent-card-title">
             <h3>${esc(bp.name)}</h3>
-            <small>${esc(bp.blueprintKey)} · v${esc(parsed.metadata?.version || '1.0.0')}</small>
+            <small>${esc(bp.blueprintKey)} · #${bp.id} · rev ${bp.latestRevisionId ?? '—'}</small>
           </div>
-          <span class="tag blue">${esc(parsed.engine?.type || 'codex')}</span>
+          <span class="tag blue">${esc(bp.streamLoopEngine || 'codex')}</span>
         </div>
-        <p class="agent-desc">${esc(parsed.metadata?.description || '通过 agent.nix 导入的 Agent')}</p>
         <div class="tag-row">
-          ${sw.slice(0, 5).map((s) => `<span class="tag">${esc(s)}</span>`).join('')}
-          ${skills.map((sk) => `<span class="tag purple">skill:${esc(sk.name)}</span>`).join('')}
-          <span class="tag green">${esc(parsed.network?.mode || 'bridge')}</span>
+          <span class="tag green">${esc(bp.networkMode || 'bridge')}</span>
+          <span class="tag">${esc(bp.filesystemMode || 'isolated')}</span>
+          ${bp.llmSourceId ? `<span class="tag purple">${esc(bp.llmSourceId)}</span>` : ''}
         </div>
         <div class="agent-card-foot">
           <button class="btn ghost small" data-action="debug" type="button">调试台打开</button>
@@ -415,10 +383,7 @@
       `;
       card.querySelector('[data-action="customize"]').onclick = () => openCustomizeDrawer(bp);
       card.querySelector('[data-action="debug"]').onclick = () => {
-        if (!client.isAdmin()) {
-          toast('调试面板仅限管理员访问', 'error');
-          return;
-        }
+        if (!client.isAdmin()) { toast('调试面板仅限管理员访问', 'error'); return; }
         switchView('debug');
         $('dbg-blueprint-select').value = bp.blueprintKey;
       };
@@ -427,51 +392,25 @@
   }
 
   /* ==================== CUSTOMIZE DRAWER ==================== */
-  function openCustomizeDrawer(bp) {
+  async function openCustomizeDrawer(bp) {
     ui.customizingBlueprint = bp;
-    const parsed = bp.parsed || {};
     $('cust-title').textContent = bp.name;
-    $('cust-subtitle').textContent = `${bp.blueprintKey} · rev ${bp.latestRevisionId || 1} · engine: ${parsed.engine?.executable || 'codex'}`;
+    $('cust-subtitle').textContent = `${bp.blueprintKey} · #${bp.id} · rev ${bp.latestRevisionId ?? 1}`;
     $('cust-summary-strip').innerHTML = `
-      <span><strong>软件：</strong>${esc((parsed.software || []).join(', ') || '默认')}</span>
-      <span><strong>技能：</strong>${esc((parsed.skills || []).map((s) => s.name).join(', ') || '无')}</span>
-      <span><strong>网络：</strong>${esc(parsed.network?.mode || 'bridge')}</span>
+      <span><strong>引擎：</strong>${esc(bp.streamLoopEngine || 'codex')}</span>
+      <span><strong>网络：</strong>${esc(bp.networkMode || 'bridge')}</span>
+      <span><strong>文件系统：</strong>${esc(bp.filesystemMode || 'isolated')}</span>
     `;
     $('cust-display-name').value = `${bp.name} · 自定义`;
     $('cust-project').innerHTML = ui.cache.projects.map((p) => `<option value="${p.projectId}" ${p.projectId === ui.selectedProjectId ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
-    $('cust-model').value = parsed.llm?.model || '';
-    $('cust-source').value = parsed.llm?.sourceRef || '';
-    $('cust-idle').value = parsed.instancePolicy?.idleTimeoutSeconds ?? 300;
-    $('cust-destroy').value = String(parsed.instancePolicy?.destroyOnIdle ?? true);
+    $('cust-model').value = '';
+    $('cust-source').value = '';
+    $('cust-idle').value = '';
+    $('cust-destroy').value = '';
     $('cust-goal').value = '';
-
-    const envBox = $('cust-env-rows');
-    envBox.innerHTML = '';
-    const defaultEnv = parsed.environment || {};
-    if (Object.keys(defaultEnv).length) {
-      for (const [k, v] of Object.entries(defaultEnv)) addEnvRow(envBox, k, v);
-    } else {
-      addEnvRow(envBox, 'TZ', 'Asia/Shanghai');
-    }
-
-    const portBox = $('cust-port-rows');
-    portBox.innerHTML = '';
-    const ports = parsed.network?.ports || [];
-    if (!ports.length) {
-      portBox.innerHTML = `<div class="note-line">此蓝图未声明可覆盖的监听端口</div>`;
-    } else {
-      for (const p of ports) {
-        const row = document.createElement('div');
-        row.className = 'kv-row';
-        row.innerHTML = `
-          <input type="text" value="${esc(p.name)}" readonly>
-          <input type="number" min="1" max="65535" data-port-name="${esc(p.name)}" placeholder="默认 ${p.container}" value="${p.container}">
-          <span class="pill">${esc(p.protocol)}</span>
-        `;
-        row.querySelector('input[type="number"]').oninput = updateCustPreview;
-        portBox.append(row);
-      }
-    }
+    $('cust-env-rows').innerHTML = '';
+    addEnvRow($('cust-env-rows'), '', '');
+    $('cust-port-rows').innerHTML = `<div class="note-line">保存安装后可通过 /api/v1/me/installations/{id}/settings 覆盖蓝图声明端口</div>`;
 
     updateCustPreview();
     $('customize-backdrop').hidden = false;
@@ -498,11 +437,6 @@
       const v = row.querySelector('[data-env-v]')?.value ?? '';
       if (k) environment[k] = v;
     });
-    const ports = {};
-    document.querySelectorAll('#cust-port-rows [data-port-name]').forEach((inp) => {
-      const name = inp.dataset.portName;
-      if (inp.value) ports[name] = Number(inp.value);
-    });
     const idleVal = $('cust-idle').value;
     const destroyVal = $('cust-destroy').value;
     return {
@@ -511,23 +445,20 @@
       idleTimeoutSeconds: idleVal === '' ? null : Number(idleVal),
       destroyOnIdle: destroyVal === '' ? null : destroyVal === 'true',
       environment,
-      ports,
+      ports: {},
     };
   }
 
   function updateCustPreview() {
     const bp = ui.customizingBlueprint;
     if (!bp) return;
-    const overrides = readCustOverrides();
-    const dep = client.buildDeploymentView(bp, overrides, 0);
     const payload = {
-      installationRequest: {
+      POST_installations: {
         blueprintKey: bp.blueprintKey,
         displayName: $('cust-display-name').value.trim() || bp.name,
-        revisionId: bp.latestRevisionId || 1,
+        revisionId: bp.latestRevisionId,
       },
-      settingsOverrides: overrides,
-      effective: dep.effective,
+      PUT_settings_overrides: readCustOverrides(),
     };
     $('cust-json-preview').textContent = JSON.stringify(payload, null, 2);
   }
@@ -542,28 +473,38 @@
     const bp = ui.customizingBlueprint;
     if (!bp) return;
     const displayName = $('cust-display-name').value.trim() || bp.name;
-    const projectId = Number($('cust-project').value || ui.selectedProjectId);
-    const goal = $('cust-goal').value.trim() || `启动 ${displayName}`;
+    const projectId = $('cust-project').value || ui.selectedProjectId;
+    const goal = $('cust-goal').value.trim() || `运行 ${displayName}`;
     const overrides = readCustOverrides();
 
     try {
-      const inst = await client.createInstallation({ blueprintKey: bp.blueprintKey, displayName, overrides });
+      const inst = await client.createInstallation({
+        blueprintKey: bp.blueprintKey,
+        displayName,
+        revisionId: bp.latestRevisionId,
+        overrides,
+      });
       if (mode === 'save-only') {
-        toast(`已保存个性化配置「${inst.displayName}」`, 'success');
+        toast(`已创建安装配置 ${inst.installationId}`, 'success');
         closeCustomizeDrawer();
         await refreshAll();
         return;
       }
-      const res = await client.createTaskAndRun({
-        projectId,
+      if (!projectId) {
+        toast('安装已创建；请先创建项目后再发起任务', 'error');
+        closeCustomizeDrawer();
+        await refreshAll();
+        return;
+      }
+      const task = await client.createTask({
+        projectId: Number(projectId),
         installationId: inst.installationId,
-        title: `${displayName} · 实例`,
+        title: `${displayName} · 任务`,
         goal,
-        isDebug: mode === 'debug',
       });
-      ui.activeRunId = res.run?.runId || ui.activeRunId;
+      if (task.currentRunId) ui.activeRunId = task.currentRunId;
       closeCustomizeDrawer();
-      toast(`已实例化 ${res.run?.containerName || inst.displayName}`, 'success');
+      toast(`已创建任务 ${task.taskId}（状态：${task.state}）`, 'success');
       await refreshAll();
       if (mode === 'debug' && client.isAdmin()) switchView('debug');
       else switchView('tasks');
@@ -577,40 +518,44 @@
     const list = $('agents-blueprint-list');
     $('agents-list-count').textContent = `${ui.cache.blueprints.length} 个`;
     list.innerHTML = '';
+    if (!ui.cache.blueprints.length) {
+      list.innerHTML = `<div class="empty-state">后端暂无蓝图</div>`;
+      return;
+    }
     for (const bp of ui.cache.blueprints) {
-      const p = bp.parsed || {};
       const item = document.createElement('div');
       item.className = 'bp-item';
       item.innerHTML = `
         <div class="bp-item-top">
           <div>
             <strong>${esc(bp.name)}</strong>
-            <small>${esc(bp.blueprintKey)} · rev ${bp.latestRevisionId || 1} · v${esc(p.metadata?.version || '1.0.0')}</small>
+            <small>${esc(bp.blueprintKey)} · #${bp.id} · rev ${bp.latestRevisionId ?? '—'}</small>
           </div>
-          <span class="tag blue">${esc(p.engine?.executable || 'codex')}</span>
-        </div>
-        <div class="tag-row">
-          ${(p.software || []).map((s) => `<span class="tag">${esc(s)}</span>`).join('')}
-          ${(p.skills || []).map((s) => `<span class="tag purple">skill:${esc(s.name)}</span>`).join('')}
+          <span class="tag blue">${esc(bp.streamLoopEngine || 'codex')}</span>
         </div>
         <div class="actions right">
           <button class="btn ghost small" data-act="nix" type="button">查看 Nix</button>
           <button class="btn secondary small" data-act="customize" type="button">配置并实例化</button>
-          <button class="btn danger ghost small" data-act="delete" type="button">移除</button>
+          <button class="btn danger ghost small" data-act="delete" type="button">删除</button>
         </div>
       `;
-      item.querySelector('[data-act="nix"]').onclick = () => {
-        $('import-key').value = bp.blueprintKey;
-        $('import-display-name').value = bp.name;
-        $('import-nix-source').value = p.nixSource || '';
-        previewImportNix();
+      item.querySelector('[data-act="nix"]').onclick = async () => {
+        try {
+          const detail = await client.getBlueprintDetail(bp.id);
+          $('import-key').value = bp.blueprintKey;
+          $('import-display-name').value = bp.name;
+          $('import-nix-source').value = detail.nixSource || '';
+          previewImportNix();
+        } catch (err) {
+          toast(`读取 Nix 失败：${err.message}`, 'error');
+        }
       };
       item.querySelector('[data-act="customize"]').onclick = () => openCustomizeDrawer(bp);
       item.querySelector('[data-act="delete"]').onclick = async () => {
-        if (!confirm(`确定移除 Agent「${bp.name}」？`)) return;
+        if (!confirm(`确定从后端删除蓝图「${bp.name}」(#${bp.id})？`)) return;
         try {
           await client.deleteBlueprint(bp);
-          toast(`已移除 ${bp.name}`, 'success');
+          toast(`已删除 ${bp.name}`, 'success');
           await refreshAll();
         } catch (err) {
           toast(`删除失败：${err.message}`, 'error');
@@ -624,15 +569,12 @@
     const box = $('import-preview-box');
     try {
       const parsed = NixParser.parseAgentNix($('import-nix-source').value);
-      if (!$('import-key').value.trim()) $('import-key').value = NixParser.slugifyKey(parsed.metadata.name);
-      if (!$('import-display-name').value.trim()) $('import-display-name').value = parsed.metadata.displayName;
       box.hidden = false;
       box.innerHTML = `
-        <div><strong>解析成功：</strong>${esc(parsed.metadata.displayName)} (<code>${esc(parsed.metadata.name)}</code> · v${esc(parsed.metadata.version)})</div>
-        <div><strong>引擎：</strong><code>${esc(parsed.engine.executable)}</code> ${esc((parsed.engine.args || []).join(' '))}</div>
+        <div><strong>本地解析预览：</strong>${esc(parsed.metadata.displayName)} (<code>${esc(parsed.metadata.name)}</code> · v${esc(parsed.metadata.version)})</div>
+        <div><strong>引擎：</strong><code>${esc(parsed.engine.executable)}</code></div>
         <div><strong>软件：</strong>${esc((parsed.software || []).join(', ') || '无')}</div>
         <div><strong>技能：</strong>${esc((parsed.skills || []).map((s) => s.name).join(', ') || '无')}</div>
-        <div><strong>网络：</strong>${esc(parsed.network.mode)} · 端口 ${parsed.network.ports.length} 个 · 空闲回收 ${parsed.instancePolicy.idleTimeoutSeconds}s</div>
       `;
       return parsed;
     } catch (err) {
@@ -649,7 +591,7 @@
     const rows = filter ? ui.cache.tasks.filter((t) => t.state === filter) : ui.cache.tasks;
     body.innerHTML = '';
     if (!rows.length) {
-      body.innerHTML = `<tr><td colspan="6" class="empty-state">暂无任务记录</td></tr>`;
+      body.innerHTML = `<tr><td colspan="6" class="empty-state">后端暂无任务记录</td></tr>`;
       return;
     }
     for (const t of rows) {
@@ -665,30 +607,37 @@
           <div class="actions right">
             ${t.currentRunId && client.isAdmin() ? `<button class="btn ghost small" data-act="open-dbg" type="button">调试</button>` : ''}
             ${t.state === 'delivered' && t.acceptance === 'pending' ? `<button class="btn secondary small" data-act="accept" type="button">验收通过</button>` : ''}
-            ${['failed', 'cancelled', 'interrupted'].includes(t.state) ? `<button class="btn secondary small" data-act="retry" type="button">重试</button>` : ''}
+            ${['failed', 'interrupted'].includes(t.state) ? `<button class="btn secondary small" data-act="retry" type="button">重试</button>` : ''}
             ${['queued', 'running', 'blocked'].includes(t.state) ? `<button class="btn danger small" data-act="cancel" type="button">取消</button>` : ''}
           </div>
         </td>
       `;
-      tr.querySelector('[data-act="open-dbg"]')?.addEventListener('click', () => {
+      tr.querySelector('[data-act="open-dbg"]')?.addEventListener('click', async () => {
         ui.activeRunId = t.currentRunId;
+        await loadActiveRunDetails();
         switchView('debug');
       });
       tr.querySelector('[data-act="accept"]')?.addEventListener('click', async () => {
-        await client.acceptTask(t.taskId, 'accepted');
-        toast('已验收通过', 'success');
-        await refreshAll();
+        try {
+          await client.acceptTask(t.taskId, 'accepted');
+          toast('已验收通过', 'success');
+          await refreshAll();
+        } catch (err) { toast(err.message, 'error'); }
       });
       tr.querySelector('[data-act="retry"]')?.addEventListener('click', async () => {
-        const res = await client.retryTask(t.taskId);
-        ui.activeRunId = res?.run?.runId || ui.activeRunId;
-        toast('任务已重新派发', 'success');
-        await refreshAll();
+        try {
+          const updated = await client.retryTask(t.taskId);
+          if (updated?.currentRunId) ui.activeRunId = updated.currentRunId;
+          toast('任务已重新入队', 'success');
+          await refreshAll();
+        } catch (err) { toast(err.message, 'error'); }
       });
       tr.querySelector('[data-act="cancel"]')?.addEventListener('click', async () => {
-        await client.cancelTask(t.taskId);
-        toast('任务已取消');
-        await refreshAll();
+        try {
+          await client.cancelTask(t.taskId);
+          toast('任务已取消');
+          await refreshAll();
+        } catch (err) { toast(err.message, 'error'); }
       });
       body.append(tr);
     }
@@ -706,22 +655,29 @@
     const runList = $('dbg-run-list');
     $('dbg-run-count').textContent = String(ui.cache.runs.length);
     runList.innerHTML = '';
-    for (const r of ui.cache.runs) {
-      const inst = ui.cache.installations.find((i) => i.installationId === r.installationId);
-      const bp = inst ? ui.cache.blueprints.find((b) => b.blueprintKey === inst.blueprintKey) : null;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `run-item ${r.runId === ui.activeRunId ? 'active' : ''}`;
-      btn.innerHTML = `
-        <div class="run-item-top">
-          <strong>${esc(bp?.name || inst?.blueprintKey || r.installationId)}</strong>
-          <span class="status-pill ${esc(r.outcome || r.phase)}">${esc(r.outcome || r.phase)}</span>
-        </div>
-        <small>${esc(r.containerName || r.instanceId)}</small>
-        <small>${esc(r.runId)} · gen ${r.generation}</small>
-      `;
-      btn.onclick = () => { ui.activeRunId = r.runId; renderDebugView(); };
-      runList.append(btn);
+    if (!ui.cache.runs.length) {
+      runList.innerHTML = `<div class="empty-state">后端暂无 Run 记录</div>`;
+    } else {
+      for (const r of ui.cache.runs) {
+        const inst = ui.cache.installations.find((i) => i.installationId === r.installationId);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `run-item ${r.runId === ui.activeRunId ? 'active' : ''}`;
+        btn.innerHTML = `
+          <div class="run-item-top">
+            <strong>${esc(inst?.displayName || r.installationId)}</strong>
+            <span class="status-pill ${esc(r.outcome || r.phase)}">${esc(r.outcome || r.phase)}</span>
+          </div>
+          <small>${esc(r.containerName || r.instanceId)}</small>
+          <small>${esc(r.runId)} · gen ${r.generation}</small>
+        `;
+        btn.onclick = async () => {
+          ui.activeRunId = r.runId;
+          await loadActiveRunDetails();
+          renderDebugView();
+        };
+        runList.append(btn);
+      }
     }
 
     const activeRun = ui.cache.runs.find((r) => r.runId === ui.activeRunId) || null;
@@ -735,40 +691,49 @@
       $('dbg-active-title').textContent = '尚未选择实例';
       $('dbg-active-phase').textContent = '—';
       $('dbg-active-phase').className = 'status-pill muted';
-      $('dbg-active-meta').textContent = '请在左侧手动实例化一个 Agent 或选择已有实例开始对话与调试';
+      $('dbg-active-meta').textContent = '请在左侧手动实例化并派发任务，或选择已有 Run 查看事件与结果';
       $('dbg-probe-btn').disabled = true;
       $('dbg-cancel-run-btn').disabled = true;
-      $('dbg-chat-input').disabled = true;
-      $('dbg-send-btn').disabled = true;
-      $('dbg-composer-hint').textContent = '未连接实例';
+      $('dbg-chat-input').disabled = false;
+      $('dbg-send-btn').disabled = false;
+      $('dbg-composer-hint').textContent = '提交将调用 POST /api/v1/me/tasks';
       return;
     }
 
-    const inst = ui.cache.installations.find((i) => i.installationId === run.installationId);
-    const bp = inst ? ui.cache.blueprints.find((b) => b.blueprintKey === inst.blueprintKey) : null;
     const ended = run.phase === 'ended';
-
-    $('dbg-active-title').textContent = bp ? `${bp.name} · ${run.instanceId}` : run.instanceId;
+    $('dbg-active-title').textContent = `${run.instanceId}`;
     const pill = $('dbg-active-phase');
     pill.textContent = run.outcome || run.phase;
     pill.className = `status-pill ${run.outcome || run.phase}`;
     $('dbg-active-meta').textContent = `container: ${run.containerName || '—'} · cidr: ${run.assignedCidr || '—'} · rev: ${run.revisionId}`;
 
-    $('dbg-probe-btn').disabled = ended;
+    $('dbg-probe-btn').disabled = false;
     $('dbg-cancel-run-btn').disabled = ended;
-    $('dbg-chat-input').disabled = ended;
-    $('dbg-send-btn').disabled = ended;
-    $('dbg-composer-hint').textContent = ended ? '该实例已结束，请在左侧重新实例化' : `已连接到 ${run.containerName}（Enter 发送）`;
+    $('dbg-chat-input').disabled = false;
+    $('dbg-send-btn').disabled = false;
+    $('dbg-composer-hint').textContent = '发送指令将通过 POST /api/v1/me/tasks 创建新任务并展示真实事件流';
 
-    const messages = client.getChatMessages(run.runId);
     msgsBox.innerHTML = '';
-    for (const m of messages) {
+    const events = ui.cache.activeEvents || [];
+    if (!events.length && !ui.cache.activeResult) {
+      msgsBox.innerHTML = `<div class="chat-empty"><div class="chat-empty-icon">⌨️</div><h3>暂无事件或结果</h3><p>此 Run 尚未产生事件。可在下方输入调试目标派发新任务。</p></div>`;
+      return;
+    }
+
+    for (const ev of events) {
       const div = document.createElement('div');
-      div.className = `msg ${m.role}`;
-      const label = m.role === 'user' ? '管理员' : m.role === 'agent' ? (bp?.name || 'Agent') : '';
+      div.className = 'msg system';
+      div.innerHTML = `<div class="msg-bubble"><strong>#${ev.seq} ${esc(ev.type)}</strong> · ${formatTime(ev.createdAt)}</div>`;
+      msgsBox.append(div);
+    }
+
+    if (ui.cache.activeResult) {
+      const res = ui.cache.activeResult;
+      const div = document.createElement('div');
+      div.className = 'msg agent';
       div.innerHTML = `
-        ${label ? `<div class="msg-meta">${esc(label)} · ${formatTime(m.ts)}</div>` : ''}
-        <div class="msg-bubble">${renderRichText(m.text)}</div>
+        <div class="msg-meta">Run 结果 (${esc(res.completion)}) · ${formatTime(res.createdAt)}</div>
+        <div class="msg-bubble">${esc(res.summary)}</div>
       `;
       msgsBox.append(div);
     }
@@ -781,41 +746,26 @@
     const jsonTab = $('dbg-tab-json');
 
     if (!run) {
-      swTab.innerHTML = `<div class="empty-state">选择实例后显示软件与环境信息</div>`;
+      swTab.innerHTML = `<div class="empty-state">选择 Run 后显示实例与软件信息</div>`;
       evTab.innerHTML = `<div class="empty-state">暂无事件</div>`;
       jsonTab.innerHTML = `<div class="empty-state">暂无 Run 数据</div>`;
       return;
     }
 
-    const inst = ui.cache.installations.find((i) => i.installationId === run.installationId);
-    const bp = inst ? ui.cache.blueprints.find((b) => b.blueprintKey === inst.blueprintKey) : null;
-    const dep = bp ? client.buildDeploymentView(bp, inst?.overrides || {}, inst?.configRevision || 1) : null;
-    const parsed = bp?.parsed || {};
-
     swTab.innerHTML = `
       <div class="sw-block">
-        <h4>引擎与运行时</h4>
-        <div class="sw-kv"><span>类型</span><code>${esc(parsed.engine?.type || 'codex')}</code></div>
-        <div class="sw-kv"><span>可执行</span><code>${esc(parsed.engine?.executable || 'codex')}</code></div>
-        <div class="sw-kv"><span>模型</span><code>${esc(dep?.effective?.llm?.model || 'default')}</code></div>
-        <div class="sw-kv"><span>容器名</span><code>${esc(run.containerName || '—')}</code></div>
-        <div class="sw-kv"><span>网络</span><code>${esc(parsed.network?.mode || 'bridge')} · ${esc(run.assignedCidr || '—')}</code></div>
-      </div>
-      <div class="sw-block">
-        <h4>声明软件 (pkgs)</h4>
-        <div class="tag-row">${(parsed.software || []).length ? parsed.software.map((s) => `<span class="tag blue">${esc(s)}</span>`).join('') : '<span class="note-line">无额外软件包</span>'}</div>
-      </div>
-      <div class="sw-block">
-        <h4>技能 (Skills)</h4>
-        <div class="tag-row">${(parsed.skills || []).length ? parsed.skills.map((s) => `<span class="tag purple">${esc(s.name)}</span>`).join('') : '<span class="note-line">无绑定技能</span>'}</div>
-      </div>
-      <div class="sw-block">
-        <h4>生效环境变量</h4>
-        ${Object.entries(dep?.effective?.environment || {}).map(([k, v]) => `<div class="sw-kv"><span>${esc(k)}</span><code>${esc(v)}</code></div>`).join('') || '<span class="note-line">无</span>'}
+        <h4>实例元数据（Admin RunView）</h4>
+        <div class="sw-kv"><span>runId</span><code>${esc(run.runId)}</code></div>
+        <div class="sw-kv"><span>taskId</span><code>${esc(run.taskId || '—')}</code></div>
+        <div class="sw-kv"><span>installationId</span><code>${esc(run.installationId)}</code></div>
+        <div class="sw-kv"><span>instanceId</span><code>${esc(run.instanceId)}</code></div>
+        <div class="sw-kv"><span>containerName</span><code>${esc(run.containerName || '—')}</code></div>
+        <div class="sw-kv"><span>assignedCidr</span><code>${esc(run.assignedCidr || '—')}</code></div>
+        <div class="sw-kv"><span>failureCode</span><code>${esc(run.failureCode || '—')}</code></div>
       </div>
     `;
 
-    const events = client.getTaskEvents(run.taskId);
+    const events = ui.cache.activeEvents || [];
     evTab.innerHTML = events.length
       ? events.slice().reverse().map((ev) => `
           <div class="event-item">
@@ -837,7 +787,7 @@
           <div class="bp-item">
             <div class="bp-item-top">
               <div><strong>${esc(i.containerName || i.instanceId)}</strong><small>${esc(i.instanceId)} · ${esc(i.installationId)}</small></div>
-              <span class="status-pill ${esc(i.state.split(' ')[0])}">${esc(i.state)}</span>
+              <span class="status-pill ${esc(String(i.state).split(' ')[0])}">${esc(i.state)}</span>
             </div>
             <small style="color:var(--text-muted)">CIDR: ${esc(i.assignedCidr || '—')}</small>
           </div>
@@ -857,10 +807,8 @@
 
   /* ==================== MODAL: SETTINGS ==================== */
   function openSettingsModal() {
-    $('cfg-mode').value = client.config.mode;
     $('cfg-base-url').value = client.config.baseUrl || '';
     $('cfg-token').value = client.config.token || '';
-    $('cfg-role-mode').value = client.config.roleMode || 'admin_user';
     $('settings-backdrop').hidden = false;
     $('settings-modal').hidden = false;
   }
@@ -885,25 +833,16 @@
     $('quick-debug-btn').onclick = () => switchView('debug');
     $('api-mode-btn').onclick = openSettingsModal;
     $('user-card-btn').onclick = openSettingsModal;
-    $('restore-admin-btn').onclick = async () => {
-      client.updateConfig({ roleMode: 'admin_user' });
-      toast('已恢复默认管理员 && 用户权限', 'success');
-      await refreshAll();
-    };
+    $('open-conn-btn').onclick = openSettingsModal;
+    $('retry-connect-btn').onclick = refreshAll;
 
-    // Workspace explorer actions
     $('ws-agent-search').oninput = renderWorkspaceAgents;
-    $('ws-new-folder-btn').onclick = () => {
-      const name = prompt('新建文件夹名称：');
-      if (!name?.trim()) return;
-      client.createWorkspaceFolder(`${ui.cwd}/${name.trim()}`);
-      toast('已创建文件夹', 'success');
-      renderWorkspace();
-    };
+    $('ws-new-folder-btn').onclick = () => toast('后端 OpenAPI v1 暂未提供 /workspace 目录 API');
     $('ws-new-file-btn').onclick = () => {
-      const name = prompt('新建文件名（例如 agent.nix 或 notes.md）：');
+      const name = prompt('本地草稿文件名（例如 custom.nix）：');
       if (!name?.trim()) return;
-      const path = client.upsertWorkspaceFile(`${ui.cwd}/${name.trim()}`, '');
+      const path = `/workspace/${name.trim().replace(/^\/+/, '')}`;
+      ui.localDrafts.unshift({ path, type: 'file', content: '' });
       ui.selectedFile = path;
       renderWorkspace();
     };
@@ -911,22 +850,26 @@
       const files = Array.from(e.target.files || []);
       for (const f of files) {
         const text = await f.text();
-        const path = client.upsertWorkspaceFile(`${ui.cwd}/${f.name}`, text);
+        const path = `/workspace/${f.name}`;
+        const existing = ui.localDrafts.find((d) => d.path === path);
+        if (existing) existing.content = text;
+        else ui.localDrafts.unshift({ path, type: 'file', content: text });
         ui.selectedFile = path;
       }
       e.target.value = '';
-      if (files.length) {
-        toast(`已上传 ${files.length} 个文件到 ${ui.cwd}`, 'success');
-        renderWorkspace();
-      }
+      if (files.length) renderWorkspace();
     };
     $('ws-new-project-btn').onclick = async () => {
       const name = prompt('输入新项目名称：');
       if (!name?.trim()) return;
-      const p = await client.createProject(name.trim());
-      ui.selectedProjectId = p.projectId;
-      toast(`已创建项目「${p.name}」`, 'success');
-      await refreshAll();
+      try {
+        const p = await client.createProject(name.trim());
+        ui.selectedProjectId = p.projectId;
+        toast(`已创建项目「${p.name}」`, 'success');
+        await refreshAll();
+      } catch (err) {
+        toast(`创建项目失败：${err.message}`, 'error');
+      }
     };
 
     // Customize drawer
@@ -943,31 +886,25 @@
 
     // Importer
     $('load-sample-codex').onclick = () => {
-      $('import-key').value = '';
-      $('import-display-name').value = '';
       $('import-nix-source').value = NixParser.SAMPLE_CODEX_NIX;
       previewImportNix();
     };
     $('load-sample-douyin').onclick = () => {
-      $('import-key').value = '';
-      $('import-display-name').value = '';
       $('import-nix-source').value = NixParser.SAMPLE_DOUYIN_NIX;
       previewImportNix();
     };
     $('import-parse-btn').onclick = previewImportNix;
     $('import-submit-btn').onclick = async () => {
-      const parsed = previewImportNix();
-      if (!parsed) return;
+      const nixSource = $('import-nix-source').value;
+      if (!nixSource.trim()) { toast('请输入 agent.nix 内容', 'error'); return; }
       try {
-        const bp = await client.importBlueprint({
-          blueprintKey: $('import-key').value.trim(),
-          displayName: $('import-display-name').value.trim(),
-          parsed,
+        const created = await client.importBlueprint({
+          nixSource,
           extraFiles: ui.importExtraFiles,
         });
         ui.importExtraFiles = {};
         $('import-extra-files').textContent = '';
-        toast(`已导入 Agent「${bp.name}」到列表`, 'success');
+        toast(`已导入蓝图 #${created.id} (${created.name})`, 'success');
         await refreshAll();
       } catch (err) {
         toast(`导入失败：${err.message}`, 'error');
@@ -988,8 +925,6 @@
         ui.importExtraFiles = {};
         $('import-extra-files').textContent = `已读取：${file.name}`;
       }
-      $('import-key').value = '';
-      $('import-display-name').value = '';
       previewImportNix();
     };
 
@@ -1014,8 +949,6 @@
       $('import-nix-source').value = nix;
       ui.importExtraFiles = extra;
       $('import-extra-files').textContent = `目录共读取 ${Object.keys(extra).length + 1} 个文件`;
-      $('import-key').value = '';
-      $('import-display-name').value = '';
       previewImportNix();
     };
 
@@ -1031,8 +964,7 @@
       }
     });
 
-    // Tasks
-    $('task-state-filter').onchange = renderTasksView;
+    $('task-state-filter').onchange = refreshAll;
     $('refresh-tasks-btn').onclick = refreshAll;
     $('refresh-audit-btn').onclick = refreshAll;
 
@@ -1041,69 +973,80 @@
       e.preventDefault();
       const key = $('dbg-blueprint-select').value;
       const bp = ui.cache.blueprints.find((b) => b.blueprintKey === key);
-      if (!bp) { toast('请先导入至少一个 Agent', 'error'); return; }
+      if (!bp) { toast('请先导入蓝图', 'error'); return; }
+      if (ui.selectedProjectId == null) { toast('请先在 Workspace 创建一个项目', 'error'); return; }
 
-      const env = {};
+      const environment = {};
       for (const line of $('dbg-env').value.split('\n')) {
         const idx = line.indexOf('=');
-        if (idx > 0) env[line.slice(0, idx).trim()] = line.slice(idx + 1);
+        if (idx > 0) environment[line.slice(0, idx).trim()] = line.slice(idx + 1);
       }
 
       try {
         const inst = await client.createInstallation({
-          blueprintKey: key,
+          blueprintKey: bp.blueprintKey,
           displayName: `${bp.name} · 调试`,
+          revisionId: bp.latestRevisionId,
           overrides: {
             model: $('dbg-model').value.trim() || null,
-            environment: env,
+            environment,
           },
         });
-        const res = await client.createTaskAndRun({
+        const task = await client.createTask({
           projectId: ui.selectedProjectId,
           installationId: inst.installationId,
           title: `[DEBUG] ${bp.name}`,
-          goal: $('dbg-goal').value.trim(),
+          goal: $('dbg-goal').value.trim() || '交互调试任务',
           maxDurationSeconds: Number($('dbg-ttl').value || 1800),
-          isDebug: true,
         });
-        ui.activeRunId = res.run?.runId;
-        toast(`已实例化调试容器 ${res.run?.containerName}`, 'success');
+        if (task.currentRunId) ui.activeRunId = task.currentRunId;
+        toast(`已创建调试任务 ${task.taskId}（${task.state}）`, 'success');
         await refreshAll();
       } catch (err) {
         toast(`实例化失败：${err.message}`, 'error');
       }
     };
 
-    const sendChat = async (text) => {
-      if (!ui.activeRunId || !text.trim()) return;
+    const sendDebugTask = async (text) => {
+      if (!text.trim()) return;
+      const run = ui.cache.runs.find((r) => r.runId === ui.activeRunId);
+      const installationId = run?.installationId || ui.cache.installations[0]?.installationId;
+      if (!installationId) { toast('请先安装或选择一个 Agent 实例', 'error'); return; }
+      if (ui.selectedProjectId == null) { toast('请先创建一个项目', 'error'); return; }
       try {
-        await client.sendDebugMessage(ui.activeRunId, text.trim());
+        const task = await client.createTask({
+          projectId: ui.selectedProjectId,
+          installationId,
+          title: text.trim().slice(0, 40),
+          goal: text.trim(),
+        });
         $('dbg-chat-input').value = '';
+        if (task.currentRunId) ui.activeRunId = task.currentRunId;
+        toast(`已派发调试任务 ${task.taskId}`, 'success');
         await refreshAll();
       } catch (err) {
-        toast(err.message, 'error');
+        toast(`派发失败：${err.message}`, 'error');
       }
     };
 
-    $('dbg-chat-form').onsubmit = (e) => {
-      e.preventDefault();
-      sendChat($('dbg-chat-input').value);
-    };
+    $('dbg-chat-form').onsubmit = (e) => { e.preventDefault(); sendDebugTask($('dbg-chat-input').value); };
     $('dbg-chat-input').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        sendChat($('dbg-chat-input').value);
+        sendDebugTask($('dbg-chat-input').value);
       }
     });
     document.querySelectorAll('#dbg-quick-bar .chip').forEach((chip) => {
-      chip.onclick = () => sendChat(chip.dataset.prompt);
+      chip.onclick = () => sendDebugTask(chip.dataset.prompt);
     });
-    $('dbg-probe-btn').onclick = () => sendChat('请检查当前实例中安装的所有软件版本与可执行路径');
+    $('dbg-probe-btn').onclick = () => sendDebugTask('请检查当前实例中安装的所有软件版本与可执行路径');
     $('dbg-cancel-run-btn').onclick = async () => {
       if (!ui.activeRunId) return;
-      await client.adminCancelRun(ui.activeRunId);
-      toast('已停止调试实例');
-      await refreshAll();
+      try {
+        await client.adminCancelRun(ui.activeRunId);
+        toast('已请求停止 Run');
+        await refreshAll();
+      } catch (err) { toast(err.message, 'error'); }
     };
 
     document.querySelectorAll('.tab-btn[data-dbg-tab]').forEach((btn) => {
@@ -1121,23 +1064,10 @@
     $('settings-form').onsubmit = async (e) => {
       e.preventDefault();
       client.updateConfig({
-        mode: $('cfg-mode').value,
-        baseUrl: $('cfg-base-url').value.trim(),
-        token: $('cfg-token').value.trim(),
-        roleMode: $('cfg-role-mode').value,
+        baseUrl: $('cfg-base-url').value,
+        token: $('cfg-token').value,
       });
       closeSettingsModal();
-      toast('设置已保存', 'success');
-      await refreshAll();
-    };
-    $('cfg-reset-mock-btn').onclick = async () => {
-      if (!confirm('重置所有本地模拟数据为初始状态？')) return;
-      client.resetMock();
-      ui.activeRunId = null;
-      ui.cwd = '/workspace';
-      ui.selectedFile = '/workspace/README.md';
-      closeSettingsModal();
-      toast('模拟数据已重置');
       await refreshAll();
     };
   }
