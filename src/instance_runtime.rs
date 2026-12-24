@@ -44,6 +44,7 @@ fn guest_command(name: &str, tool: &str, args: &[&str]) -> Result<String, Runtim
         "--wait",
         "--collect",
         "--pipe",
+        "--setenv=PATH=/run/current-system/sw/bin",
         "--",
         &executable,
     ];
@@ -451,7 +452,7 @@ impl RuntimeDriver for LocalNixos {
                     r#"set -eu
 umask 022
 echo "$1" > /run/agentcluster/assigned-cidr.tmp
-mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
+/run/current-system/sw/bin/mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
                     "assigned-cidr",
                     assigned_cidr,
                 ],
