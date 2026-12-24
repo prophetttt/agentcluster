@@ -2,17 +2,20 @@
 #![allow(dead_code)]
 
 use super::{
-    DrainInput, NodeStatusView, PutRevisionInput, RetireInput, RetireResultView, SetNetworkInput,
-    TenantNetworkView, TurnInput,
+    DrainInput, ExecutionListQuery, NodeStatusView, PersonalBlueprintListQuery, PutRevisionInput,
+    RetireInput, RetireResultView, SetNetworkInput, TenantNetworkView, TurnInput,
+    WorkspaceListQuery,
 };
 use crate::{
-    blueprint::{Package, Preview},
+    blueprint::{Build, Engine, Metadata, Package, Preview},
     problem::Problem,
     resources::{Limits, Quota, TenantResourcesView},
     run_token::{Jwk, Jwks},
     scheduler::{
-        CreateExecutionInput, ExecutionLeaseView, ExecutionStatusView, NodeStats, RevisionView,
-        UpsertWorkspaceInput, WorkspaceView,
+        CreateExecutionInput, ExecutionLeaseView, ExecutionListView, ExecutionStatusView,
+        NodeStats, PersonalBlueprintListView, PersonalBlueprintView, PutPersonalBlueprintInput,
+        RevisionDetailView, RevisionListView, RevisionSummaryView, RevisionView,
+        UpsertWorkspaceInput, WorkspaceListView, WorkspaceView,
     },
 };
 use utoipa::{
@@ -66,6 +69,16 @@ fn get_node() {}
     responses((status = 200, body = NodeStatusView))
 )]
 fn set_drain() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/workspaces",
+    tag = "workspaces",
+    security(("node_bearer" = [])),
+    params(WorkspaceListQuery),
+    responses((status = 200, body = WorkspaceListView))
+)]
+fn list_workspaces() {}
 
 #[utoipa::path(
     get,
@@ -171,12 +184,37 @@ fn put_quota() {}
 fn resize_instance() {}
 
 #[utoipa::path(
+    get,
+    path = "/internal/v1/revisions",
+    tag = "revisions",
+    security(("node_bearer" = [])),
+    responses((status = 200, body = RevisionListView))
+)]
+fn list_revisions() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/revisions/{revisionId}",
+    tag = "revisions",
+    security(("node_bearer" = [])),
+    params(("revisionId" = String, Path)),
+    responses(
+        (status = 200, body = RevisionDetailView),
+        (status = 404, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn get_revision() {}
+
+#[utoipa::path(
     post,
     path = "/internal/v1/revisions/preview",
     tag = "revisions",
     security(("node_bearer" = [])),
     request_body = Package,
-    responses((status = 200, body = Preview))
+    responses(
+        (status = 200, body = Preview),
+        (status = 422, body = Problem, content_type = "application/problem+json")
+    )
 )]
 fn preview_revision() {}
 
@@ -187,9 +225,78 @@ fn preview_revision() {}
     security(("node_bearer" = [])),
     params(("revisionId" = String, Path)),
     request_body = PutRevisionInput,
-    responses((status = 200, body = RevisionView))
+    responses(
+        (status = 200, body = RevisionView),
+        (status = 409, body = Problem, content_type = "application/problem+json"),
+        (status = 422, body = Problem, content_type = "application/problem+json")
+    )
 )]
 fn put_revision() {}
+
+#[utoipa::path(
+    delete,
+    path = "/internal/v1/revisions/{revisionId}",
+    tag = "revisions",
+    security(("node_bearer" = [])),
+    params(("revisionId" = String, Path)),
+    responses(
+        (status = 204, description = "Revision removed from node cache"),
+        (status = 404, body = Problem, content_type = "application/problem+json"),
+        (status = 409, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn delete_revision() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/personal-blueprints",
+    tag = "personal-blueprints",
+    security(("node_bearer" = [])),
+    params(PersonalBlueprintListQuery),
+    responses((status = 200, body = PersonalBlueprintListView))
+)]
+fn list_personal_blueprints() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/personal-blueprints/{blueprintId}",
+    tag = "personal-blueprints",
+    security(("node_bearer" = [])),
+    params(("blueprintId" = String, Path)),
+    responses(
+        (status = 200, body = PersonalBlueprintView),
+        (status = 404, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn get_personal_blueprint() {}
+
+#[utoipa::path(
+    put,
+    path = "/internal/v1/personal-blueprints/{blueprintId}",
+    tag = "personal-blueprints",
+    security(("node_bearer" = [])),
+    params(("blueprintId" = String, Path)),
+    request_body = PutPersonalBlueprintInput,
+    responses(
+        (status = 200, body = PersonalBlueprintView),
+        (status = 404, body = Problem, content_type = "application/problem+json"),
+        (status = 422, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn put_personal_blueprint() {}
+
+#[utoipa::path(
+    delete,
+    path = "/internal/v1/personal-blueprints/{blueprintId}",
+    tag = "personal-blueprints",
+    security(("node_bearer" = [])),
+    params(("blueprintId" = String, Path)),
+    responses(
+        (status = 204, description = "Personal blueprint deleted"),
+        (status = 404, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn delete_personal_blueprint() {}
 
 #[utoipa::path(
     post,
@@ -200,6 +307,16 @@ fn put_revision() {}
     responses((status = 200, body = RetireResultView))
 )]
 fn retire_instances() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/executions",
+    tag = "executions",
+    security(("node_bearer" = [])),
+    params(ExecutionListQuery),
+    responses((status = 200, body = ExecutionListView))
+)]
+fn list_executions() {}
 
 #[utoipa::path(
     post,
@@ -259,6 +376,7 @@ fn submit_turn() {}
         jwks,
         get_node,
         set_drain,
+        list_workspaces,
         get_workspace,
         upsert_workspace,
         delete_workspace,
@@ -268,9 +386,17 @@ fn submit_turn() {}
         get_resources,
         put_quota,
         resize_instance,
+        list_revisions,
+        get_revision,
         preview_revision,
         put_revision,
+        delete_revision,
+        list_personal_blueprints,
+        get_personal_blueprint,
+        put_personal_blueprint,
+        delete_personal_blueprint,
         retire_instances,
+        list_executions,
         create_execution,
         get_execution,
         cancel_execution,
@@ -285,20 +411,31 @@ fn submit_turn() {}
         DrainInput,
         UpsertWorkspaceInput,
         WorkspaceView,
+        WorkspaceListView,
         TenantNetworkView,
         SetNetworkInput,
         Limits,
         Quota,
         TenantResourcesView,
+        Metadata,
+        Engine,
+        Build,
         Package,
         Preview,
         PutRevisionInput,
         RevisionView,
+        RevisionSummaryView,
+        RevisionDetailView,
+        RevisionListView,
+        PutPersonalBlueprintInput,
+        PersonalBlueprintView,
+        PersonalBlueprintListView,
         RetireInput,
         RetireResultView,
         CreateExecutionInput,
         ExecutionLeaseView,
         ExecutionStatusView,
+        ExecutionListView,
         TurnInput
     ))
 )]

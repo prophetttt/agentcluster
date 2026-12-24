@@ -124,10 +124,10 @@ pub struct Build {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Metadata {
     pub name: String,
-    version: String,
-    display_name: Option<String>,
-    description: Option<String>,
-    author: Option<String>,
+    pub version: String,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub author: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]

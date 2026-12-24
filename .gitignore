@@ -6,7 +6,7 @@ __pycache__/
 result*
 .direnv/
 /target/
-
+/macos
 *.sqlite3*
 *.sqlite.control.lock
 *.sqlite.gateway.lock

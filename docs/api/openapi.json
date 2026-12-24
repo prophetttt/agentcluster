@@ -27,6 +27,76 @@
       }
     },
     "/internal/v1/executions": {
+      "get": {
+        "tags": [
+          "executions"
+        ],
+        "operationId": "list_executions",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "blueprintKey",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "instanceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionListView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
       "post": {
         "tags": [
           "executions"
@@ -298,6 +368,213 @@
         ]
       }
     },
+    "/internal/v1/personal-blueprints": {
+      "get": {
+        "tags": [
+          "personal-blueprints"
+        ],
+        "operationId": "list_personal_blueprints",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalBlueprintListView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/personal-blueprints/{blueprintId}": {
+      "get": {
+        "tags": [
+          "personal-blueprints"
+        ],
+        "operationId": "get_personal_blueprint",
+        "parameters": [
+          {
+            "name": "blueprintId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalBlueprintView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "personal-blueprints"
+        ],
+        "operationId": "put_personal_blueprint",
+        "parameters": [
+          {
+            "name": "blueprintId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutPersonalBlueprintInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalBlueprintView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "personal-blueprints"
+        ],
+        "operationId": "delete_personal_blueprint",
+        "parameters": [
+          {
+            "name": "blueprintId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Personal blueprint deleted"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/revisions": {
+      "get": {
+        "tags": [
+          "revisions"
+        ],
+        "operationId": "list_revisions",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionListView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
     "/internal/v1/revisions/preview": {
       "post": {
         "tags": [
@@ -324,6 +601,16 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -334,6 +621,49 @@
       }
     },
     "/internal/v1/revisions/{revisionId}": {
+      "get": {
+        "tags": [
+          "revisions"
+        ],
+        "operationId": "get_revision",
+        "parameters": [
+          {
+            "name": "revisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionDetailView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
       "put": {
         "tags": [
           "revisions"
@@ -366,6 +696,72 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RevisionView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "revisions"
+        ],
+        "operationId": "delete_revision",
+        "parameters": [
+          {
+            "name": "revisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revision removed from node cache"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -594,6 +990,55 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TenantResourcesView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/workspaces": {
+      "get": {
+        "tags": [
+          "workspaces"
+        ],
+        "operationId": "list_workspaces",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "includeDeleted",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceListView"
                 }
               }
             }
@@ -1000,6 +1445,20 @@
           }
         }
       },
+      "ExecutionListView": {
+        "type": "object",
+        "required": [
+          "executions"
+        ],
+        "properties": {
+          "executions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionStatusView"
+            }
+          }
+        }
+      },
       "ExecutionStatusView": {
         "type": "object",
         "required": [
@@ -1009,6 +1468,8 @@
           "tenantId",
           "workspaceId",
           "workspaceEpoch",
+          "revisionId",
+          "assignedCidr",
           "state",
           "deadline",
           "tokenDelivered",
@@ -1016,6 +1477,15 @@
           "createdAt"
         ],
         "properties": {
+          "assignedCidr": {
+            "type": "string"
+          },
+          "blueprintKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "containerName": {
             "type": "string"
           },
@@ -1055,6 +1525,9 @@
               "null"
             ]
           },
+          "revisionId": {
+            "type": "string"
+          },
           "runId": {
             "type": "string"
           },
@@ -1076,6 +1549,18 @@
           },
           "tokenRemoved": {
             "type": "boolean"
+          },
+          "turnGoal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turnModel": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "turnStatus": {
             "type": [
@@ -1408,6 +1893,86 @@
         },
         "additionalProperties": false
       },
+      "PersonalBlueprintListView": {
+        "type": "object",
+        "required": [
+          "blueprints"
+        ],
+        "properties": {
+          "blueprints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersonalBlueprintView"
+            }
+          }
+        }
+      },
+      "PersonalBlueprintView": {
+        "type": "object",
+        "required": [
+          "blueprintId",
+          "tenantId",
+          "name",
+          "revisionId",
+          "engineType",
+          "engineExecutable",
+          "settings",
+          "configHash",
+          "defaultTtlSeconds",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "blueprintId": {
+            "type": "string"
+          },
+          "configHash": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "defaultTtlSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "defaultWorkspaceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "engineExecutable": {
+            "type": "string"
+          },
+          "engineType": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "poolKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revisionId": {
+            "type": "string"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/Settings"
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "Policy": {
         "type": "object",
         "properties": {
@@ -1515,6 +2080,49 @@
           }
         }
       },
+      "PutPersonalBlueprintInput": {
+        "type": "object",
+        "required": [
+          "tenantId",
+          "name",
+          "revisionId",
+          "settings"
+        ],
+        "properties": {
+          "defaultTtlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "defaultWorkspaceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "poolKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revisionId": {
+            "type": "string"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/Settings"
+          },
+          "tenantId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "PutRevisionInput": {
         "type": "object",
         "required": [
@@ -1585,6 +2193,136 @@
           "retiredCount": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "RevisionDetailView": {
+        "type": "object",
+        "required": [
+          "revisionId",
+          "packageHash",
+          "metadata",
+          "engineType",
+          "engineExecutable",
+          "defaultSettings",
+          "build",
+          "package",
+          "fileNames",
+          "createdAt",
+          "lastUsedAt"
+        ],
+        "properties": {
+          "build": {
+            "$ref": "#/components/schemas/Build"
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "defaultSettings": {
+            "$ref": "#/components/schemas/Settings"
+          },
+          "engineExecutable": {
+            "type": "string"
+          },
+          "engineType": {
+            "type": "string"
+          },
+          "fileNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "lastUsedAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/Metadata"
+          },
+          "package": {
+            "$ref": "#/components/schemas/Package"
+          },
+          "packageHash": {
+            "type": "string"
+          },
+          "revisionId": {
+            "type": "string"
+          },
+          "systemPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RevisionListView": {
+        "type": "object",
+        "required": [
+          "revisions"
+        ],
+        "properties": {
+          "revisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RevisionSummaryView"
+            }
+          }
+        }
+      },
+      "RevisionSummaryView": {
+        "type": "object",
+        "required": [
+          "revisionId",
+          "packageHash",
+          "metadata",
+          "engineType",
+          "engineExecutable",
+          "defaultSettings",
+          "fileNames",
+          "createdAt",
+          "lastUsedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "defaultSettings": {
+            "$ref": "#/components/schemas/Settings"
+          },
+          "engineExecutable": {
+            "type": "string"
+          },
+          "engineType": {
+            "type": "string"
+          },
+          "fileNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "lastUsedAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/Metadata"
+          },
+          "packageHash": {
+            "type": "string"
+          },
+          "revisionId": {
+            "type": "string"
+          },
+          "systemPath": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -1876,6 +2614,20 @@
           }
         },
         "additionalProperties": false
+      },
+      "WorkspaceListView": {
+        "type": "object",
+        "required": [
+          "workspaces"
+        ],
+        "properties": {
+          "workspaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceView"
+            }
+          }
+        }
       },
       "WorkspaceView": {
         "type": "object",

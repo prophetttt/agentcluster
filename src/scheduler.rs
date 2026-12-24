@@ -1,6 +1,6 @@
 //! Node-local workspace registry, revision cache, container pool scheduler, and execution state machine.
 use crate::{
-    blueprint::{Package, Settings},
+    blueprint::{Build, Metadata, Package, Settings},
     ids::{self, valid_id, valid_run_id, valid_storage_key},
     network,
     problem::Failure,
@@ -109,6 +109,95 @@ pub struct RevisionView {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionSummaryView {
+    pub revision_id: String,
+    pub package_hash: String,
+    pub metadata: Metadata,
+    pub engine_type: String,
+    pub engine_executable: String,
+    pub system_path: Option<String>,
+    pub default_settings: Settings,
+    pub file_names: Vec<String>,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionDetailView {
+    pub revision_id: String,
+    pub package_hash: String,
+    pub metadata: Metadata,
+    pub engine_type: String,
+    pub engine_executable: String,
+    pub system_path: Option<String>,
+    pub default_settings: Settings,
+    pub build: Build,
+    pub package: Package,
+    pub file_names: Vec<String>,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionListView {
+    pub revisions: Vec<RevisionSummaryView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutPersonalBlueprintInput {
+    pub tenant_id: String,
+    pub name: String,
+    pub revision_id: String,
+    pub settings: Settings,
+    #[serde(default)]
+    pub pool_key: Option<String>,
+    #[serde(default)]
+    pub default_workspace_id: Option<String>,
+    #[serde(default)]
+    pub default_ttl_seconds: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalBlueprintView {
+    pub blueprint_id: String,
+    pub tenant_id: String,
+    pub name: String,
+    pub revision_id: String,
+    pub engine_type: String,
+    pub engine_executable: String,
+    pub settings: Settings,
+    pub config_hash: String,
+    pub pool_key: Option<String>,
+    pub default_workspace_id: Option<String>,
+    pub default_ttl_seconds: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalBlueprintListView {
+    pub blueprints: Vec<PersonalBlueprintView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListView {
+    pub workspaces: Vec<WorkspaceView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionListView {
+    pub executions: Vec<ExecutionStatusView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateExecutionInput {
     #[serde(default)]
@@ -181,12 +270,17 @@ pub struct ExecutionStatusView {
     pub tenant_id: String,
     pub workspace_id: String,
     pub workspace_epoch: i64,
+    pub revision_id: String,
+    pub assigned_cidr: String,
+    pub blueprint_key: Option<String>,
     pub state: String,
     pub outcome: Option<String>,
     pub deadline: i64,
     pub token_delivered: bool,
     pub token_removed: bool,
     pub turn_status: Option<String>,
+    pub turn_goal: Option<String>,
+    pub turn_model: Option<String>,
     pub output: Option<String>,
     pub error: Option<String>,
     pub created_at: i64,
@@ -458,6 +552,538 @@ pub fn record_revision_system_path(
         params![system_path, revision_id],
     )?;
     Ok(())
+}
+
+fn fallback_metadata(revision_id: &str) -> Metadata {
+    Metadata {
+        name: revision_id.to_owned(),
+        version: "0.0.0".to_owned(),
+        display_name: None,
+        description: None,
+        author: None,
+    }
+}
+
+pub fn list_revisions(db: &Connection) -> Result<Vec<RevisionSummaryView>, Failure> {
+    let mut stmt = db.prepare(
+        "SELECT revision_id, package_hash, package_files, engine_type, engine_executable,
+                default_settings, system_path, created_at, last_used_at
+         FROM revision_cache
+         ORDER BY last_used_at DESC, created_at DESC, revision_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (
+        revision_id,
+        package_hash,
+        package_files,
+        engine_type,
+        engine_executable,
+        default_settings_json,
+        system_path,
+        created_at,
+        last_used_at,
+    ) in rows
+    {
+        let default_settings: Settings =
+            serde_json::from_str(&default_settings_json).map_err(|_| Failure::Storage)?;
+        let (metadata, file_names) = match serde_json::from_str::<Package>(&package_files) {
+            Ok(pkg) => {
+                let names = pkg.files.keys().cloned().collect();
+                let meta = pkg
+                    .preview()
+                    .map(|p| p.build.metadata)
+                    .unwrap_or_else(|_| fallback_metadata(&revision_id));
+                (meta, names)
+            }
+            Err(_) => (fallback_metadata(&revision_id), Vec::new()),
+        };
+        out.push(RevisionSummaryView {
+            revision_id,
+            package_hash,
+            metadata,
+            engine_type,
+            engine_executable,
+            system_path,
+            default_settings,
+            file_names,
+            created_at,
+            last_used_at,
+        });
+    }
+    Ok(out)
+}
+
+pub fn get_revision(db: &Connection, revision_id: &str) -> Result<RevisionDetailView, Failure> {
+    if !valid_id(revision_id) {
+        return Err(Failure::Invalid);
+    }
+    let row: (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+    ) = db
+        .query_row(
+            "SELECT revision_id, package_hash, package_files, engine_type, engine_executable,
+                    default_settings, system_path, created_at, last_used_at
+             FROM revision_cache WHERE revision_id = ?1",
+            [revision_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(Failure::NotFound)?;
+
+    let (
+        revision_id,
+        package_hash,
+        package_files,
+        engine_type,
+        engine_executable,
+        default_settings_json,
+        system_path,
+        created_at,
+        last_used_at,
+    ) = row;
+    let package: Package = serde_json::from_str(&package_files).map_err(|_| Failure::Storage)?;
+    let default_settings: Settings =
+        serde_json::from_str(&default_settings_json).map_err(|_| Failure::Storage)?;
+    let preview = package.preview().map_err(|_| Failure::Storage)?;
+    let file_names = package.files.keys().cloned().collect();
+    Ok(RevisionDetailView {
+        revision_id,
+        package_hash,
+        metadata: preview.build.metadata.clone(),
+        engine_type,
+        engine_executable,
+        system_path,
+        default_settings,
+        build: preview.build,
+        package,
+        file_names,
+        created_at,
+        last_used_at,
+    })
+}
+
+pub fn delete_revision(
+    db: &mut Connection,
+    revision_id: &str,
+) -> Result<(), (Failure, Option<String>)> {
+    if !valid_id(revision_id) {
+        return Err((Failure::Invalid, Some("revisionId 无效".into())));
+    }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| (Failure::from(e), None))?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision_cache WHERE revision_id = ?1)",
+            [revision_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| (Failure::from(e), None))?;
+    if !exists {
+        return Err((Failure::NotFound, Some("目标角色包不存在".into())));
+    }
+    let inst_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM instances WHERE revision_id = ?1",
+            [revision_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| (Failure::from(e), None))?;
+    if inst_count > 0 {
+        return Err((
+            Failure::Conflict,
+            Some("仍有容器实例引用该角色包，无法删除".into()),
+        ));
+    }
+    let bp_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM personal_blueprints WHERE revision_id = ?1",
+            [revision_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| (Failure::from(e), None))?;
+    if bp_count > 0 {
+        return Err((
+            Failure::Conflict,
+            Some("仍有个人 Blueprint 引用该角色包，无法删除".into()),
+        ));
+    }
+    tx.execute(
+        "DELETE FROM revision_cache WHERE revision_id = ?1",
+        [revision_id],
+    )
+    .map_err(|e| (Failure::from(e), None))?;
+    tx.commit().map_err(|e| (Failure::from(e), None))?;
+    Ok(())
+}
+
+struct PersonalBlueprintRow {
+    blueprint_id: String,
+    tenant_id: String,
+    name: String,
+    revision_id: String,
+    engine_type: String,
+    engine_executable: String,
+    settings_json: String,
+    pool_key: Option<String>,
+    default_workspace_id: Option<String>,
+    default_ttl_seconds: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn read_personal_blueprint_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersonalBlueprintRow> {
+    Ok(PersonalBlueprintRow {
+        blueprint_id: r.get(0)?,
+        tenant_id: r.get(1)?,
+        name: r.get(2)?,
+        revision_id: r.get(3)?,
+        engine_type: r.get(4)?,
+        engine_executable: r.get(5)?,
+        settings_json: r.get(6)?,
+        pool_key: r.get(7)?,
+        default_workspace_id: r.get(8)?,
+        default_ttl_seconds: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+fn map_personal_blueprint_row(row: PersonalBlueprintRow) -> Result<PersonalBlueprintView, Failure> {
+    let settings: Settings =
+        serde_json::from_str(&row.settings_json).map_err(|_| Failure::Storage)?;
+    let config_hash = settings.config_hash();
+    Ok(PersonalBlueprintView {
+        blueprint_id: row.blueprint_id,
+        tenant_id: row.tenant_id,
+        name: row.name,
+        revision_id: row.revision_id,
+        engine_type: row.engine_type,
+        engine_executable: row.engine_executable,
+        settings,
+        config_hash,
+        pool_key: row.pool_key,
+        default_workspace_id: row.default_workspace_id,
+        default_ttl_seconds: row.default_ttl_seconds,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+pub fn list_personal_blueprints(
+    db: &Connection,
+    tenant_id: Option<&str>,
+) -> Result<Vec<PersonalBlueprintView>, Failure> {
+    if let Some(tid) = tenant_id
+        && !valid_id(tid)
+    {
+        return Err(Failure::Invalid);
+    }
+    let mut stmt = db.prepare(
+        "SELECT pb.blueprint_id, pb.tenant_id, pb.name, pb.revision_id,
+                r.engine_type, r.engine_executable, pb.runtime_settings,
+                pb.pool_key, pb.default_workspace_id, pb.default_ttl_seconds,
+                pb.created_at, pb.updated_at
+         FROM personal_blueprints pb
+         JOIN revision_cache r ON r.revision_id = pb.revision_id
+         WHERE (?1 IS NULL OR pb.tenant_id = ?1)
+         ORDER BY pb.updated_at DESC, pb.created_at DESC, pb.blueprint_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([tenant_id], read_personal_blueprint_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(map_personal_blueprint_row).collect()
+}
+
+pub fn get_personal_blueprint(
+    db: &Connection,
+    blueprint_id: &str,
+) -> Result<PersonalBlueprintView, Failure> {
+    if !valid_id(blueprint_id) {
+        return Err(Failure::Invalid);
+    }
+    let row = db
+        .query_row(
+            "SELECT pb.blueprint_id, pb.tenant_id, pb.name, pb.revision_id,
+                    r.engine_type, r.engine_executable, pb.runtime_settings,
+                    pb.pool_key, pb.default_workspace_id, pb.default_ttl_seconds,
+                    pb.created_at, pb.updated_at
+             FROM personal_blueprints pb
+             JOIN revision_cache r ON r.revision_id = pb.revision_id
+             WHERE pb.blueprint_id = ?1",
+            [blueprint_id],
+            read_personal_blueprint_row,
+        )
+        .optional()?
+        .ok_or(Failure::NotFound)?;
+    map_personal_blueprint_row(row)
+}
+
+pub fn upsert_personal_blueprint(
+    db: &mut Connection,
+    blueprint_id: &str,
+    input: PutPersonalBlueprintInput,
+) -> Result<PersonalBlueprintView, (Failure, Option<String>)> {
+    if !valid_id(blueprint_id) {
+        return Err((Failure::Invalid, Some("blueprintId 无效".into())));
+    }
+    if !valid_id(&input.tenant_id) {
+        return Err((Failure::Invalid, Some("tenantId 无效".into())));
+    }
+    if !valid_id(&input.revision_id) {
+        return Err((Failure::Invalid, Some("revisionId 无效".into())));
+    }
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err((
+            Failure::Invalid,
+            Some("name 必须为 1-128 个字符且不含控制字符".into()),
+        ));
+    }
+    let pool_key = input
+        .pool_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref pk) = pool_key
+        && pk.len() > 128
+    {
+        return Err((Failure::Invalid, Some("poolKey 长度不能超过 128".into())));
+    }
+    let default_workspace_id = input
+        .default_workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref ws) = default_workspace_id
+        && !valid_id(ws)
+    {
+        return Err((Failure::Invalid, Some("defaultWorkspaceId 无效".into())));
+    }
+    let default_ttl_seconds = input.default_ttl_seconds.unwrap_or(600);
+    if !(1..=3600).contains(&default_ttl_seconds) {
+        return Err((
+            Failure::Invalid,
+            Some("defaultTtlSeconds 必须在 1 到 3600 之间".into()),
+        ));
+    }
+
+    input
+        .settings
+        .validate()
+        .map_err(|msg| (Failure::Invalid, Some(msg)))?;
+
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| (Failure::from(e), None))?;
+    let default_settings_json: String = tx
+        .query_row(
+            "SELECT default_settings FROM revision_cache WHERE revision_id = ?1",
+            [&input.revision_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| (Failure::from(e), None))?
+        .ok_or_else(|| (Failure::NotFound, Some("引用的全局角色包不存在".into())))?;
+    let default_settings: Settings =
+        serde_json::from_str(&default_settings_json).map_err(|_| (Failure::Storage, None))?;
+    if !input.settings.matches_declaration(&default_settings) {
+        return Err((
+            Failure::Invalid,
+            Some("运行配置的端口声明与 agent.nix 不匹配，仅允许修改 editable=true 的端口".into()),
+        ));
+    }
+
+    let settings_json =
+        serde_json::to_string(&input.settings).map_err(|_| (Failure::Storage, None))?;
+    tx.execute(
+        "INSERT INTO personal_blueprints(
+            blueprint_id, tenant_id, name, revision_id, runtime_settings,
+            pool_key, default_workspace_id, default_ttl_seconds
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(blueprint_id) DO UPDATE SET
+            tenant_id = excluded.tenant_id,
+            name = excluded.name,
+            revision_id = excluded.revision_id,
+            runtime_settings = excluded.runtime_settings,
+            pool_key = excluded.pool_key,
+            default_workspace_id = excluded.default_workspace_id,
+            default_ttl_seconds = excluded.default_ttl_seconds,
+            updated_at = unixepoch()",
+        params![
+            blueprint_id,
+            input.tenant_id,
+            name,
+            input.revision_id,
+            settings_json,
+            pool_key,
+            default_workspace_id,
+            default_ttl_seconds,
+        ],
+    )
+    .map_err(|e| (Failure::from(e), None))?;
+    tx.commit().map_err(|e| (Failure::from(e), None))?;
+    get_personal_blueprint(db, blueprint_id).map_err(|e| (e, None))
+}
+
+pub fn delete_personal_blueprint(db: &mut Connection, blueprint_id: &str) -> Result<(), Failure> {
+    if !valid_id(blueprint_id) {
+        return Err(Failure::Invalid);
+    }
+    let changed = db.execute(
+        "DELETE FROM personal_blueprints WHERE blueprint_id = ?1",
+        [blueprint_id],
+    )?;
+    if changed == 0 {
+        return Err(Failure::NotFound);
+    }
+    Ok(())
+}
+
+pub fn list_workspaces(
+    db: &Connection,
+    tenant_id: Option<&str>,
+    include_deleted: bool,
+) -> Result<Vec<WorkspaceView>, Failure> {
+    if let Some(tid) = tenant_id
+        && !valid_id(tid)
+    {
+        return Err(Failure::Invalid);
+    }
+    let mut stmt = db.prepare(
+        "SELECT workspace_id, tenant_id, storage_key, epoch, disk_quota_bytes, state, created_at, updated_at
+         FROM local_workspaces
+         WHERE (?1 IS NULL OR tenant_id = ?1)
+           AND (?2 != 0 OR state <> 'deleted')
+         ORDER BY updated_at DESC, workspace_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![tenant_id, i64::from(include_deleted)], |r| {
+            Ok(WorkspaceView {
+                workspace_id: r.get(0)?,
+                tenant_id: r.get(1)?,
+                storage_key: r.get(2)?,
+                epoch: r.get(3)?,
+                disk_quota_bytes: r.get(4)?,
+                state: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn map_execution_status_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionStatusView> {
+    Ok(ExecutionStatusView {
+        run_id: r.get(0)?,
+        instance_id: r.get(1)?,
+        container_name: r.get(2)?,
+        tenant_id: r.get(3)?,
+        workspace_id: r.get(4)?,
+        workspace_epoch: r.get(5)?,
+        revision_id: r.get(6)?,
+        assigned_cidr: r.get(7)?,
+        blueprint_key: r.get(8)?,
+        state: r.get(9)?,
+        outcome: r.get(10)?,
+        deadline: r.get(11)?,
+        token_delivered: r.get(12)?,
+        token_removed: r.get(13)?,
+        turn_status: r.get(14)?,
+        turn_goal: r.get(15)?,
+        turn_model: r.get(16)?,
+        output: r.get(17)?,
+        error: r.get(18)?,
+        created_at: r.get(19)?,
+        started_at: r.get(20)?,
+        ended_at: r.get(21)?,
+    })
+}
+
+pub fn list_executions(
+    db: &Connection,
+    tenant_id: Option<&str>,
+    blueprint_key: Option<&str>,
+    instance_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ExecutionStatusView>, Failure> {
+    if let Some(tid) = tenant_id
+        && !valid_id(tid)
+    {
+        return Err(Failure::Invalid);
+    }
+    if let Some(bk) = blueprint_key
+        && !valid_id(bk)
+    {
+        return Err(Failure::Invalid);
+    }
+    if let Some(iid) = instance_id
+        && !valid_id(iid)
+    {
+        return Err(Failure::Invalid);
+    }
+    let clamped = limit.clamp(1, 200) as i64;
+    let mut stmt = db.prepare(
+        "SELECT e.run_id, e.instance_id, i.container_name, e.tenant_id, e.workspace_id,
+                e.workspace_epoch, i.revision_id, i.assigned_cidr, e.blueprint_key,
+                e.state, e.outcome, e.deadline,
+                e.token_delivered_at IS NOT NULL, e.token_removed_at IS NOT NULL,
+                e.turn_status, e.turn_goal, e.turn_model, e.output, e.error,
+                e.created_at, e.started_at, e.ended_at
+         FROM executions e
+         JOIN instances i ON i.instance_id = e.instance_id
+         WHERE (?1 IS NULL OR e.tenant_id = ?1)
+           AND (?2 IS NULL OR e.blueprint_key = ?2)
+           AND (?3 IS NULL OR e.instance_id = ?3)
+         ORDER BY e.created_at DESC, e.run_id DESC
+         LIMIT ?4",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![tenant_id, blueprint_key, instance_id, clamped],
+            map_execution_status_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub fn prepare_execution(
@@ -812,34 +1438,16 @@ pub fn get_execution(db: &Connection, run_id: &str) -> Result<ExecutionStatusVie
     }
     db.query_row(
         "SELECT e.run_id, e.instance_id, i.container_name, e.tenant_id, e.workspace_id,
-                e.workspace_epoch, e.state, e.outcome, e.deadline,
+                e.workspace_epoch, i.revision_id, i.assigned_cidr, e.blueprint_key,
+                e.state, e.outcome, e.deadline,
                 e.token_delivered_at IS NOT NULL, e.token_removed_at IS NOT NULL,
-                e.turn_status, e.output, e.error, e.created_at, e.started_at, e.ended_at
+                e.turn_status, e.turn_goal, e.turn_model, e.output, e.error,
+                e.created_at, e.started_at, e.ended_at
          FROM executions e
          JOIN instances i ON i.instance_id = e.instance_id
          WHERE e.run_id = ?1",
         [run_id],
-        |r| {
-            Ok(ExecutionStatusView {
-                run_id: r.get(0)?,
-                instance_id: r.get(1)?,
-                container_name: r.get(2)?,
-                tenant_id: r.get(3)?,
-                workspace_id: r.get(4)?,
-                workspace_epoch: r.get(5)?,
-                state: r.get(6)?,
-                outcome: r.get(7)?,
-                deadline: r.get(8)?,
-                token_delivered: r.get(9)?,
-                token_removed: r.get(10)?,
-                turn_status: r.get(11)?,
-                output: r.get(12)?,
-                error: r.get(13)?,
-                created_at: r.get(14)?,
-                started_at: r.get(15)?,
-                ended_at: r.get(16)?,
-            })
-        },
+        map_execution_status_row,
     )
     .optional()?
     .ok_or(Failure::NotFound)

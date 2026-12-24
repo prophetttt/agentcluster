@@ -11,13 +11,15 @@ use crate::{
     resources::{self, Limits, Quota, TenantResourcesView},
     run_token::{GATEWAY_AUDIENCE, NodeSigner, RunClaims},
     scheduler::{
-        self, CreateExecutionInput, ExecutionLeaseView, ExecutionStatusView, NodeStats,
-        RevisionView, UpsertWorkspaceInput, WorkspaceView,
+        self, CreateExecutionInput, ExecutionLeaseView, ExecutionListView, ExecutionStatusView,
+        NodeStats, PersonalBlueprintListView, PersonalBlueprintView, PutPersonalBlueprintInput,
+        RevisionDetailView, RevisionListView, RevisionView, UpsertWorkspaceInput,
+        WorkspaceListView, WorkspaceView,
     },
 };
 use axum::{
     Json, Router,
-    extract::{Path as RoutePath, State},
+    extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode, header},
     routing::{get, post, put},
 };
@@ -98,6 +100,28 @@ pub struct TurnInput {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListQuery {
+    pub tenant_id: Option<String>,
+    pub include_deleted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalBlueprintListQuery {
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionListQuery {
+    pub tenant_id: Option<String>,
+    pub blueprint_key: Option<String>,
+    pub instance_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
 pub fn router_with_options(
     db_path: &Path,
     token: String,
@@ -172,6 +196,7 @@ pub fn router_with_driver(
         .route("/internal/v1/jwks.json", get(jwks))
         .route("/internal/v1/node", get(get_node))
         .route("/internal/v1/node/drain", put(set_drain))
+        .route("/internal/v1/workspaces", get(list_workspaces))
         .route(
             "/internal/v1/workspaces/{workspace_id}",
             get(get_workspace)
@@ -190,10 +215,27 @@ pub fn router_with_driver(
             "/internal/v1/tenants/{tenant_id}/instances/{instance_id}/resources",
             put(resize_instance),
         )
+        .route("/internal/v1/revisions", get(list_revisions))
         .route("/internal/v1/revisions/preview", post(preview_revision))
-        .route("/internal/v1/revisions/{revision_id}", put(put_revision))
+        .route(
+            "/internal/v1/revisions/{revision_id}",
+            get(get_revision).put(put_revision).delete(delete_revision),
+        )
+        .route(
+            "/internal/v1/personal-blueprints",
+            get(list_personal_blueprints),
+        )
+        .route(
+            "/internal/v1/personal-blueprints/{blueprint_id}",
+            get(get_personal_blueprint)
+                .put(put_personal_blueprint)
+                .delete(delete_personal_blueprint),
+        )
         .route("/internal/v1/instances/retire", post(retire_instances))
-        .route("/internal/v1/executions", post(create_execution))
+        .route(
+            "/internal/v1/executions",
+            get(list_executions).post(create_execution),
+        )
         .route(
             "/internal/v1/executions/{run_id}",
             get(get_execution).delete(cancel_execution),
@@ -328,6 +370,22 @@ async fn set_drain(
         draining: input.draining,
         stats,
     }))
+}
+
+async fn list_workspaces(
+    State(state): State<Arc<NodeApp>>,
+    Query(query): Query<WorkspaceListQuery>,
+    headers: HeaderMap,
+) -> Result<Json<WorkspaceListView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let workspaces = scheduler::list_workspaces(
+        &db,
+        query.tenant_id.as_deref().filter(|s| !s.trim().is_empty()),
+        query.include_deleted.unwrap_or(false),
+    )
+    .map_err(Problem::from_failure)?;
+    Ok(Json(WorkspaceListView { workspaces }))
 }
 
 async fn get_workspace(
@@ -475,6 +533,37 @@ async fn resize_instance(
     }
 }
 
+fn map_detailed_failure((err, detail): (crate::problem::Failure, Option<String>)) -> Problem {
+    match (err, detail) {
+        (crate::problem::Failure::Invalid, Some(msg)) => Problem::validation(msg),
+        (crate::problem::Failure::NotFound, Some(msg)) => Problem::not_found(msg),
+        (crate::problem::Failure::Conflict, Some(msg)) => Problem::conflict(msg),
+        (other, _) => Problem::from_failure(other),
+    }
+}
+
+async fn list_revisions(
+    State(state): State<Arc<NodeApp>>,
+    headers: HeaderMap,
+) -> Result<Json<RevisionListView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let revisions = scheduler::list_revisions(&db).map_err(Problem::from_failure)?;
+    Ok(Json(RevisionListView { revisions }))
+}
+
+async fn get_revision(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(revision_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<RevisionDetailView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    scheduler::get_revision(&db, &revision_id)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
 async fn preview_revision(
     State(state): State<Arc<NodeApp>>,
     headers: HeaderMap,
@@ -491,10 +580,97 @@ async fn put_revision(
     Json(input): Json<PutRevisionInput>,
 ) -> Result<Json<RevisionView>, Problem> {
     authorize(&headers, &state)?;
+    input.package.preview().map_err(Problem::validation)?;
     let mut db = lock_db(&state)?;
     scheduler::put_revision(&mut db, &revision_id, &input.package)
         .map(Json)
         .map_err(Problem::from_failure)
+}
+
+async fn delete_revision(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(revision_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    scheduler::delete_revision(&mut db, &revision_id).map_err(map_detailed_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_personal_blueprints(
+    State(state): State<Arc<NodeApp>>,
+    Query(query): Query<PersonalBlueprintListQuery>,
+    headers: HeaderMap,
+) -> Result<Json<PersonalBlueprintListView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let blueprints = scheduler::list_personal_blueprints(
+        &db,
+        query.tenant_id.as_deref().filter(|s| !s.trim().is_empty()),
+    )
+    .map_err(Problem::from_failure)?;
+    Ok(Json(PersonalBlueprintListView { blueprints }))
+}
+
+async fn get_personal_blueprint(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(blueprint_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<PersonalBlueprintView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    scheduler::get_personal_blueprint(&db, &blueprint_id)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
+async fn put_personal_blueprint(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(blueprint_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(input): Json<PutPersonalBlueprintInput>,
+) -> Result<Json<PersonalBlueprintView>, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    scheduler::upsert_personal_blueprint(&mut db, &blueprint_id, input)
+        .map(Json)
+        .map_err(map_detailed_failure)
+}
+
+async fn delete_personal_blueprint(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(blueprint_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    scheduler::delete_personal_blueprint(&mut db, &blueprint_id).map_err(Problem::from_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_executions(
+    State(state): State<Arc<NodeApp>>,
+    Query(query): Query<ExecutionListQuery>,
+    headers: HeaderMap,
+) -> Result<Json<ExecutionListView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let executions = scheduler::list_executions(
+        &db,
+        query.tenant_id.as_deref().filter(|s| !s.trim().is_empty()),
+        query
+            .blueprint_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        query
+            .instance_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        query.limit.unwrap_or(50),
+    )
+    .map_err(Problem::from_failure)?;
+    Ok(Json(ExecutionListView { executions }))
 }
 
 async fn retire_instances(

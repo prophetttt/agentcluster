@@ -2,10 +2,16 @@
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::path::Path;
 
-const SCRIPTS: &[(&str, &str)] = &[(
-    "0001_node_runtime",
-    include_str!("../migrations/0001_node_runtime.sql"),
-)];
+const SCRIPTS: &[(&str, &str)] = &[
+    (
+        "0001_node_runtime",
+        include_str!("../migrations/0001_node_runtime.sql"),
+    ),
+    (
+        "0002_debug_blueprints",
+        include_str!("../migrations/0002_debug_blueprints.sql"),
+    ),
+];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

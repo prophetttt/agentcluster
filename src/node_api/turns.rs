@@ -83,9 +83,10 @@ pub(super) async fn submit(
 
         tx.execute(
             "UPDATE executions
-             SET state = 'executing', turn_status = 'running', started_at = unixepoch()
-             WHERE run_id = ?1 AND state = 'leased'",
-            [&run_id],
+             SET state = 'executing', turn_status = 'running', turn_goal = ?1, turn_model = ?2,
+                 started_at = unixepoch()
+             WHERE run_id = ?3 AND state = 'leased'",
+            params![&input.goal, &model, &run_id],
         )
         .map_err(|_| Problem::internal())?;
         tx.commit().map_err(|_| Problem::internal())?;
