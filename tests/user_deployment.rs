@@ -47,24 +47,55 @@ async fn per_user_settings_over_http() {
     let id = created.json::<Value>().await.unwrap()["id"]
         .as_i64()
         .unwrap();
-    let url = |user: &str| format!("{base}/users/{user}/agents/{id}/settings");
-    assert_eq!(client.get(url("alice")).send().await.unwrap().status(), 401);
-    let get = |user: &str| client.get(url(user)).bearer_auth("test").send();
-    let initial = get("alice").await.unwrap().json::<Value>().await.unwrap();
+    let install = async |user: &str| {
+        let resp = client
+            .post(format!("{base}/users/{user}/agents"))
+            .bearer_auth("test")
+            .json(&json!({"blueprintId": id, "displayName": "test-agent"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        resp.json::<Value>().await.unwrap()["userAgentId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let alice_agent = install("alice").await;
+    let bob_agent = install("bob").await;
+    let url = |user: &str, agent_id: &str| format!("{base}/users/{user}/agents/{agent_id}/settings");
+    assert_eq!(
+        client
+            .get(url("alice", &alice_agent))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let get = |user: &str, agent_id: &str| client.get(url(user, agent_id)).bearer_auth("test").send();
+    let initial_resp = get("alice", &alice_agent).await.unwrap();
+    assert_eq!(initial_resp.status(), 200);
+    let initial = initial_resp.json::<Value>().await.unwrap();
     assert_eq!(
         initial["defaults"]["network"]["ports"][0]["container"],
         8080
     );
     let put = |port: u16| {
-        client.put(url("alice")).bearer_auth("test").json(&json!({
+        client.put(url("alice", &alice_agent)).bearer_auth("test").json(&json!({
         "blueprintRevision":initial["blueprintRevision"],"configRevision":0,"overrides":{"ports":{"web":port}}
     })).send()
     };
     assert_eq!(put(0).await.unwrap().status(), 422);
     assert_eq!(put(8081).await.unwrap().status(), 200);
     assert_eq!(put(8082).await.unwrap().status(), 409);
-    for (user, port) in [("alice", 8081), ("bob", 8080)] {
-        let current = get(user).await.unwrap().json::<Value>().await.unwrap();
+    for (user, agent_id, port) in [
+        ("alice", alice_agent.as_str(), 8081),
+        ("bob", bob_agent.as_str(), 8080),
+    ] {
+        let resp = get(user, agent_id).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let current = resp.json::<Value>().await.unwrap();
         assert_eq!(
             current["effective"]["network"]["ports"][0]["container"],
             port
