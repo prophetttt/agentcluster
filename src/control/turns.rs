@@ -310,6 +310,7 @@ mod tests {
             db: Mutex::new(db),
             db_path: path.clone(),
             token: "test".into(),
+            no_auth_user_id: None,
         });
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer test".parse().unwrap());

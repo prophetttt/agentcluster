@@ -62,7 +62,18 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn authenticate(headers: &HeaderMap, state: &Control) -> Result<Principal, Problem> {
-    let token = bearer_token(headers).ok_or_else(|| Problem::unauthenticated("缺少 Bearer 令牌"))?;
+    let Some(token) = bearer_token(headers) else {
+        if let Some(user_id) = &state.no_auth_user_id {
+            return Ok(Principal::User {
+                user_id: user_id.clone(),
+                acted_by: None,
+                scopes: Vec::new(),
+                roles: vec!["admin".to_owned()],
+                auth_time: Some(ids::now_secs()),
+            });
+        }
+        return Err(Problem::unauthenticated("缺少 Bearer 令牌"));
+    };
     if bootstrap_enabled() && constant_eq(token.as_bytes(), state.token.as_bytes()) {
         return Ok(Principal::Bootstrap);
     }

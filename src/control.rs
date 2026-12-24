@@ -29,6 +29,7 @@ struct Control {
     db: Mutex<Connection>,
     db_path: PathBuf,
     token: String,
+    no_auth_user_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -43,21 +44,43 @@ struct NewProject {
 }
 
 pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::Error>> {
-    if token.is_empty() {
+    let no_auth = matches!(
+        std::env::var("AGENTCLUSTER_NO_AUTH").ok().as_deref(),
+        Some("true" | "1")
+    );
+    router_with_options(path, token, no_auth)
+}
+
+pub fn router_with_options(
+    path: &Path,
+    token: String,
+    no_auth: bool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    if !no_auth && token.is_empty() {
         return Err("AGENTCLUSTER_ADMIN_TOKEN must not be empty".into());
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     agentcluster::migrations::open(path)?;
-    let db = Connection::open(path)?;
+    let mut db = Connection::open(path)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")?;
+    let no_auth_user_id = if no_auth {
+        let user_id = ensure_default_admin_user(&mut db)?;
+        eprintln!(
+            "WARNING: running in NO-AUTH debug mode; unauthenticated requests act as default admin user ({user_id})"
+        );
+        Some(user_id)
+    } else {
+        None
+    };
     let state = Arc::new(Control {
         cleanup: Default::default(),
         runtime: Arc::new(instance_runtime::LocalNixos),
         db: Mutex::new(db),
         db_path: path.to_path_buf(),
         token,
+        no_auth_user_id,
     });
     let stale = {
         let db = state
@@ -386,7 +409,41 @@ async fn revoke_credential(
     }
 }
 
+fn ensure_default_admin_user(db: &mut Connection) -> Result<String, Box<dyn std::error::Error>> {
+    use agentcluster::account::{self, CreateUserInput, Principal};
+    use rusqlite::OptionalExtension;
+
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT id FROM users WHERE handle = 'admin' AND status <> 'deleted'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let user_id = if let Some(id) = existing {
+        id
+    } else {
+        let created = account::create_user(
+            db,
+            &Principal::Bootstrap,
+            &CreateUserInput {
+                handle: "admin".to_owned(),
+                display_name: "Default Admin".to_owned(),
+                email: None,
+            },
+        )
+        .map_err(|p| format!("failed to create default admin user: {}", p.detail))?;
+        created.user_id
+    };
+    let _ = account::set_roles(db, &Principal::Bootstrap, &user_id, &["admin".to_owned()])
+        .map_err(|p| format!("failed to assign admin role to default user: {}", p.detail))?;
+    Ok(user_id)
+}
+
 fn authorized(headers: &HeaderMap, state: &Control, writing: bool) -> Result<(), StatusCode> {
+    if state.no_auth_user_id.is_some() {
+        return Ok(());
+    }
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1024,6 +1081,7 @@ mod tests {
             db: Mutex::new(Connection::open(&path).unwrap()),
             db_path: path.clone(),
             token: "secret".into(),
+            no_auth_user_id: None,
         });
         assert_eq!(
             create(
@@ -1080,6 +1138,7 @@ mod tests {
             db: Mutex::new(Connection::open(&path).unwrap()),
             db_path: path.clone(),
             token: "secret".into(),
+            no_auth_user_id: None,
         });
         let mut other = headers.clone();
         other.insert("x-agentcluster-user", HeaderValue::from_static("bob"));
@@ -1121,6 +1180,7 @@ mod tests {
             db: Mutex::new(db),
             db_path: path.clone(),
             token: "secret".into(),
+            no_auth_user_id: None,
         });
         let mut headers = HeaderMap::new();
         headers.insert(

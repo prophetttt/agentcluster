@@ -119,6 +119,7 @@ mod tests {
             db: Mutex::new(rusqlite::Connection::open(&path).unwrap()),
             db_path: path.clone(),
             token: "test".into(),
+            no_auth_user_id: None,
         });
         let q = Quota {
             max_instances: 2,

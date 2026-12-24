@@ -49,20 +49,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut host = "0.0.0.0".to_owned();
     let mut port = 8080u16;
+    let mut no_auth = matches!(
+        env::var("AGENTCLUSTER_NO_AUTH").ok().as_deref(),
+        Some("true" | "1")
+    );
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--host" => host = args.next().ok_or("missing host")?,
             "--port" => port = args.next().ok_or("missing port")?.parse()?,
+            "--no-auth" => no_auth = true,
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
-    let token = env::var("AGENTCLUSTER_ADMIN_TOKEN")
-        .map_err(|_| "control mode requires AGENTCLUSTER_ADMIN_TOKEN")?;
+    let token = match env::var("AGENTCLUSTER_ADMIN_TOKEN") {
+        Ok(t) => t,
+        Err(_) if no_auth => String::new(),
+        Err(_) => return Err("control mode requires AGENTCLUSTER_ADMIN_TOKEN (or --no-auth for debug)".into()),
+    };
     let _owner = agentcluster::ownership::acquire(
         std::path::Path::new(&api_config::database_path()),
         agentcluster::ownership::Service::Control,
     )?;
-    let app = control::router(std::path::Path::new(&api_config::database_path()), token)?;
+    let app = control::router_with_options(
+        std::path::Path::new(&api_config::database_path()),
+        token,
+        no_auth,
+    )?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("agentcluster listening on {}", listener.local_addr()?);
     axum::serve(listener, app)
