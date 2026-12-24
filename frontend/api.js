@@ -470,9 +470,19 @@
       return bp;
     }
 
-    deleteBlueprint(blueprintKey) {
-      this.state.blueprints = this.state.blueprints.filter(b => b.blueprintKey !== blueprintKey);
-      this.audit('blueprint.delete', 'blueprint', blueprintKey);
+    async deleteBlueprint(blueprint) {
+      const key = typeof blueprint === 'string' ? blueprint : blueprint.blueprintKey;
+      const id = typeof blueprint === 'object' && blueprint !== null ? blueprint.id : null;
+      if (this.isLive()) {
+        if (id == null) {
+          throw new Error(`缺少蓝图 id，无法从后端删除 ${key}`);
+        }
+        await this.fetchJson(`/api/v1/agent-blueprints/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        });
+      }
+      this.state.blueprints = this.state.blueprints.filter(b => b.blueprintKey !== key);
+      this.audit('blueprint.delete', 'blueprint', key);
       this.persist();
     }
 

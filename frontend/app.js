@@ -608,9 +608,13 @@
       item.querySelector('[data-act="customize"]').onclick = () => openCustomizeDrawer(bp);
       item.querySelector('[data-act="delete"]').onclick = async () => {
         if (!confirm(`确定移除 Agent「${bp.name}」？`)) return;
-        client.deleteBlueprint(bp.blueprintKey);
-        toast(`已移除 ${bp.name}`);
-        await refreshAll();
+        try {
+          await client.deleteBlueprint(bp);
+          toast(`已移除 ${bp.name}`, 'success');
+          await refreshAll();
+        } catch (err) {
+          toast(`删除失败：${err.message}`, 'error');
+        }
       };
       list.append(item);
     }
