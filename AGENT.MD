@@ -23,7 +23,10 @@
 
 ## 安全与约束
 
-- 上游供应商 API 凭证永不进入本节点、SQLite 或 Nix store；节点 HTTP 响应永不返回原始 Run JWT。
+- 平台 LLM Gateway 的上游供应商 API 凭证永不进入本节点、SQLite 或 Nix store。
+- `runtime` 模式的用户自带 LLM API 凭证仅存于本机 SQLite `llm_credentials` 表（按租户隔离），永不进入 `agent.nix` 或 Nix store。
+- 节点 HTTP 响应永不返回原始 Run JWT 或明文 `apiKey`（凭证接口仅返回脱敏 `apiKeyHint`）。
+- 三种 LLM 模式（`gateway`、`runtime`、`builtin`）的设计思想与攻击面边界见 [ADR 0013](docs/adr/0013-llm-modes-and-security-boundaries.md)。
 - `AGENTCLUSTER_NODE_KEY_FILE` 保存 Ed25519 PKCS#8 私钥（`0600`），`/internal/v1/jwks.json` 只暴露公钥。
 - 停机维护前调用 `PUT /internal/v1/node/drain` 设为 `draining: true`，拒绝接新执行并等本地 `activeExecutions` 归零。
 

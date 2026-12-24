@@ -9,12 +9,12 @@ Declarative NixOS container runtime and workspace node agent for multi-host AI A
 - **Workspace 托管**：维护 `local_workspaces`（`workspace_id`、`storage_key` 与单调递增的 `epoch` fencing token），按租户锁节点，拒绝过期 `epoch` 请求。
 - **NixOS 容器池运行时**：缓存并构建 `agent.nix` 角色包，使用 `nixos-container`、`machinectl` 与 `systemd` 按需创建、复用、限额调整和回收容器。
 - **租户共享网络与端口互斥**：同一租户在本机共享一个 `/32` 私网 IPv4、一对 veth 与 Linux netns，并在 SQLite 事务中预留监听端口避免冲突。
-- **Ed25519 Run JWT 与 JWKS**：节点维护一对 Ed25519 密钥，向容器投递 `/run/agentcluster/runs/<runId>.token`（`0600 agent:agent`），同时通过 `GET /internal/v1/jwks.json` 向远端 LLM 流式网关暴露公钥用于本地验签。
+- **三种 LLM 接入模式**：支持 `gateway`（平台网关 + Ed25519 Run JWT 与 JWKS 验签）、`runtime`（租户自带 API + API Key，按执行注入容器环境变量）和 `builtin`（角色包与引擎内置账号，如 Codex 自带 GPT/AGY 登录态）。设计取舍与安全边界见 [ADR 0013](docs/adr/0013-llm-modes-and-security-boundaries.md)。
 - **Codex 单回合执行**：通过 systemd 模板 `codex-agent@<runId>.service` 与 Unix Socket 驱动容器内执行单轮任务。
 
 ## 数据库（仅本机 SQLite）
 
-本节点只依赖 `rusqlite` 管理一个独立的本地 SQLite 文件（默认 `./agentcluster.sqlite3`），重启即可在本地自治对账，不连接任何远端数据库。核心 schema 位于 [migrations/0001_node_runtime.sql](migrations/0001_node_runtime.sql)，包含单例 `node_meta`（持久化 `draining` 开关）以及 6 张 `STRICT` 表：
+本节点只依赖 `rusqlite` 管理一个独立的本地 SQLite 文件（默认 `./agentcluster.sqlite3`），重启即可在本地自治对账，不连接任何远端数据库。迁移脚本位于 `migrations/`（`0001_node_runtime.sql`、`0002_debug_blueprints.sql`、`0003_llm_credentials.sql`），包含单例 `node_meta`（持久化 `draining` 开关）以及 8 张 `STRICT` 表：
 
 1. `local_workspaces`：本地工作区目录映射、`epoch` 防脑裂代次和磁盘配额。
 2. `local_tenant_networks`：本机网桥上的租户 `/32` IPv4 分配及租户级 cgroup 配额。
@@ -22,6 +22,8 @@ Declarative NixOS container runtime and workspace node agent for multi-host AI A
 4. `instances`：本机容器状态与 cgroup 资源限额（`cpu_percent`、`memory_bytes`、`tasks_max`、`changing`）。
 5. `instance_ports`：同租户共享 netns 内的 `(tenant_id, protocol, port)` 监听预留，实例进入 `stopped` / `failed` 时由触发器自动释放。
 6. `executions`：本地 Run 租约、token 文件投递/清理状态及 Codex 回合结果；部分唯一索引锁死单容器单并发。
+7. `personal_blueprints`：按租户保存的未实例化个人蓝图配置（固定 `revision_id` 与覆盖后的 `runtime_settings`）。
+8. `llm_credentials`：按租户保存的 `runtime` 模式 LLM API 地址与密钥（不进入 `agent.nix` 或 `/nix/store`）。
 
 ## 快速开始
 
@@ -69,8 +71,10 @@ cargo run --locked -- openapi > docs/api/openapi.json
 | `PUT /internal/v1/tenants/{tenantId}/instances/{instanceId}/resources` | 在线调整运行中容器的 CPU、内存、TasksMax 上限 |
 | `POST /internal/v1/revisions/preview` | 静态解析并预览 `agent.nix` 角色包声明 |
 | `PUT /internal/v1/revisions/{revisionId}` | 预缓存不可变角色包 |
+| `GET/PUT/DELETE /internal/v1/personal-blueprints`、`/{blueprintId}` | 管理租户级未实例化个人蓝图配置 |
+| `GET/PUT/DELETE /internal/v1/llm-credentials`、`/{credentialId}` | 管理租户级 `runtime` 模式 LLM API 凭证（响应仅含 `apiKeyHint`） |
 | `POST /internal/v1/instances/retire` | 立即销毁匹配的空闲容器并释放端口 |
-| `POST /internal/v1/executions` | 预留或复用容器、签发并投递 Ed25519 Run JWT（响应不含原始 JWT） |
+| `POST /internal/v1/executions` | 预留或复用容器；仅在 `gateway` 模式下签发并投递 Ed25519 Run JWT（响应不含原始 JWT） |
 | `GET/DELETE /internal/v1/executions/{runId}` | 查询执行状态或取消执行/停止回合 |
 | `POST /internal/v1/executions/{runId}/turn` | 触发容器内 `codex-agent@<runId>.service` 单回合执行 |
 

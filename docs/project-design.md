@@ -58,6 +58,8 @@ flowchart TD
 
 模型绑定独立于角色包版本，通过本项目独立 Rust 网关修改。从下一次模型请求开始使用新绑定，已在输出的请求继续完成。实际模型按每次调用记录；执行程序不能支持目标模型的协议、工具或上下文时，拒绝切换，不静默裁剪历史或转换工具状态。
 
+节点运行时按用户自定义程度提供三种 LLM 接入模式：`gateway`（平台托管，经由 LLM Gateway 并使用短期 Run JWT）、`runtime`（用户自带 OpenAI 兼容 API 与 Key，按租户存 SQLite 并在容器启动时注入环境变量）、`builtin`（引擎自带账号或角色包内置链路，例如 Codex 登录用户自己的 GPT/AGY 账号）。`runtime` 与 `builtin` 会绕过网关并带来 SSRF、长期凭证暴露与账号会话泄露等攻击面，详细取舍与防护边界见 [ADR 0013](adr/0013-llm-modes-and-security-boundaries.md)。
+
 使用者定义角色包及最重要的 LLM stream loop，维护定制 Codex fork，pi agent 不再作为当前选型分支。后续适配检查至少覆盖任务提交、事件回传、结果读取、停止、会话恢复能力报告、MCP 配置和模型绑定更新。不能仅凭 HTTP 可用就声明支持热切换、可靠恢复或工具执行。
 
 ## 资产声明与使用关系
