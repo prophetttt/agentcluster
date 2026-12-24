@@ -7,13 +7,25 @@ pub struct PersonalSpace {
 
 pub fn personal(tx: &Transaction<'_>, user: &str) -> rusqlite::Result<PersonalSpace> {
     tx.execute(
-        "INSERT INTO tenants(owner_user_id) VALUES (?) ON CONFLICT DO NOTHING",
+        "INSERT INTO tenants(owner_user_id, display_name, created_at) VALUES (?1, ?1, unixepoch()) ON CONFLICT DO NOTHING",
         [user],
     )?;
     let tenant_id: String = tx.query_row(
         "SELECT id FROM tenants WHERE owner_user_id=?",
         [user],
         |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO users(id, tenant_id, handle, display_name, status, created_at, updated_at)
+         VALUES (?1, ?2, ?1, ?1, 'active', unixepoch(), unixepoch())
+         ON CONFLICT(id) DO NOTHING",
+        params![user, tenant_id],
+    )?;
+    tx.execute(
+        "INSERT INTO tenant_members(tenant_id, user_id, role, created_at)
+         VALUES (?1, ?2, 'owner', unixepoch())
+         ON CONFLICT DO NOTHING",
+        params![tenant_id, user],
     )?;
     tx.execute(
         "INSERT INTO workspaces(tenant_id) VALUES (?) ON CONFLICT DO NOTHING",

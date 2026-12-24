@@ -105,11 +105,13 @@ AGENTCLUSTER_ADMIN_TOKEN=your-token cargo run -- control --host 127.0.0.1 --port
 
 在 /agent-import 保存绑定了 Source 的定义。当前默认按用户分配，每个定义最多 20 个实例，每实例最多一个未结束 Run，忙时在配额内扩容，旧版正数并发配置统一按 1 执行，空闲 600 秒回收。也可按任务分配。跨用户共享实例已禁用。回收每 15 秒检查一次，分配前也检查。关闭回收将长期占用名额。
 
-可信调度方从已认证用户会话取得 userId，以管理员 Bearer 令牌向控制面 POST `/api/v1/runs`。不要把管理员凭证交给终端用户。请求示例可保存为 scope.json。
+可信调度方从已认证用户会话取得 userId，以管理员 Bearer 令牌向控制面 POST `/api/v1/runs`。不要把管理员凭证交给终端用户。Run 针对用户的安装（installation）而非蓝图：先用 `POST /api/v1/users/{user}/agents`（`{"blueprintId":1,"displayName":"dev"}`）安装，取响应中的 `userAgentId`。请求示例可保存为 scope.json，未知字段会被拒绝。
 
 ```json
-{"blueprintId":1,"userId":"alice","taskId":"task-1","ttlSeconds":900}
+{"userAgentId":"bp-agent-...","userId":"alice","taskId":"task-1","ttlSeconds":900,"projectId":null}
 ```
+
+> 接口正在按 [ADR 0010](docs/adr/0010-identity-and-user-model.md)、[ADR 0011](docs/adr/0011-task-model-and-async-dispatch.md)、[ADR 0012](docs/adr/0012-api-contract.md) 重构为 `/api/v1/me`、`/api/v1/admin` 两层，并改为异步任务派发，清单见 [API v1](docs/api-v1.md)。本节描述的是当前实现。
 
 有效期为 1 至 3600 秒。首次请求先构建并启动容器，成功后才返回 agentId、instanceId、containerName、runId、凭证 id 和 expiresAt；响应不含网关 token。控制面把一次性 token 交付到容器内 `/run/agentcluster/runs/<runId>.token`，数据库只保存哈希及交付状态。交付成功后凭证才可用于网关认证。构建、启动或交付失败返回 503，凭证不生效。重复活动任务、容量不足或未绑定可用 Source 返回 409。使用 DELETE `/api/v1/agent-credentials/{id}` 取消当前租约。执行中的 Run 需确认进程退出才释放名额，已开始的流可继续；过期或撤销的 token 文件由控制面定期清理。重试会获得新的 Run。用量接口支持 userId 筛选。
 
@@ -121,7 +123,7 @@ Codex 服务启动时读取容器内的凭证文件，以 `Authorization: Bearer
 
 ## 用户部署配置
 
-在 /agent-import 的「已导入 Agent」选择「用户部署」，输入用户 ID 并读取配置。可调整蓝图开放的端口、普通环境变量、模型来源、模型及空闲回收策略。此页面需要管理员权限。详见 [用户配置、API 和验收步骤](docs/adr/0009-user-deployment-settings.md)。
+通过 `/api/v1/users/{user}/agents/{installationId}/settings` 读取和修改配置（现有 /agent-import 页面仍按蓝图 ID 调用，已与后端不一致，将随前端重写）。可调整蓝图开放的端口、普通环境变量、模型来源、模型及空闲回收策略。此页面需要管理员权限。详见 [用户配置、API 和验收步骤](docs/adr/0009-user-deployment-settings.md)。
 
 **升级前先备份旧容器的 /workspace 并排空旧实例。** 迁移 0017 不自动搬迁旧文件。保存生效变更后，控制服务立即安排销毁该用户的空闲旧实例，已有 Run 结束后回收忙碌实例。重复保存相同配置不会触发重建。
 

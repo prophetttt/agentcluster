@@ -1,6 +1,8 @@
+mod api_v1;
 mod deployments;
 mod limits;
 mod networks;
+pub mod openapi;
 mod turns;
 use crate::blueprint::{Package, Preview, Settings};
 use crate::instance_runtime;
@@ -179,6 +181,7 @@ pub fn router(path: &Path, token: String) -> Result<Router, Box<dyn std::error::
             "/api/v1/agent-credentials/{id}",
             axum::routing::delete(revoke_credential),
         )
+        .merge(api_v1::router())
         .with_state(state))
 }
 

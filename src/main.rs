@@ -11,7 +11,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let command = args
         .next()
-        .ok_or("usage: agentcluster control|api-config|pack|assign-project [options]")?;
+        .ok_or("usage: agentcluster control|api-config|pack|assign-project|openapi [options]")?;
+    if command == "openapi" {
+        if args.next().is_some() {
+            return Err("usage: agentcluster openapi".into());
+        }
+        println!("{}", control::openapi::json());
+        return Ok(());
+    }
     if command == "assign-project" {
         let usage = "usage: agentcluster assign-project PROJECT_ID USER_ID";
         let id = args.next().ok_or(usage)?.parse::<i64>()?;

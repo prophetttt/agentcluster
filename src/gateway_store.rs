@@ -159,7 +159,7 @@ struct GeneratedId {
     id: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSummary {
     pub request_count: i64,

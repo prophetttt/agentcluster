@@ -77,6 +77,11 @@ const SCRIPTS: &[(&str, &str)] = &[
         "0018_installations",
         include_str!("../migrations/0018_installations.sql"),
     ),
+    (
+        "0019_accounts",
+        include_str!("../migrations/0019_accounts.sql"),
+    ),
+    ("0020_tasks", include_str!("../migrations/0020_tasks.sql")),
 ];
 
 pub fn open(path: &std::path::Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
@@ -194,7 +199,9 @@ fn workspace_bindings_survive_upgrade_and_isolate_tenants() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("
         PRAGMA foreign_keys=ON;
-        INSERT INTO tenants VALUES ('tb','bob');
+        INSERT INTO tenants(id, owner_user_id, display_name, created_at) VALUES ('tb','bob','bob',unixepoch());
+        INSERT INTO users(id, tenant_id, handle, display_name, status, created_at, updated_at) VALUES ('bob','tb','bob','bob','active',unixepoch(),unixepoch());
+        INSERT INTO tenant_members(tenant_id, user_id, role, created_at) VALUES ('tb','bob','owner',unixepoch());
         INSERT INTO workspaces VALUES ('wb','tb');
 
         INSERT INTO projects(id,name,workspace_id) VALUES (1,'site','wa'),(2,'site','wb'),(3,'legacy',NULL);

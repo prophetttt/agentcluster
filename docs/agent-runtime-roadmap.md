@@ -8,7 +8,7 @@
 |---|---|---|
 | 导入 | [pack](../src/blueprint/pack.rs) 收集文本，[preview](../src/blueprint/mod.rs) 静态解析、补默认值并校验 | 预览成功不保证 Nix 构建通过 |
 | 保存 | [控制面](../src/control.rs) 的 POST `/api/v1/agent-blueprints` 保存包、设置、Source 和资产需求 | 保存时不启动容器，也不授权资产 |
-| 申请 | POST `/api/v1/runs` 接收 blueprintId、userId、taskId、ttlSeconds。[scheduler](../src/scheduler.rs) 检查来源、重复任务和容量 | 可选 projectId 校验个人空间。事务内预留单实例单 Run，忙时扩容，达到上限返回 409，尚未排队 |
+| 申请 | POST `/api/v1/runs` 接收 userAgentId（安装 ID）、userId、taskId、ttlSeconds 和可选 projectId。[scheduler](../src/scheduler.rs) 检查来源、重复任务和容量 | 可选 projectId 校验个人空间。事务内预留单实例单 Run，忙时扩容，达到上限返回 409，尚未排队 |
 | 构建 | [宿主驱动](../src/instance_runtime.rs) 生成 flake，调用 nix build，[mkAgent](../nix/mk-agent.nix) 组合引擎、软件、Skill 和清单 | 缓存键包含包文件、生成的 flake 和实际构建配置。首次构建期间 HTTP 请求等待 |
 | 启动 | nixos-container 接入全局 AGENTCLUSTER_BRIDGE，设置 CPU、内存、PID 限制，检查 systemd 单元 | running 仅表示容器启动。提交 turn 后按需启动 Codex |
 | 凭证 | 每个 Run 的明文写入容器 /run/agentcluster/runs/&lt;runId&gt;.token，SQLite 只保存哈希、归属和交付状态 | 交付后才能认证。撤销和过期触发文件清理，不代表进程已经退出 |
@@ -28,6 +28,20 @@
 
 ## 分阶段实施与验收
 
+### P0.0 契约、身份与任务模型（前端开工前）
+
+后端为唯一事实来源，现有 `frontend/` 不作约束。设计见 [ADR 0010](adr/0010-identity-and-user-model.md)、[ADR 0011](adr/0011-task-model-and-async-dispatch.md)、[ADR 0012](adr/0012-api-contract.md) 与 [API v1 清单](api-v1.md)。
+
+- [ ] 接入 utoipa，生成 `docs/api/openapi.json`，CI 比对。统一 problem+json 错误、RFC 3339 时间、游标分页。
+- [ ] 账户迁移：users 扩展、user_identities、tenant_members、service_principals、audit_log、account_outbox。删除隐式建用户，废弃 `X-Agentcluster-User` 和缺省 `admin`。
+- [ ] 内部访问令牌校验与 `/me`、`/admin`、`/agent/v1` 分层；引导令牌仅映射 bootstrap 主体。
+- [ ] 任务迁移：tasks 扩展、task_dependencies、task_results、task_events，task_runs 增加 task_id、outcome、failure_code。
+- [ ] 异步派发循环替代同步 POST /runs，容量不足转排队，自动下发首个回合，结果写回校验代次。
+- [ ] 修正已知数据层问题：实例上限改按安装计数，宿主总容量单独配置；为 `llm_requests(instance_id) WHERE status IN ('admitted','queued','running')` 和 `task_runs(instance_id, ended_at)` 建索引；删除 Source 时检查安装覆盖与快照引用；对外改用 blueprintKey 等不复用的标识。
+- [ ] 更新 `tests/nixos_instance_smoke.sh` 与 `tests/nixos_codex_smoke.sh`（仍使用 blueprintId 请求 Run 和 settings，已与 0018 不一致）。
+
+**验收**　OpenAPI 文件由代码生成且 CI 无漂移。陌生用户 ID 请求返回 404 而不建租户。停用用户后 5 分钟内其令牌失效、未结束 Run 凭证被撤销。容量耗尽时提交任务返回 202 并排队，容量释放后自动派发。旧 Run 迟到结果返回 409 `stale_run`。注销用户后其容器、端口与 IP 被释放，宿主工作区目录被删除，重复执行清理任务结果不变，用量与审计记录仍可按 user_id 查询。
+
 ### P0.1 建立任务和实例约束
 
 - [x] 0011 迁移建立个人租户、默认空间、项目归属、用户 Agent、不可变蓝图版本、任务标识与执行代次。升级和旧项目分配见 [README](../README.md)。
@@ -41,7 +55,7 @@
 | tenant_ingress | 预览域名后缀、可选专属入口 IP，按租户管理 |
 | tenant_networks、instance_ports | 用户独占 IPv4，实例按用户、协议和端口预留监听地址 |
 | preview_routes | 活跃域名唯一，绑定已授权实例、项目及已声明端口 |
-| tasks | user_id、project_id、blueprint_id、goal、输入引用、状态、幂等键。按用户和幂等键去重 |
+| tasks | 见 [ADR 0011](adr/0011-task-model-and-async-dispatch.md)：tenant_id、project_id、installation_id、goal、完成条件、输入引用、状态、幂等键。按租户和幂等键去重 |
 | task_runs | task_id、instance_id、执行代次、状态、心跳、开始和结束时间、失败原因。每次重试新建 Run |
 | task_events | run_id、sequence、事件类型、内容。按 Run 和序号唯一，支持断线续读 |
 | task_artifacts | task_id、run_id、产物引用、版本、访问范围 |

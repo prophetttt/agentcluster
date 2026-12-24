@@ -11,7 +11,7 @@
 | agent_instances | 固定蓝图版本、用户配置版本、runtime_snapshot、source_snapshot、workspace_key 和用户 IP |
 | instance_ports | 按租户、协议和端口记录实际实例预留，包含创建中的实例 |
 
-同一用户目前只能为一个蓝图键保存一份配置，所有项目共用。若要多次安装同一个蓝图，需先引入安装 ID，调整 user_agents 唯一键、任务归属和 Run API。
+迁移 0018 已引入安装 ID：`user_agents.id` 即安装 ID，同一用户可多次安装同一蓝图，每个安装各自固定版本并保存一份配置，所有项目共用。安装变更记录在 installation_events。
 
 ## 声明与修改
 
@@ -30,10 +30,10 @@ environment = { APP_MODE = "development"; };
 
 静态解析和 Nix 构建都把 default 解析为 container。可编辑端口必须有唯一名称和独立环境变量名。程序需要主动读取 PORT。仅声明端口不会启动 Web 服务、修改应用源码或放行防火墙。空列表适用于仅使用 Unix Socket 的 Codex。
 
-GET 和 PUT 共用 `/api/v1/users/{user}/agents/{blueprintId}/settings`。最后的 ID 为数字蓝图 ID。用 GET 返回的两个版本号提交 PUT，overrides 整体替换，删除某个字段表示恢复继承，空对象重置全部。与默认值相等的值按继承处理。
+GET 和 PUT 共用 `/api/v1/users/{user}/agents/{installationId}/settings`。最后的 ID 为安装 ID（`POST /api/v1/users/{user}/agents` 返回的 `userAgentId`），不是数字蓝图 ID。按 [ADR 0012](0012-api-contract.md) 该路径将迁移到 `/api/v1/me/installations/{installationId}/settings`，语义不变。用 GET 返回的两个版本号提交 PUT，overrides 整体替换，删除某个字段表示恢复继承，空对象重置全部。与默认值相等的值按继承处理。
 
 ```sh
-url=http://127.0.0.1:8080/api/v1/users/alice/agents/1/settings
+url=http://127.0.0.1:8080/api/v1/users/alice/agents/$INSTALLATION_ID/settings
 auth="Authorization: Bearer $AGENTCLUSTER_ADMIN_TOKEN"
 current=$(curl -fsS -H "$auth" "$url")
 body=$(jq '{blueprintRevision,configRevision,overrides} | .overrides.ports.web=8080' <<<"$current")

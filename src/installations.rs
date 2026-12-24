@@ -12,7 +12,7 @@ pub struct Install {
     pub display_name: String,
     pub revision_id: Option<i64>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Upgrade {
     pub revision_id: i64,
