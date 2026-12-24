@@ -141,7 +141,7 @@ pub fn router_with_options(
             }
         }
     });
-    Ok(Router::new()
+    let app = Router::new()
         .route(
             "/api/v1/agent-blueprints/preview",
             axum::routing::post(preview_blueprint),
@@ -205,7 +205,43 @@ pub fn router_with_options(
             axum::routing::delete(revoke_credential),
         )
         .merge(api_v1::router())
-        .with_state(state))
+        .with_state(state);
+    if no_auth {
+        Ok(app.layer(axum::middleware::from_fn(cors_debug_middleware)))
+    } else {
+        Ok(app)
+    }
+}
+
+async fn cors_debug_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, Method};
+    let mut resp = if req.method() == Method::OPTIONS {
+        axum::response::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    } else {
+        next.run(req).await
+    };
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "authorization, content-type, idempotency-key, if-match, last-event-id",
+        ),
+    );
+    resp
 }
 
 use agentcluster::{credentials, scheduler};

@@ -992,9 +992,9 @@ async fn me_get_network(
     let cidr = network::assigned(&db, &user.user_id).map_err(|_| Problem::internal())?;
     let mut stmt = db
         .prepare(
-            "SELECT p.protocol, p.host_port FROM instance_ports p
+            "SELECT p.protocol, p.port FROM instance_ports p
              JOIN user_instances u ON u.instance_id = p.instance_id
-             WHERE u.user_id = ?1 ORDER BY p.protocol, p.host_port",
+             WHERE u.user_id = ?1 ORDER BY p.protocol, p.port",
         )
         .map_err(|_| Problem::internal())?;
     let reserved_ports = stmt
