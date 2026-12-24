@@ -800,11 +800,26 @@ async fn create_execution(
     let delivered =
         tokio::task::spawn_blocking(move || driver.deliver_run_token(&cname, &rid, &jwt, &cidr))
             .await;
-    if !matches!(delivered, Ok(Ok(()))) {
-        let db = lock_db(&state)?;
-        let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
-        state.cleanup.notify_one();
-        return Err(Problem::unavailable("向容器投递 Run JWT 凭证失败"));
+    match delivered {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            eprintln!(
+                "run token delivery failed for {} ({}): {err}",
+                prepared.run_id, prepared.container_name
+            );
+            let db = lock_db(&state)?;
+            let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+            state.cleanup.notify_one();
+            return Err(Problem::unavailable(format!(
+                "向容器投递 Run JWT 凭证失败：{err}"
+            )));
+        }
+        Err(_) => {
+            let db = lock_db(&state)?;
+            let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+            state.cleanup.notify_one();
+            return Err(Problem::unavailable("向容器投递 Run JWT 凭证任务异常中止"));
+        }
     }
 
     let activated = {

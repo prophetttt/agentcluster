@@ -409,20 +409,37 @@ impl RuntimeDriver for LocalNixos {
             return Err("invalid run JWT token".into());
         }
         let _ = self.remove_run_token(name, run_id);
-        guest_command(
-            name,
-            "install",
-            &[
-                "-d",
-                "-m",
-                "0711",
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "/run/agentcluster/runs",
-            ],
-        )?;
+        let mut last_err = None;
+        for attempt in 0..10 {
+            match guest_command(
+                name,
+                "install",
+                &[
+                    "-d",
+                    "-m",
+                    "0711",
+                    "-o",
+                    "root",
+                    "-g",
+                    "root",
+                    "/run/agentcluster/runs",
+                ],
+            ) {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
         // Keep the control DB on the host. Publish only this instance's
         // non-secret allocation, including after a guest /run reset.
         {
@@ -441,18 +458,23 @@ mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
             )?;
         }
         let staging = PathBuf::from("/run/agentcluster/credential-staging");
-        fs::create_dir_all(&staging)?;
+        fs::create_dir_all(&staging)
+            .map_err(|e| format!("create staging dir {}: {e}", staging.display()))?;
         #[cfg(unix)]
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("set permissions on staging dir {}: {e}", staging.display()))?;
         let host_path = staging.join(format!("{name}-{run_id}"));
         let _ = fs::remove_file(&host_path);
         let mut file = fs::OpenOptions::new();
         file.write(true).create_new(true);
         #[cfg(unix)]
         file.mode(0o600);
-        let mut file = file.open(&host_path)?;
+        let mut file = file
+            .open(&host_path)
+            .map_err(|e| format!("open staging token file {}: {e}", host_path.display()))?;
         let copied = (|| {
-            file.write_all(token.as_bytes())?;
+            file.write_all(token.as_bytes())
+                .map_err(|e| format!("write staging token file: {e}"))?;
             drop(file);
             command(
                 "machinectl",
