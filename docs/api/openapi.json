@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Agentcluster Control Plane API",
-    "description": "Control plane API v1 implementing ADR 0010 (identity), ADR 0011 (task model & async dispatch), and ADR 0012 (API contract).",
+    "title": "Agentcluster NixOS Node Agent API",
+    "description": "Internal HTTP contract executed on each NixOS runtime host for workspace binding, container pooling, Ed25519 Run JWT issuance, and Codex turn execution.",
     "contact": {
       "name": "prophetttt"
     },
@@ -10,31 +10,33 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "1.0.0"
+    "version": "0.2.0"
   },
   "paths": {
-    "/agent/v1/runs/{runId}/events": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "node"
+        ],
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "Node agent liveness"
+          }
+        }
+      }
+    },
+    "/internal/v1/executions": {
       "post": {
         "tags": [
-          "agent"
+          "executions"
         ],
-        "operationId": "agent_submit_event",
-        "parameters": [
-          {
-            "name": "runId",
-            "in": "path",
-            "description": "Run ID matching credential",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
+        "operationId": "create_execution",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RunEventInput"
+                "$ref": "#/components/schemas/CreateExecutionInput"
               }
             }
           },
@@ -42,139 +44,27 @@
         },
         "responses": {
           "201": {
-            "description": "Event appended",
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EventSeqResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Credential belongs to another Run",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "run_credential": []
-          }
-        ]
-      }
-    },
-    "/agent/v1/runs/{runId}/help-requests": {
-      "post": {
-        "tags": [
-          "agent"
-        ],
-        "operationId": "agent_submit_help",
-        "parameters": [
-          {
-            "name": "runId",
-            "in": "path",
-            "description": "Run ID matching credential",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/HelpRequestInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "description": "Help request recorded; task blocked",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EventSeqResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Credential belongs to another Run",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "run_credential": []
-          }
-        ]
-      }
-    },
-    "/agent/v1/runs/{runId}/result": {
-      "post": {
-        "tags": [
-          "agent"
-        ],
-        "operationId": "agent_submit_result",
-        "parameters": [
-          {
-            "name": "runId",
-            "in": "path",
-            "description": "Run ID matching credential",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SubmitResultInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Result accepted",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskResultView"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Credential belongs to another Run",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ExecutionLeaseView"
                 }
               }
             }
           },
           "409": {
-            "description": "Stale Run generation or already submitted",
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -186,129 +76,21 @@
         },
         "security": [
           {
-            "run_credential": []
+            "node_bearer": []
           }
         ]
       }
     },
-    "/api/v1/admin/audit-log": {
+    "/internal/v1/executions/{runId}": {
       "get": {
         "tags": [
-          "admin"
+          "executions"
         ],
-        "operationId": "admin_audit_log",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "description": "Max entries (default 50, max 200)",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Audit log entries",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/AuditLogEntry"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/runs": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_list_runs",
-        "parameters": [
-          {
-            "name": "userId",
-            "in": "query",
-            "description": "Filter by user ID",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "state",
-            "in": "query",
-            "description": "Filter by run state",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "installationId",
-            "in": "query",
-            "description": "Filter by installation ID",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "description": "Max rows (default 50, max 200)",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "List runs",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/RunView"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/runs/{runId}": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_get_run",
+        "operationId": "get_execution",
         "parameters": [
           {
             "name": "runId",
             "in": "path",
-            "description": "Run ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -317,11 +99,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Run detail including host container name",
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RunView"
+                  "$ref": "#/components/schemas/ExecutionStatusView"
                 }
               }
             }
@@ -329,187 +111,50 @@
         },
         "security": [
           {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/runs/{runId}/cancel": {
-      "post": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_cancel_run",
-        "parameters": [
-          {
-            "name": "runId",
-            "in": "path",
-            "description": "Run ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Run cancellation requested"
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/users": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_list_users",
-        "parameters": [
-          {
-            "name": "handle",
-            "in": "query",
-            "description": "Filter by exact handle",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "List users",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/UserView"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_create_user",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateUserInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "User created with personal tenant and workspace",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Handle already taken",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/users/{userId}": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_get_user",
-        "parameters": [
-          {
-            "name": "userId",
-            "in": "path",
-            "description": "User ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "User detail including purgeState",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
       },
       "delete": {
         "tags": [
-          "admin"
+          "executions"
         ],
-        "operationId": "admin_delete_user",
+        "operationId": "cancel_execution",
         "parameters": [
           {
-            "name": "userId",
+            "name": "runId",
             "in": "path",
-            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": ""
+          },
+          "204": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/executions/{runId}/turn": {
+      "post": {
+        "tags": [
+          "executions"
+        ],
+        "operationId": "submit_turn",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
             "required": true,
             "schema": {
               "type": "string"
@@ -520,7 +165,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ConfirmDeleteInput"
+                "$ref": "#/components/schemas/TurnInput"
               }
             }
           },
@@ -528,31 +173,39 @@
         },
         "responses": {
           "202": {
-            "description": "Deletion accepted; workspace purge scheduled",
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/instances/retire": {
+      "post": {
+        "tags": [
+          "instances"
+        ],
+        "operationId": "retire_instances",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetireInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UserView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Cannot delete last platform admin",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Confirmation handle mismatch",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/RetireResultView"
                 }
               }
             }
@@ -560,20 +213,136 @@
         },
         "security": [
           {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
-      },
-      "patch": {
+      }
+    },
+    "/internal/v1/jwks.json": {
+      "get": {
         "tags": [
-          "admin"
+          "node"
         ],
-        "operationId": "admin_patch_user",
+        "operationId": "jwks",
+        "responses": {
+          "200": {
+            "description": "Ed25519 JWKS for verifying Run JWTs at the LLM Gateway",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Jwks"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/internal/v1/node": {
+      "get": {
+        "tags": [
+          "node"
+        ],
+        "operationId": "get_node",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeStatusView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/node/drain": {
+      "put": {
+        "tags": [
+          "node"
+        ],
+        "operationId": "set_drain",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DrainInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeStatusView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/revisions/preview": {
+      "post": {
+        "tags": [
+          "revisions"
+        ],
+        "operationId": "preview_revision",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Package"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preview"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/revisions/{revisionId}": {
+      "put": {
+        "tags": [
+          "revisions"
+        ],
+        "operationId": "put_revision",
         "parameters": [
           {
-            "name": "userId",
+            "name": "revisionId",
             "in": "path",
-            "description": "User ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -584,7 +353,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PatchUserInput"
+                "$ref": "#/components/schemas/PutRevisionInput"
               }
             }
           },
@@ -592,11 +361,11 @@
         },
         "responses": {
           "200": {
-            "description": "User updated",
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UserView"
+                  "$ref": "#/components/schemas/RevisionView"
                 }
               }
             }
@@ -604,22 +373,67 @@
         },
         "security": [
           {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
       }
     },
-    "/api/v1/admin/users/{userId}/instances": {
+    "/internal/v1/tenants/{tenantId}/instances/{instanceId}/resources": {
+      "put": {
+        "tags": [
+          "tenants"
+        ],
+        "operationId": "resize_instance",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "instanceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Limits"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/tenants/{tenantId}/network": {
       "get": {
         "tags": [
-          "admin"
+          "tenants"
         ],
-        "operationId": "admin_list_user_instances",
+        "operationId": "get_network",
         "parameters": [
           {
-            "name": "userId",
+            "name": "tenantId",
             "in": "path",
-            "description": "User ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -628,14 +442,11 @@
         ],
         "responses": {
           "200": {
-            "description": "User instances",
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/UserInstanceView"
-                  }
+                  "$ref": "#/components/schemas/TenantNetworkView"
                 }
               }
             }
@@ -643,92 +454,19 @@
         },
         "security": [
           {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/users/{userId}/restore": {
-      "post": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_restore_user",
-        "parameters": [
-          {
-            "name": "userId",
-            "in": "path",
-            "description": "User ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "User restored",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/users/{userId}/roles": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_get_roles",
-        "parameters": [
-          {
-            "name": "userId",
-            "in": "path",
-            "description": "User ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Platform roles",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RolesPayload"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
       },
       "put": {
         "tags": [
-          "admin"
+          "tenants"
         ],
-        "operationId": "admin_put_roles",
+        "operationId": "put_network",
         "parameters": [
           {
-            "name": "userId",
+            "name": "tenantId",
             "in": "path",
-            "description": "User ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -739,7 +477,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RolesPayload"
+                "$ref": "#/components/schemas/SetNetworkInput"
               }
             }
           },
@@ -747,21 +485,11 @@
         },
         "responses": {
           "200": {
-            "description": "Platform roles updated",
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RolesPayload"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Cannot remove last platform admin",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/TenantNetworkView"
                 }
               }
             }
@@ -769,359 +497,19 @@
         },
         "security": [
           {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/users/{userId}/suspend": {
-      "post": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_suspend_user",
-        "parameters": [
-          {
-            "name": "userId",
-            "in": "path",
-            "description": "User ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "User suspended",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/admin/users/{userId}/tasks": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "admin_list_user_tasks",
-        "parameters": [
-          {
-            "name": "userId",
-            "in": "path",
-            "description": "User ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "User tasks",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Page_TaskView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "get_me",
-        "responses": {
-          "200": {
-            "description": "Current authenticated user",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MeView"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthenticated",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "User suspended or forbidden",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
       },
       "delete": {
         "tags": [
-          "me"
+          "tenants"
         ],
-        "operationId": "delete_me",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConfirmDeleteInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "description": "Account deletion accepted; workspace purge scheduled",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserView"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Reauthentication required",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Cannot delete last platform admin",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Confirmation handle mismatch",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/blueprints": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_list_blueprints",
-        "responses": {
-          "200": {
-            "description": "Read-only blueprint catalog (no nixSource)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/PublicBlueprintView"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/installations": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_list_installations",
-        "responses": {
-          "200": {
-            "description": "List active installations",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/InstallationView"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_create_installation",
+        "operationId": "delete_network",
         "parameters": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "description": "Optional idempotency key (max 128 chars)",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateInstallationInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Installation created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InstallationView"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed or idempotency key reused",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/installations/{installationId}": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_get_installation",
-        "parameters": [
-          {
-            "name": "installationId",
+            "name": "tenantId",
             "in": "path",
-            "description": "Installation ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Installation detail",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InstallationView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_delete_installation",
-        "parameters": [
-          {
-            "name": "installationId",
-            "in": "path",
-            "description": "Installation ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -1130,37 +518,26 @@
         ],
         "responses": {
           "204": {
-            "description": "Installation removed"
-          },
-          "409": {
-            "description": "Has unmounted instances",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
+            "description": ""
           }
         },
         "security": [
           {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
       }
     },
-    "/api/v1/me/installations/{installationId}/settings": {
+    "/internal/v1/tenants/{tenantId}/resources": {
       "get": {
         "tags": [
-          "me"
+          "tenants"
         ],
-        "operationId": "me_get_settings",
+        "operationId": "get_resources",
         "parameters": [
           {
-            "name": "installationId",
+            "name": "tenantId",
             "in": "path",
-            "description": "Installation ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -1169,11 +546,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Effective deployment settings",
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Deployment"
+                  "$ref": "#/components/schemas/TenantResourcesView"
                 }
               }
             }
@@ -1181,20 +558,19 @@
         },
         "security": [
           {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
       },
       "put": {
         "tags": [
-          "me"
+          "tenants"
         ],
-        "operationId": "me_put_settings",
+        "operationId": "put_quota",
         "parameters": [
           {
-            "name": "installationId",
+            "name": "tenantId",
             "in": "path",
-            "description": "Installation ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -1205,7 +581,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Edit"
+                "$ref": "#/components/schemas/Quota"
               }
             }
           },
@@ -1213,17 +589,52 @@
         },
         "responses": {
           "200": {
-            "description": "Updated deployment settings",
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Deployment"
+                  "$ref": "#/components/schemas/TenantResourcesView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/workspaces/{workspaceId}": {
+      "get": {
+        "tags": [
+          "workspaces"
+        ],
+        "operationId": "get_workspace",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceView"
                 }
               }
             }
           },
-          "409": {
-            "description": "Stale revision",
+          "404": {
+            "description": "",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1235,22 +646,19 @@
         },
         "security": [
           {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
-      }
-    },
-    "/api/v1/me/installations/{installationId}/upgrade": {
-      "post": {
+      },
+      "put": {
         "tags": [
-          "me"
+          "workspaces"
         ],
-        "operationId": "me_upgrade_installation",
+        "operationId": "upsert_workspace",
         "parameters": [
           {
-            "name": "installationId",
+            "name": "workspaceId",
             "in": "path",
-            "description": "Installation ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -1261,18 +669,61 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Upgrade"
+                "$ref": "#/components/schemas/UpsertWorkspaceInput"
               }
             }
           },
           "required": true
         },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "workspaces"
+        ],
+        "operationId": "delete_workspace",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "204": {
-            "description": "Installation upgraded"
+            "description": "Workspace marked deleted and local directory purged"
           },
           "409": {
-            "description": "Stale revision or conflict",
+            "description": "",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1284,858 +735,7 @@
         },
         "security": [
           {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/network": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_get_network",
-        "responses": {
-          "200": {
-            "description": "Personal CIDR and reserved ports",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MeNetworkView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/projects": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_list_projects",
-        "responses": {
-          "200": {
-            "description": "List projects in personal tenant",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ProjectView"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_create_project",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProjectInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Project created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProjectView"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/projects/{projectId}": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_get_project",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "path",
-            "description": "Project ID",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Project detail",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProjectView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      },
-      "patch": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_patch_project",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "path",
-            "description": "Project ID",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProjectInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Project renamed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProjectView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/resources": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_get_resources",
-        "responses": {
-          "200": {
-            "description": "Personal quota and allocated resources",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MeResourcesView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/runs/{runId}": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_get_run",
-        "parameters": [
-          {
-            "name": "runId",
-            "in": "path",
-            "description": "Run ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Run status (no host details)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RunView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/runs/{runId}/result": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_get_run_result",
-        "parameters": [
-          {
-            "name": "runId",
-            "in": "path",
-            "description": "Run ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Submitted Run result",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskResultView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/tasks": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_list_tasks",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "query",
-            "description": "Filter by project ID",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          },
-          {
-            "name": "state",
-            "in": "query",
-            "description": "Filter by task state",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "installationId",
-            "in": "query",
-            "description": "Filter by installation ID",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "cursor",
-            "in": "query",
-            "description": "Opaque pagination cursor",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "description": "Page size (default 50, max 200)",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Paginated tasks",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Page_TaskView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      },
-      "post": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_create_task",
-        "parameters": [
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "description": "Optional idempotency key (max 128 chars)",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateTaskInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "description": "Task accepted and queued",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                },
-                "description": "Task version for If-Match"
-              },
-              "Location": {
-                "schema": {
-                  "type": "string"
-                },
-                "description": "Task resource URI"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Project or installation not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation error, dependency cycle, or idempotency key reused",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/tasks/{taskId}": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_get_task",
-        "parameters": [
-          {
-            "name": "taskId",
-            "in": "path",
-            "description": "Task ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Task detail",
-            "headers": {
-              "ETag": {
-                "schema": {
-                  "type": "string"
-                },
-                "description": "Task version"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/tasks/{taskId}/acceptance": {
-      "post": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_accept_task",
-        "parameters": [
-          {
-            "name": "taskId",
-            "in": "path",
-            "description": "Task ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AcceptanceInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Acceptance decision recorded",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AcceptanceResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Task not delivered",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/tasks/{taskId}/cancel": {
-      "post": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_cancel_task",
-        "parameters": [
-          {
-            "name": "taskId",
-            "in": "path",
-            "description": "Task ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "If-Match",
-            "in": "header",
-            "description": "Expected ETag version",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "description": "Task cancelled or cancellation requested",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Task already delivered",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "ETag mismatch",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/tasks/{taskId}/events": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_list_task_events",
-        "parameters": [
-          {
-            "name": "taskId",
-            "in": "path",
-            "description": "Task ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "after",
-            "in": "query",
-            "description": "Return events with seq > after",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "description": "Max events (default 100, max 200)",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int64"
-            }
-          },
-          {
-            "name": "Last-Event-ID",
-            "in": "header",
-            "description": "SSE resume sequence",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Task timeline events (JSON or text/event-stream)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/TaskEventView"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/tasks/{taskId}/retry": {
-      "post": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_retry_task",
-        "parameters": [
-          {
-            "name": "taskId",
-            "in": "path",
-            "description": "Task ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "If-Match",
-            "in": "header",
-            "description": "Expected ETag version",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "description": "Task re-queued",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Task state does not allow retry",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "ETag mismatch",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/tasks/{taskId}/runs": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_list_task_runs",
-        "parameters": [
-          {
-            "name": "taskId",
-            "in": "path",
-            "description": "Task ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Run history for task",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/RunView"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
-          }
-        ]
-      }
-    },
-    "/api/v1/me/usage/summary": {
-      "get": {
-        "tags": [
-          "me"
-        ],
-        "operationId": "me_usage_summary",
-        "responses": {
-          "200": {
-            "description": "Personal LLM usage summary",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UsageSummary"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_jwt": []
+            "node_bearer": []
           }
         ]
       }
@@ -2143,661 +743,744 @@
   },
   "components": {
     "schemas": {
-      "AcceptanceInput": {
+      "BTreeMap": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "propertyNames": {
+          "type": "string"
+        }
+      },
+      "Build": {
         "type": "object",
         "required": [
-          "decision"
+          "schemaVersion",
+          "metadata",
+          "engine"
         ],
         "properties": {
-          "comment": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "engine": {
+            "$ref": "#/components/schemas/Engine"
           },
-          "decision": {
-            "type": "string"
+          "lifecycle": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
-          "reworkGoal": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "metadata": {
+            "$ref": "#/components/schemas/Metadata"
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Skill"
+            }
+          },
+          "software": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
       },
-      "AcceptanceResponse": {
+      "CreateExecutionInput": {
         "type": "object",
         "required": [
-          "task"
+          "tenantId",
+          "workspaceId",
+          "workspaceEpoch",
+          "revisionId",
+          "ttlSeconds"
         ],
         "properties": {
-          "reworkTask": {
+          "agentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blueprintKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "package": {
             "oneOf": [
               {
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/TaskView"
+                "$ref": "#/components/schemas/Package"
               }
             ]
           },
-          "task": {
-            "$ref": "#/components/schemas/TaskView"
-          }
-        }
-      },
-      "ArtifactRef": {
-        "type": "object",
-        "required": [
-          "revisionId"
-        ],
-        "properties": {
+          "poolKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revisionId": {
             "type": "string"
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Settings"
+              }
+            ]
+          },
+          "sourceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "ttlSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "userId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspaceEpoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "workspaceId": {
+            "type": "string"
           }
-        }
+        },
+        "additionalProperties": false
       },
-      "AuditLogEntry": {
+      "Database": {
         "type": "object",
         "required": [
-          "id",
-          "occurredAt",
-          "actorType",
-          "actorId",
-          "action",
-          "targetType",
-          "targetId",
-          "outcome"
+          "assetRef",
+          "access",
+          "env"
         ],
         "properties": {
-          "action": {
+          "access": {
             "type": "string"
           },
-          "actorId": {
+          "assetRef": {
             "type": "string"
           },
-          "actorType": {
+          "env": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DrainInput": {
+        "type": "object",
+        "required": [
+          "draining"
+        ],
+        "properties": {
+          "draining": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Engine": {
+        "type": "object",
+        "required": [
+          "type",
+          "package",
+          "executable"
+        ],
+        "properties": {
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "executable": {
             "type": "string"
           },
-          "id": {
-            "type": "string"
-          },
-          "occurredAt": {
-            "type": "string"
-          },
-          "onBehalfOfUserId": {
+          "instructions": {
             "type": [
               "string",
               "null"
             ]
           },
-          "outcome": {
+          "package": {
             "type": "string"
           },
-          "requestId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "targetId": {
+          "type": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExecutionLeaseView": {
+        "type": "object",
+        "required": [
+          "runId",
+          "instanceId",
+          "containerName",
+          "tenantId",
+          "workspaceId",
+          "workspaceEpoch",
+          "revisionId",
+          "assignedCidr",
+          "state",
+          "expiresAt"
+        ],
+        "properties": {
+          "assignedCidr": {
             "type": "string"
           },
-          "targetType": {
+          "containerName": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "instanceId": {
+            "type": "string"
+          },
+          "revisionId": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "state": {
             "type": "string"
           },
           "tenantId": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
+          },
+          "workspaceEpoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "workspaceId": {
+            "type": "string"
           }
         }
       },
-      "ConfirmDeleteInput": {
+      "ExecutionStatusView": {
         "type": "object",
         "required": [
-          "confirmHandle"
+          "runId",
+          "instanceId",
+          "containerName",
+          "tenantId",
+          "workspaceId",
+          "workspaceEpoch",
+          "state",
+          "deadline",
+          "tokenDelivered",
+          "tokenRemoved",
+          "createdAt"
         ],
         "properties": {
-          "confirmHandle": {
+          "containerName": {
             "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "CreateInstallationInput": {
-        "type": "object",
-        "required": [
-          "displayName"
-        ],
-        "properties": {
-          "blueprintId": {
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "deadline": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "endedAt": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int64"
           },
-          "blueprintKey": {
+          "error": {
             "type": [
               "string",
               "null"
             ]
           },
-          "displayName": {
+          "instanceId": {
             "type": "string"
           },
-          "revisionId": {
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runId": {
+            "type": "string"
+          },
+          "startedAt": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int64"
-          }
-        },
-        "additionalProperties": false
-      },
-      "CreateTaskInput": {
-        "type": "object",
-        "required": [
-          "projectId",
-          "installationId",
-          "title",
-          "goal"
-        ],
-        "properties": {
-          "acceptanceCriteria": {},
-          "dependsOn": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
           },
-          "goal": {
+          "state": {
             "type": "string"
           },
-          "inputs": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ArtifactRef"
-            }
-          },
-          "installationId": {
+          "tenantId": {
             "type": "string"
           },
-          "maxAttempts": {
-            "type": "integer",
-            "format": "int64"
+          "tokenDelivered": {
+            "type": "boolean"
           },
-          "maxDurationSeconds": {
-            "type": "integer",
-            "format": "int64"
+          "tokenRemoved": {
+            "type": "boolean"
           },
-          "projectId": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "reworkOf": {
+          "turnStatus": {
             "type": [
               "string",
               "null"
             ]
           },
-          "title": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "CreateUserInput": {
-        "type": "object",
-        "required": [
-          "handle",
-          "displayName"
-        ],
-        "properties": {
-          "displayName": {
-            "type": "string"
-          },
-          "email": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "handle": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Deployment": {
-        "type": "object",
-        "required": [
-          "blueprintRevision",
-          "configRevision",
-          "overrides",
-          "defaults",
-          "effective"
-        ],
-        "properties": {
-          "blueprintRevision": {
+          "workspaceEpoch": {
             "type": "integer",
             "format": "int64"
           },
-          "configRevision": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "defaults": {},
-          "effective": {},
-          "overrides": {
-            "$ref": "#/components/schemas/Overrides"
-          }
-        }
-      },
-      "Edit": {
-        "type": "object",
-        "required": [
-          "blueprintRevision",
-          "configRevision",
-          "overrides"
-        ],
-        "properties": {
-          "blueprintRevision": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "configRevision": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "overrides": {
-            "$ref": "#/components/schemas/Overrides"
-          }
-        },
-        "additionalProperties": false
-      },
-      "EventSeqResponse": {
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
-      "FieldError": {
-        "type": "object",
-        "required": [
-          "pointer",
-          "code"
-        ],
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "pointer": {
+          "workspaceId": {
             "type": "string"
           }
         }
       },
-      "HelpRequestInput": {
+      "Filesystem": {
         "type": "object",
         "required": [
-          "reason"
+          "rootReadOnly",
+          "home",
+          "workspace",
+          "mounts",
+          "tmpfs"
         ],
         "properties": {
-          "details": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "home": {
+            "$ref": "#/components/schemas/Volume"
           },
-          "reason": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "InstallationView": {
-        "type": "object",
-        "required": [
-          "installationId",
-          "displayName",
-          "blueprintKey",
-          "blueprintId",
-          "installedRevisionId",
-          "latestRevisionId",
-          "configRevision",
-          "installedAt"
-        ],
-        "properties": {
-          "blueprintId": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "blueprintKey": {
-            "type": "string"
-          },
-          "configRevision": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "displayName": {
-            "type": "string"
-          },
-          "installationId": {
-            "type": "string"
-          },
-          "installedAt": {
-            "type": "string"
-          },
-          "installedRevisionId": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "latestRevisionId": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
-      "MeNetworkView": {
-        "type": "object",
-        "required": [
-          "reservedPorts"
-        ],
-        "properties": {
-          "cidr": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "reservedPorts": {
+          "mounts": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ReservedPortView"
+              "$ref": "#/components/schemas/Mount"
             }
-          }
-        }
-      },
-      "MeResourcesView": {
-        "type": "object",
-        "required": [
-          "quota",
-          "allocatedInstances",
-          "allocatedCpuPercent",
-          "allocatedMemoryBytes"
-        ],
-        "properties": {
-          "allocatedCpuPercent": {
-            "type": "integer",
-            "format": "int64"
           },
-          "allocatedInstances": {
-            "type": "integer",
-            "format": "int64"
+          "rootReadOnly": {
+            "type": "boolean"
           },
-          "allocatedMemoryBytes": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "quota": {
-            "$ref": "#/components/schemas/Quota"
-          }
-        }
-      },
-      "MeView": {
-        "type": "object",
-        "required": [
-          "userId",
-          "handle",
-          "displayName",
-          "platformRoles",
-          "personalTenantId"
-        ],
-        "properties": {
-          "displayName": {
-            "type": "string"
-          },
-          "handle": {
-            "type": "string"
-          },
-          "personalTenantId": {
-            "type": "string"
-          },
-          "platformRoles": {
+          "tmpfs": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/Tmpfs"
             }
           },
-          "userId": {
-            "type": "string"
+          "workspace": {
+            "$ref": "#/components/schemas/Workspace"
           }
-        }
+        },
+        "additionalProperties": false
       },
-      "Overrides": {
+      "InstanceAllocationView": {
         "type": "object",
+        "required": [
+          "instanceId",
+          "containerName",
+          "state",
+          "cpuPercent",
+          "memoryBytes",
+          "tasksMax",
+          "changing"
+        ],
         "properties": {
-          "destroyOnIdle": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "default": null
+          "changing": {
+            "type": "integer",
+            "format": "int64"
           },
-          "environment": {
-            "type": "object",
-            "default": {},
-            "additionalProperties": {
-              "type": "string"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
+          "containerName": {
+            "type": "string"
           },
-          "idleTimeoutSeconds": {
-            "type": [
-              "integer",
-              "null"
-            ],
+          "cpuPercent": {
+            "type": "integer",
             "format": "int32",
-            "default": null,
             "minimum": 0
+          },
+          "instanceId": {
+            "type": "string"
+          },
+          "memoryBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "state": {
+            "type": "string"
+          },
+          "tasksMax": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Jwk": {
+        "type": "object",
+        "required": [
+          "kty",
+          "crv",
+          "alg",
+          "use",
+          "kid",
+          "x"
+        ],
+        "properties": {
+          "alg": {
+            "type": "string"
+          },
+          "crv": {
+            "type": "string"
+          },
+          "kid": {
+            "type": "string"
+          },
+          "kty": {
+            "type": "string"
+          },
+          "use": {
+            "type": "string"
+          },
+          "x": {
+            "type": "string"
+          }
+        }
+      },
+      "Jwks": {
+        "type": "object",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Jwk"
+            }
+          }
+        }
+      },
+      "Limits": {
+        "type": "object",
+        "required": [
+          "cpuPercent",
+          "memoryBytes",
+          "tasksMax"
+        ],
+        "properties": {
+          "cpuPercent": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memoryBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "tasksMax": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "Llm": {
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string"
           },
           "model": {
             "type": [
               "string",
               "null"
-            ],
-            "default": null
-          },
-          "ports": {
-            "type": "object",
-            "default": {},
-            "additionalProperties": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "propertyNames": {
-              "type": "string"
-            }
+            ]
           },
           "sourceRef": {
             "type": [
               "string",
               "null"
-            ],
-            "default": null
+            ]
           }
         },
         "additionalProperties": false
       },
-      "Page_TaskView": {
+      "Metadata": {
         "type": "object",
         "required": [
-          "items"
+          "name",
+          "version"
         ],
         "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "required": [
-                "taskId",
-                "projectId",
-                "installationId",
-                "title",
-                "goal",
-                "inputs",
-                "dependsOn",
-                "state",
-                "verification",
-                "acceptance",
-                "attempts",
-                "maxAttempts",
-                "maxDurationSeconds",
-                "version",
-                "createdBy",
-                "requestedBy",
-                "createdAt",
-                "updatedAt"
-              ],
-              "properties": {
-                "acceptance": {
-                  "type": "string"
-                },
-                "acceptanceCriteria": {},
-                "attempts": {
-                  "type": "integer",
-                  "format": "int64"
-                },
-                "blockedReason": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "createdAt": {
-                  "type": "string"
-                },
-                "createdBy": {
-                  "type": "string"
-                },
-                "currentRunId": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "dependsOn": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                "finishedAt": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "goal": {
-                  "type": "string"
-                },
-                "inputs": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ArtifactRef"
-                  }
-                },
-                "installationId": {
-                  "type": "string"
-                },
-                "maxAttempts": {
-                  "type": "integer",
-                  "format": "int64"
-                },
-                "maxDurationSeconds": {
-                  "type": "integer",
-                  "format": "int64"
-                },
-                "projectId": {
-                  "type": "integer",
-                  "format": "int64"
-                },
-                "requestedBy": {
-                  "type": "string"
-                },
-                "reworkOf": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "state": {
-                  "type": "string"
-                },
-                "taskId": {
-                  "type": "string"
-                },
-                "title": {
-                  "type": "string"
-                },
-                "updatedAt": {
-                  "type": "string"
-                },
-                "verification": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": "integer",
-                  "format": "int64"
-                }
-              }
-            }
-          },
-          "nextCursor": {
+          "author": {
             "type": [
               "string",
               "null"
             ]
-          }
-        }
-      },
-      "PatchUserInput": {
-        "type": "object",
-        "properties": {
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "displayName": {
             "type": [
               "string",
               "null"
             ]
           },
-          "expectedEmail": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Mode": {
+        "type": "string",
+        "enum": [
+          "per-user",
+          "per-task"
+        ]
+      },
+      "Mount": {
+        "type": "object",
+        "required": [
+          "sourceRef",
+          "target",
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "type": "string"
+          },
+          "sourceRef": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Network": {
+        "type": "object",
+        "required": [
+          "mode",
+          "internet",
+          "dns",
+          "ports"
+        ],
+        "properties": {
+          "dns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "internet": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Port"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "NodeStats": {
+        "type": "object",
+        "required": [
+          "activeExecutions",
+          "runningInstances",
+          "preparingInstances"
+        ],
+        "properties": {
+          "activeExecutions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "preparingInstances": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "runningInstances": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "NodeStatusView": {
+        "type": "object",
+        "required": [
+          "nodeId",
+          "draining",
+          "stats"
+        ],
+        "properties": {
+          "draining": {
+            "type": "boolean"
+          },
+          "nodeId": {
+            "type": "string"
+          },
+          "stats": {
+            "$ref": "#/components/schemas/NodeStats"
+          }
+        }
+      },
+      "Package": {
+        "type": "object",
+        "required": [
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "$ref": "#/components/schemas/BTreeMap"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Policy": {
+        "type": "object",
+        "properties": {
+          "destroyOnIdle": {
+            "type": "boolean"
+          },
+          "idleTimeoutSeconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "maxInstances": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "mode": {
+            "$ref": "#/components/schemas/Mode"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Port": {
+        "type": "object",
+        "required": [
+          "container",
+          "protocol",
+          "host"
+        ],
+        "properties": {
+          "container": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "environment": {
             "type": [
               "string",
               "null"
             ]
           },
-          "handle": {
+          "host": {
+            "type": "object"
+          },
+          "name": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "protocol": {
+            "type": "string"
           }
         },
         "additionalProperties": false
+      },
+      "Preview": {
+        "type": "object",
+        "required": [
+          "build",
+          "settings"
+        ],
+        "properties": {
+          "build": {
+            "$ref": "#/components/schemas/Build"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/Settings"
+          }
+        }
       },
       "Problem": {
         "type": "object",
@@ -2816,12 +1499,6 @@
           "detail": {
             "type": "string"
           },
-          "errors": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/FieldError"
-            }
-          },
           "requestId": {
             "type": "string"
           },
@@ -2838,64 +1515,17 @@
           }
         }
       },
-      "ProjectInput": {
+      "PutRevisionInput": {
         "type": "object",
         "required": [
-          "name"
+          "package"
         ],
         "properties": {
-          "name": {
-            "type": "string"
+          "package": {
+            "$ref": "#/components/schemas/Package"
           }
         },
         "additionalProperties": false
-      },
-      "ProjectView": {
-        "type": "object",
-        "required": [
-          "projectId",
-          "name",
-          "createdAt"
-        ],
-        "properties": {
-          "createdAt": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "projectId": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
-      "PublicBlueprintView": {
-        "type": "object",
-        "required": [
-          "blueprintKey",
-          "id",
-          "name"
-        ],
-        "properties": {
-          "blueprintKey": {
-            "type": "string"
-          },
-          "id": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "latestRevisionId": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "name": {
-            "type": "string"
-          }
-        }
       },
       "Quota": {
         "type": "object",
@@ -2922,133 +1552,68 @@
         },
         "additionalProperties": false
       },
-      "ReservedPortView": {
+      "RetireInput": {
         "type": "object",
         "required": [
-          "protocol",
-          "port"
+          "tenantId"
         ],
         "properties": {
-          "port": {
-            "type": "integer",
-            "format": "int64"
+          "instanceId": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
-          "protocol": {
-            "type": "string"
-          }
-        }
-      },
-      "RolesPayload": {
-        "type": "object",
-        "required": [
-          "roles"
-        ],
-        "properties": {
-          "roles": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "RunEventInput": {
-        "type": "object",
-        "required": [
-          "type"
-        ],
-        "properties": {
-          "payload": {},
-          "type": {
+          "poolKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenantId": {
             "type": "string"
           }
         },
         "additionalProperties": false
       },
-      "RunView": {
+      "RetireResultView": {
         "type": "object",
         "required": [
-          "runId",
-          "generation",
-          "installationId",
-          "instanceId",
-          "revisionId",
-          "phase",
-          "createdAt"
+          "retiredCount"
         ],
         "properties": {
-          "assignedCidr": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "containerName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "createdAt": {
-            "type": "string"
-          },
-          "deadline": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "endedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "executingAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "failureCode": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "generation": {
+          "retiredCount": {
             "type": "integer",
-            "format": "int64"
+            "minimum": 0
+          }
+        }
+      },
+      "RevisionView": {
+        "type": "object",
+        "required": [
+          "revisionId",
+          "packageHash",
+          "engineType",
+          "engineExecutable",
+          "defaultSettings"
+        ],
+        "properties": {
+          "defaultSettings": {
+            "$ref": "#/components/schemas/Settings"
           },
-          "installationId": {
+          "engineExecutable": {
             "type": "string"
           },
-          "instanceId": {
+          "engineType": {
             "type": "string"
           },
-          "outcome": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "phase": {
+          "packageHash": {
             "type": "string"
-          },
-          "provisionedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "revisionId": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "runId": {
             "type": "string"
           },
-          "taskId": {
+          "systemPath": {
             "type": [
               "string",
               "null"
@@ -3056,407 +1621,314 @@
           }
         }
       },
-      "SubmitResultInput": {
+      "Secret": {
         "type": "object",
         "required": [
-          "completion",
-          "summary"
+          "secretRef"
         ],
         "properties": {
-          "completion": {
-            "type": "string"
-          },
-          "openIssues": {},
-          "outputs": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ArtifactRef"
-            }
-          },
-          "selfReportedChecks": {},
-          "summary": {
+          "secretRef": {
             "type": "string"
           }
         },
         "additionalProperties": false
       },
-      "TaskEventView": {
+      "SetNetworkInput": {
         "type": "object",
         "required": [
-          "taskId",
-          "seq",
-          "type",
-          "payload",
-          "createdAt"
+          "cidr"
         ],
         "properties": {
-          "createdAt": {
-            "type": "string"
-          },
-          "payload": {},
-          "runId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "seq": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "taskId": {
-            "type": "string"
-          },
-          "type": {
+          "cidr": {
             "type": "string"
           }
-        }
+        },
+        "additionalProperties": false
       },
-      "TaskResultView": {
+      "Settings": {
         "type": "object",
         "required": [
-          "runId",
-          "completion",
-          "summary",
-          "outputs",
-          "createdAt"
+          "llm",
+          "network",
+          "filesystem",
+          "environment",
+          "secrets",
+          "databases",
+          "instancePolicy"
         ],
         "properties": {
-          "completion": {
-            "type": "string"
-          },
-          "createdAt": {
-            "type": "string"
-          },
-          "openIssues": {},
-          "outputs": {
+          "databases": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ArtifactRef"
+              "$ref": "#/components/schemas/Database"
             }
           },
-          "runId": {
-            "type": "string"
-          },
-          "selfReportedChecks": {},
-          "summary": {
-            "type": "string"
-          }
-        }
-      },
-      "TaskView": {
-        "type": "object",
-        "required": [
-          "taskId",
-          "projectId",
-          "installationId",
-          "title",
-          "goal",
-          "inputs",
-          "dependsOn",
-          "state",
-          "verification",
-          "acceptance",
-          "attempts",
-          "maxAttempts",
-          "maxDurationSeconds",
-          "version",
-          "createdBy",
-          "requestedBy",
-          "createdAt",
-          "updatedAt"
-        ],
-        "properties": {
-          "acceptance": {
-            "type": "string"
-          },
-          "acceptanceCriteria": {},
-          "attempts": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "blockedReason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "createdAt": {
-            "type": "string"
-          },
-          "createdBy": {
-            "type": "string"
-          },
-          "currentRunId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "dependsOn": {
-            "type": "array",
-            "items": {
+          "environment": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
               "type": "string"
             }
           },
-          "finishedAt": {
+          "filesystem": {
+            "$ref": "#/components/schemas/Filesystem"
+          },
+          "instancePolicy": {
+            "$ref": "#/components/schemas/Policy"
+          },
+          "llm": {
+            "$ref": "#/components/schemas/Llm"
+          },
+          "network": {
+            "$ref": "#/components/schemas/Network"
+          },
+          "secrets": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Secret"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "Skill": {
+        "type": "object",
+        "required": [
+          "name",
+          "source"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "TenantNetworkView": {
+        "type": "object",
+        "required": [
+          "tenantId"
+        ],
+        "properties": {
+          "cidr": {
             "type": [
               "string",
               "null"
             ]
           },
+          "tenantId": {
+            "type": "string"
+          }
+        }
+      },
+      "TenantResourcesView": {
+        "type": "object",
+        "required": [
+          "tenantId",
+          "quota",
+          "usedInstances",
+          "usedCpuPercent",
+          "usedMemoryBytes",
+          "instances"
+        ],
+        "properties": {
+          "instances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstanceAllocationView"
+            }
+          },
+          "quota": {
+            "$ref": "#/components/schemas/Quota"
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "usedCpuPercent": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "usedInstances": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "usedMemoryBytes": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "Tmpfs": {
+        "type": "object",
+        "required": [
+          "target",
+          "size"
+        ],
+        "properties": {
+          "size": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "TurnInput": {
+        "type": "object",
+        "required": [
+          "goal"
+        ],
+        "properties": {
           "goal": {
             "type": "string"
           },
-          "inputs": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ArtifactRef"
-            }
-          },
-          "installationId": {
-            "type": "string"
-          },
-          "maxAttempts": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "maxDurationSeconds": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "projectId": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "requestedBy": {
-            "type": "string"
-          },
-          "reworkOf": {
+          "model": {
             "type": [
               "string",
               "null"
             ]
-          },
-          "state": {
-            "type": "string"
-          },
-          "taskId": {
-            "type": "string"
-          },
-          "title": {
-            "type": "string"
-          },
-          "updatedAt": {
-            "type": "string"
-          },
-          "verification": {
-            "type": "string"
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
-      "Upgrade": {
-        "type": "object",
-        "required": [
-          "revisionId",
-          "configRevision"
-        ],
-        "properties": {
-          "configRevision": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "revisionId": {
-            "type": "integer",
-            "format": "int64"
           }
         },
         "additionalProperties": false
       },
-      "UsageSummary": {
+      "UpsertWorkspaceInput": {
         "type": "object",
         "required": [
-          "requestCount",
-          "attemptCount",
-          "pendingAttempts",
-          "unknownUsageAttempts",
-          "partialUsageAttempts",
-          "inputTokensKnown",
-          "outputTokensKnown",
-          "cacheReadTokensKnown",
-          "reasoningTokensKnown"
+          "tenantId",
+          "epoch"
         ],
         "properties": {
-          "attemptCount": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "cacheReadTokensKnown": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "inputTokensKnown": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "outputTokensKnown": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "partialUsageAttempts": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "pendingAttempts": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "reasoningTokensKnown": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "requestCount": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "unknownUsageAttempts": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
-      "UserInstanceView": {
-        "type": "object",
-        "required": [
-          "instanceId",
-          "installationId",
-          "state"
-        ],
-        "properties": {
-          "assignedCidr": {
+          "diskQuotaBytes": {
             "type": [
-              "string",
+              "integer",
               "null"
-            ]
+            ],
+            "format": "int64"
           },
-          "containerName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "installationId": {
-            "type": "string"
-          },
-          "instanceId": {
-            "type": "string"
+          "epoch": {
+            "type": "integer",
+            "format": "int64"
           },
           "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "storageKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenantId": {
             "type": "string"
           }
-        }
+        },
+        "additionalProperties": false
       },
-      "UserView": {
+      "Volume": {
         "type": "object",
         "required": [
-          "userId",
-          "status",
-          "personalTenantId",
-          "platformRoles",
+          "persistent"
+        ],
+        "properties": {
+          "persistent": {
+            "type": "boolean"
+          },
+          "quota": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Workspace": {
+        "type": "object",
+        "required": [
+          "path",
+          "persistent"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "persistent": {
+            "type": "boolean"
+          },
+          "quota": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "WorkspaceView": {
+        "type": "object",
+        "required": [
+          "workspaceId",
+          "tenantId",
+          "storageKey",
+          "epoch",
+          "state",
           "createdAt",
           "updatedAt"
         ],
         "properties": {
           "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "diskQuotaBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "state": {
             "type": "string"
           },
-          "deletedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "displayName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "email": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "handle": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "personalTenantId": {
+          "storageKey": {
             "type": "string"
           },
-          "platformRoles": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "purgeState": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "status": {
+          "tenantId": {
             "type": "string"
-          },
-          "suspendedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "updatedAt": {
-            "type": "string"
+            "type": "integer",
+            "format": "int64"
           },
-          "userId": {
+          "workspaceId": {
             "type": "string"
           }
         }
       }
     },
     "securitySchemes": {
-      "bearer_jwt": {
+      "node_bearer": {
         "type": "http",
         "scheme": "bearer",
-        "bearerFormat": "JWT",
-        "description": "Short-lived internal access token (TTL <= 5 min)"
-      },
-      "run_credential": {
-        "type": "http",
-        "scheme": "bearer",
-        "description": "Run-scoped bearer credential for /agent/v1/**"
+        "description": "Shared control-plane to node-agent bearer token"
       }
     }
-  },
-  "tags": [
-    {
-      "name": "me",
-      "description": "Authenticated user plane (/api/v1/me/**)"
-    },
-    {
-      "name": "admin",
-      "description": "Platform administration plane (/api/v1/admin/**)"
-    },
-    {
-      "name": "agent",
-      "description": "Run execution plane (/agent/v1/**)"
-    }
-  ]
+  }
 }

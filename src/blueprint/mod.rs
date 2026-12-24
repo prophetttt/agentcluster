@@ -2,20 +2,20 @@ mod nix;
 mod pack;
 pub use pack::pack;
 
-use agentcluster::{scheduler::Policy, source_store::valid_id};
+use crate::{ids::valid_id, scheduler::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 pub type Files = BTreeMap<String, String>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Package {
     pub files: Files,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub llm: Llm,
@@ -29,37 +29,38 @@ pub struct Settings {
     _legacy_resources: Option<serde::de::IgnoredAny>,
     pub instance_policy: Policy,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Llm {
     mode: String,
     pub source_ref: Option<String>,
     pub model: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
     pub mode: String,
     internet: bool,
+    #[schema(value_type = Vec<String>)]
     dns: Vec<std::net::IpAddr>,
     pub ports: Vec<Port>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-#[derive(PartialEq)]
 pub struct Port {
     #[serde(alias = "default")]
-    container: u16,
+    pub container: u16,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     editable: bool,
     #[serde(default)]
     environment: Option<String>,
-    protocol: String,
+    pub protocol: String,
+    #[schema(value_type = Object)]
     host: Value,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Filesystem {
     root_read_only: bool,
@@ -68,45 +69,45 @@ pub struct Filesystem {
     pub mounts: Vec<Mount>,
     tmpfs: Vec<Tmpfs>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Volume {
     persistent: bool,
     quota: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Workspace {
     path: String,
     persistent: bool,
     quota: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Mount {
     pub source_ref: String,
     target: String,
     pub mode: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Tmpfs {
     target: String,
     size: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Secret {
     pub secret_ref: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Database {
     pub asset_ref: String,
     pub access: String,
     env: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Build {
     schema_version: u32,
@@ -119,7 +120,7 @@ pub struct Build {
     #[serde(default)]
     pub lifecycle: BTreeMap<String, String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Metadata {
     pub name: String,
@@ -128,7 +129,7 @@ pub struct Metadata {
     description: Option<String>,
     author: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Engine {
     pub r#type: String,
@@ -138,14 +139,14 @@ pub struct Engine {
     args: Vec<String>,
     instructions: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Skill {
     name: String,
     source: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 pub struct Preview {
     pub build: Build,
     pub settings: Settings,
@@ -211,6 +212,18 @@ impl Settings {
                             && p.host == d.host)
                 })
     }
+    pub fn config_hash(&self) -> String {
+        let bytes = serde_json::to_vec(&(
+            &self.network,
+            &self.filesystem,
+            &self.environment,
+            &self.llm.source_ref,
+            &self.llm.model,
+        ))
+        .expect("settings serialization is infallible");
+        crate::ids::sha256_hex(&bytes)
+    }
+
     pub fn build_inputs(&self) -> Value {
         serde_json::json!({"network":{"dns":self.network.dns},"filesystem":{"tmpfs":self.filesystem.tmpfs},"environment":{}})
     }

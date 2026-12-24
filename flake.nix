@@ -1,5 +1,5 @@
 {
-  description = "Rust streaming gateway and distributable NixOS Agent bundles";
+  description = "NixOS container runtime and workspace node agent for Agentcluster";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }: let
     systems = [ "x86_64-linux" "aarch64-linux" ];
@@ -22,7 +22,7 @@
         # HTTP integration tests use only loopback, including in Nix's sandbox.
         doCheck = true;
         meta = with pkgs.lib; {
-          description = "Declarative AI Agent Clusters on NixOS with a Rust control plane and streaming LLM gateway";
+          description = "NixOS container runtime and workspace node agent for Agentcluster";
           homepage = "https://github.com/prophetttt/agentcluster";
           license = licenses.asl20;
           mainProgram = "agentcluster";

@@ -1,0 +1,686 @@
+//! Internal HTTP API for the NixOS runtime node agent.
+pub mod openapi;
+mod turns;
+
+use crate::{
+    blueprint::{Package, Preview},
+    ids,
+    instance_runtime::{self, Provision, RuntimeDriver},
+    migrations, network,
+    problem::Problem,
+    resources::{self, Limits, Quota, TenantResourcesView},
+    run_token::{GATEWAY_AUDIENCE, NodeSigner, RunClaims},
+    scheduler::{
+        self, CreateExecutionInput, ExecutionLeaseView, ExecutionStatusView, NodeStats,
+        RevisionView, UpsertWorkspaceInput, WorkspaceView,
+    },
+};
+use axum::{
+    Json, Router,
+    extract::{Path as RoutePath, State},
+    http::{HeaderMap, StatusCode, header},
+    routing::{get, post, put},
+};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+struct NodeApp {
+    driver: Arc<dyn RuntimeDriver>,
+    signer: Arc<NodeSigner>,
+    db: Mutex<Connection>,
+    cleanup: Arc<tokio::sync::Notify>,
+    token: String,
+    no_auth: bool,
+    instance_root: Option<PathBuf>,
+    ip_pool: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeStatusView {
+    pub node_id: String,
+    pub draining: bool,
+    pub stats: NodeStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DrainInput {
+    pub draining: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantNetworkView {
+    pub tenant_id: String,
+    pub cidr: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetNetworkInput {
+    pub cidr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutRevisionInput {
+    pub package: Package,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetireInput {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub pool_key: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RetireResultView {
+    pub retired_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnInput {
+    pub goal: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+pub fn router_with_options(
+    db_path: &Path,
+    token: String,
+    no_auth: bool,
+) -> Result<Router, Box<dyn Error>> {
+    let node_id = std::env::var("AGENTCLUSTER_NODE_ID").unwrap_or_else(|_| "local".into());
+    let key_path = std::env::var("AGENTCLUSTER_NODE_KEY_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(".node.key");
+            PathBuf::from(p)
+        });
+    let signer = NodeSigner::load_or_generate(node_id, &key_path)?;
+    let ip_pool = std::env::var("AGENTCLUSTER_IP_POOL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let instance_root = std::env::var("AGENTCLUSTER_INSTANCE_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    router_with_driver(
+        db_path,
+        signer,
+        Arc::new(instance_runtime::LocalNixos),
+        token,
+        no_auth,
+        ip_pool,
+        instance_root,
+    )
+}
+
+pub fn router_with_driver(
+    db_path: &Path,
+    signer: NodeSigner,
+    driver: Arc<dyn RuntimeDriver>,
+    token: String,
+    no_auth: bool,
+    ip_pool: Option<String>,
+    instance_root: Option<PathBuf>,
+) -> Result<Router, Box<dyn Error>> {
+    if !no_auth && token.is_empty() {
+        return Err("AGENTCLUSTER_NODE_TOKEN must not be empty (or pass --no-auth)".into());
+    }
+    let db = migrations::open(db_path)?;
+    if no_auth {
+        eprintln!(
+            "WARNING: running node agent '{}' in NO-AUTH debug mode",
+            signer.node_id()
+        );
+    }
+    let state = Arc::new(NodeApp {
+        driver,
+        signer: Arc::new(signer),
+        db: Mutex::new(db),
+        cleanup: Default::default(),
+        token,
+        no_auth,
+        instance_root,
+        ip_pool,
+    });
+
+    let stale = {
+        let db = state.db.lock().map_err(|_| "node database lock poisoned")?;
+        turns::recover(&db)?;
+        scheduler::recover_on_startup(&db)?
+    };
+    spawn_maintenance(state.clone(), stale);
+
+    Ok(Router::new()
+        .route("/healthz", get(healthz))
+        .route("/internal/v1/jwks.json", get(jwks))
+        .route("/internal/v1/node", get(get_node))
+        .route("/internal/v1/node/drain", put(set_drain))
+        .route(
+            "/internal/v1/workspaces/{workspace_id}",
+            get(get_workspace)
+                .put(upsert_workspace)
+                .delete(delete_workspace),
+        )
+        .route(
+            "/internal/v1/tenants/{tenant_id}/network",
+            get(get_network).put(put_network).delete(delete_network),
+        )
+        .route(
+            "/internal/v1/tenants/{tenant_id}/resources",
+            get(get_resources).put(put_quota),
+        )
+        .route(
+            "/internal/v1/tenants/{tenant_id}/instances/{instance_id}/resources",
+            put(resize_instance),
+        )
+        .route("/internal/v1/revisions/preview", post(preview_revision))
+        .route("/internal/v1/revisions/{revision_id}", put(put_revision))
+        .route("/internal/v1/instances/retire", post(retire_instances))
+        .route("/internal/v1/executions", post(create_execution))
+        .route(
+            "/internal/v1/executions/{run_id}",
+            get(get_execution).delete(cancel_execution),
+        )
+        .route("/internal/v1/executions/{run_id}/turn", post(turns::submit))
+        .with_state(state))
+}
+
+fn spawn_maintenance(state: Arc<NodeApp>, stale_containers: Vec<String>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let cleanup = state.cleanup.clone();
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        if let Some(app) = weak.upgrade() {
+            for name in stale_containers {
+                let driver = app.driver.clone();
+                let _ = tokio::task::spawn_blocking(move || driver.destroy(&name)).await;
+            }
+        }
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = timer.tick() => {}
+                _ = cleanup.notified() => {}
+            }
+            let Some(app) = weak.upgrade() else { break };
+            let to_remove = app
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| scheduler::tokens_to_remove(&db).ok())
+                .unwrap_or_default();
+            for (run_id, name) in to_remove {
+                let driver = app.driver.clone();
+                let rid = run_id.clone();
+                let removed =
+                    tokio::task::spawn_blocking(move || driver.remove_run_token(&name, &rid)).await;
+                if matches!(removed, Ok(Ok(())))
+                    && let Ok(db) = app.db.lock()
+                {
+                    let _ = scheduler::mark_token_removed(&db, &run_id);
+                }
+            }
+            let retired = app
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| {
+                    let _ = scheduler::reap(&db);
+                    scheduler::retired_containers(&db).ok()
+                })
+                .unwrap_or_default();
+            for (instance_id, name) in retired {
+                let driver = app.driver.clone();
+                let res = tokio::task::spawn_blocking(move || driver.destroy(&name)).await;
+                if matches!(res, Ok(Ok(())))
+                    && let Ok(db) = app.db.lock()
+                {
+                    let _ = scheduler::mark_instance_stopped(&db, &instance_id);
+                } else {
+                    eprintln!("container cleanup failed for {instance_id}");
+                }
+            }
+        }
+    });
+}
+
+fn authorize(headers: &HeaderMap, state: &NodeApp) -> Result<(), Problem> {
+    if state.no_auth {
+        return Ok(());
+    }
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or_else(|| Problem::unauthenticated("缺少 Bearer 令牌"))?;
+    let expected = state.token.as_bytes();
+    let actual = presented.as_bytes();
+    let mut diff = actual.len() ^ expected.len();
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= usize::from(a ^ b);
+    }
+    if diff != 0 {
+        return Err(Problem::unauthenticated("无效的节点令牌"));
+    }
+    Ok(())
+}
+
+fn lock_db(state: &NodeApp) -> Result<std::sync::MutexGuard<'_, Connection>, Problem> {
+    state.db.lock().map_err(|_| Problem::internal())
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn jwks(State(state): State<Arc<NodeApp>>) -> impl axum::response::IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(state.signer.jwks()),
+    )
+}
+
+async fn get_node(
+    State(state): State<Arc<NodeApp>>,
+    headers: HeaderMap,
+) -> Result<Json<NodeStatusView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let draining = scheduler::is_draining(&db).map_err(|_| Problem::internal())?;
+    let stats = scheduler::node_stats(&db).map_err(|_| Problem::internal())?;
+    Ok(Json(NodeStatusView {
+        node_id: state.signer.node_id().to_owned(),
+        draining,
+        stats,
+    }))
+}
+
+async fn set_drain(
+    State(state): State<Arc<NodeApp>>,
+    headers: HeaderMap,
+    Json(input): Json<DrainInput>,
+) -> Result<Json<NodeStatusView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    scheduler::set_draining(&db, input.draining).map_err(|_| Problem::internal())?;
+    let stats = scheduler::node_stats(&db).map_err(|_| Problem::internal())?;
+    Ok(Json(NodeStatusView {
+        node_id: state.signer.node_id().to_owned(),
+        draining: input.draining,
+        stats,
+    }))
+}
+
+async fn get_workspace(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(workspace_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<WorkspaceView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    scheduler::get_workspace(&db, &workspace_id)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
+async fn upsert_workspace(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(workspace_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(input): Json<UpsertWorkspaceInput>,
+) -> Result<Json<WorkspaceView>, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    scheduler::upsert_workspace(&mut db, &workspace_id, input)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
+async fn delete_workspace(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(workspace_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let storage_key = {
+        let mut db = lock_db(&state)?;
+        scheduler::delete_workspace(&mut db, &workspace_id).map_err(Problem::from_failure)?
+    };
+    if let Some(root) = state.instance_root.clone() {
+        let res = tokio::task::spawn_blocking(move || {
+            instance_runtime::purge_workspace_dir(&root, &storage_key)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("workspace purge failed for {workspace_id}: {err}");
+                return Err(Problem::unavailable("无法清理本地工作区目录"));
+            }
+            Err(_) => return Err(Problem::internal()),
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_network(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(tenant_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<TenantNetworkView>, Problem> {
+    authorize(&headers, &state)?;
+    if !ids::valid_id(&tenant_id) {
+        return Err(Problem::validation("tenantId 无效"));
+    }
+    let db = lock_db(&state)?;
+    let cidr = network::assigned(&db, &tenant_id).map_err(|_| Problem::internal())?;
+    Ok(Json(TenantNetworkView { tenant_id, cidr }))
+}
+
+async fn put_network(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(tenant_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(input): Json<SetNetworkInput>,
+) -> Result<Json<TenantNetworkView>, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    let cidr =
+        network::set(&mut db, &tenant_id, Some(&input.cidr)).map_err(Problem::from_failure)?;
+    Ok(Json(TenantNetworkView { tenant_id, cidr }))
+}
+
+async fn delete_network(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(tenant_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    network::set(&mut db, &tenant_id, None).map_err(Problem::from_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_resources(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(tenant_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<TenantResourcesView>, Problem> {
+    authorize(&headers, &state)?;
+    if !ids::valid_id(&tenant_id) {
+        return Err(Problem::validation("tenantId 无效"));
+    }
+    let db = lock_db(&state)?;
+    resources::get_summary(&db, &tenant_id)
+        .map(Json)
+        .map_err(|_| Problem::internal())
+}
+
+async fn put_quota(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(tenant_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(quota): Json<Quota>,
+) -> Result<Json<TenantResourcesView>, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    resources::set_quota(&mut db, &tenant_id, quota).map_err(Problem::from_failure)?;
+    resources::get_summary(&db, &tenant_id)
+        .map(Json)
+        .map_err(|_| Problem::internal())
+}
+
+async fn resize_instance(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath((tenant_id, instance_id)): RoutePath<(String, String)>,
+    headers: HeaderMap,
+    Json(next): Json<Limits>,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let (name, _old, _retry) = {
+        let mut db = lock_db(&state)?;
+        resources::begin_resize(&mut db, &tenant_id, &instance_id, next)
+            .map_err(Problem::from_failure)?
+    };
+    let driver = state.driver.clone();
+    let applied = tokio::task::spawn_blocking(move || driver.set_limits(&name, next)).await;
+    let ok = matches!(applied, Ok(Ok(())));
+    {
+        let db = lock_db(&state)?;
+        let _ = resources::finish_resize(&db, &instance_id, ok.then_some(next));
+    }
+    if ok {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Problem::unavailable("应用容器 cgroup 资源限额失败"))
+    }
+}
+
+async fn preview_revision(
+    State(state): State<Arc<NodeApp>>,
+    headers: HeaderMap,
+    Json(package): Json<Package>,
+) -> Result<Json<Preview>, Problem> {
+    authorize(&headers, &state)?;
+    package.preview().map(Json).map_err(Problem::validation)
+}
+
+async fn put_revision(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(revision_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(input): Json<PutRevisionInput>,
+) -> Result<Json<RevisionView>, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    scheduler::put_revision(&mut db, &revision_id, &input.package)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
+async fn retire_instances(
+    State(state): State<Arc<NodeApp>>,
+    headers: HeaderMap,
+    Json(input): Json<RetireInput>,
+) -> Result<Json<RetireResultView>, Problem> {
+    authorize(&headers, &state)?;
+    let targets = {
+        let mut db = lock_db(&state)?;
+        scheduler::retire_idle_instances(
+            &mut db,
+            &input.tenant_id,
+            input.pool_key.as_deref(),
+            input.instance_id.as_deref(),
+        )
+        .map_err(Problem::from_failure)?
+    };
+    let mut retired_count = 0usize;
+    for (instance_id, name) in targets {
+        let driver = state.driver.clone();
+        let res = tokio::task::spawn_blocking(move || driver.destroy(&name)).await;
+        if matches!(res, Ok(Ok(()))) {
+            if let Ok(db) = state.db.lock() {
+                let _ = scheduler::mark_instance_stopped(&db, &instance_id);
+            }
+            retired_count += 1;
+        } else {
+            eprintln!("retire destroy failed for {instance_id}");
+            state.cleanup.notify_one();
+            return Err(Problem::unavailable("销毁空闲容器失败"));
+        }
+    }
+    Ok(Json(RetireResultView { retired_count }))
+}
+
+async fn create_execution(
+    State(state): State<Arc<NodeApp>>,
+    headers: HeaderMap,
+    Json(input): Json<CreateExecutionInput>,
+) -> Result<(StatusCode, Json<ExecutionLeaseView>), Problem> {
+    authorize(&headers, &state)?;
+    let prepared = {
+        let mut db = lock_db(&state)?;
+        let _ = scheduler::reap(&db);
+        scheduler::prepare_execution(&mut db, &input, state.ip_pool.as_deref())
+            .map_err(Problem::from_failure)?
+    };
+
+    if let Some(limits) = prepared.initial_limits {
+        let driver = state.driver.clone();
+        let req = Provision {
+            id: prepared.instance_id.clone(),
+            name: prepared.container_name.clone(),
+            package: prepared.package,
+            settings: prepared.settings,
+            limits,
+            network: prepared.network.clone(),
+            workspace_key: prepared.storage_key.clone(),
+        };
+        let provisioned = tokio::task::spawn_blocking(move || driver.provision(req)).await;
+        match provisioned {
+            Ok(Ok(running)) => {
+                let db = lock_db(&state)?;
+                scheduler::mark_instance_ready(&db, &prepared.instance_id, &running.system_path)
+                    .map_err(|_| Problem::internal())?;
+                let _ = scheduler::record_revision_system_path(
+                    &db,
+                    &prepared.revision_id,
+                    &running.system_path,
+                );
+            }
+            Ok(Err(err)) => {
+                let db = lock_db(&state)?;
+                let _ =
+                    scheduler::mark_instance_failed(&db, &prepared.instance_id, &err.to_string());
+                let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                return Err(Problem::unavailable(format!("容器构建或启动失败：{err}")));
+            }
+            Err(_) => {
+                let db = lock_db(&state)?;
+                let _ = scheduler::mark_instance_failed(
+                    &db,
+                    &prepared.instance_id,
+                    "runtime task panicked",
+                );
+                let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                return Err(Problem::unavailable("容器构建任务异常中止"));
+            }
+        }
+    }
+
+    let jti = ids::ulid("jti_");
+    let claims = RunClaims {
+        iss: format!("agentcluster-node:{}", state.signer.node_id()),
+        aud: GATEWAY_AUDIENCE.into(),
+        sub: prepared.run_id.clone(),
+        jti: jti.clone(),
+        iat: ids::now_secs(),
+        exp: prepared.deadline,
+        node_id: state.signer.node_id().to_owned(),
+        tenant_id: prepared.tenant_id.clone(),
+        workspace_id: prepared.workspace_id.clone(),
+        workspace_epoch: prepared.workspace_epoch,
+        instance_id: prepared.instance_id.clone(),
+        run_id: prepared.run_id.clone(),
+        user_id: prepared.user_id,
+        task_id: prepared.task_id,
+        agent_id: prepared.agent_id,
+        blueprint_key: prepared.blueprint_key,
+        source_id: prepared.source_id,
+    };
+    let jwt = match state.signer.sign(&claims) {
+        Ok(token) => token,
+        Err(err) => {
+            if let Ok(db) = state.db.lock() {
+                let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+            }
+            return Err(Problem::from_failure(err));
+        }
+    };
+
+    let driver = state.driver.clone();
+    let cname = prepared.container_name.clone();
+    let rid = prepared.run_id.clone();
+    let cidr = prepared.network.cidr.clone();
+    let delivered =
+        tokio::task::spawn_blocking(move || driver.deliver_run_token(&cname, &rid, &jwt, &cidr))
+            .await;
+    if !matches!(delivered, Ok(Ok(()))) {
+        let db = lock_db(&state)?;
+        let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+        state.cleanup.notify_one();
+        return Err(Problem::unavailable("向容器投递 Run JWT 凭证失败"));
+    }
+
+    let activated = {
+        let db = lock_db(&state)?;
+        scheduler::activate_execution(&db, &prepared.run_id, &jti)
+    };
+    let lease = match activated {
+        Ok(lease) => lease,
+        Err(err) => {
+            let driver = state.driver.clone();
+            let cname = prepared.container_name;
+            let rid = prepared.run_id;
+            let _ =
+                tokio::task::spawn_blocking(move || driver.remove_run_token(&cname, &rid)).await;
+            return Err(Problem::from_failure(err));
+        }
+    };
+    Ok((StatusCode::CREATED, Json(lease)))
+}
+
+async fn get_execution(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(run_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<ExecutionStatusView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    scheduler::get_execution(&db, &run_id)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
+async fn cancel_execution(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(run_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let stopping = {
+        let mut db = lock_db(&state)?;
+        scheduler::cancel_execution(&mut db, &run_id).map_err(Problem::from_failure)?
+    };
+    state.cleanup.notify_one();
+    if let Some((container_name, _)) = stopping {
+        let driver = state.driver.clone();
+        let rid = run_id.clone();
+        let _ = tokio::task::spawn_blocking(move || driver.stop_codex(&container_name, &rid)).await;
+        return Ok(StatusCode::ACCEPTED);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn openapi_json() -> String {
+    openapi::json()
+}

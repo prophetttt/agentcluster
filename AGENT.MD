@@ -1,23 +1,37 @@
 # Agentcluster 项目约定
 
-## 当前结构
+## 当前定位
 
-- `src/main.rs` 启动控制面，提供项目、LLM Source、Agent Nix 草稿和用量管理；`api-config` 管理默认模型网关配置。
-- `src/bin/model_gateway.rs` 启动独立模型网关，从 SQLite 读取 Source 和凭证，转发 OpenAI Chat Completions 与 Responses 请求并记录用量。
-- `src/gateway_store.rs`、`src/source_store.rs`、`src/api_config.rs` 管理 SQLite 数据。
-- `frontend/` 存放由 NGINX 提供的管理页面、样式和脚本；Rust 控制面只提供 API。
-- `nix/mk-agent.nix` 构建 skill、软件和 manifest 包；`src/instance_runtime.rs` 在 NixOS 宿主上构建系统并启动容器。
+本仓库已精简为面向多台 NixOS 宿主机的 **NixOS Runtime Node Agent**（单机运行时节点服务），只负责：
 
-## 目标与边界
+- 管理本机 `local_workspaces` 目录绑定与 `epoch` 防脑裂校验；
+- 维护本机 `br-agent` 上的租户私网 `/32` IPv4、共享 netns 和端口预留；
+- 构建并缓存 NixOS `agent.nix` 角色包镜像，按需启停、复用与回收 `nixos-container` 容器；
+- 通过本机 Ed25519 私钥签发短期 Run JWT 并投递到容器内 `/run/agentcluster/runs/<runId>.token`，同时对外暴露 `/internal/v1/jwks.json` 供远端 LLM Stream 网关验签；
+- 通过 systemd 与 Unix Socket 驱动容器内的 `codex-agent@<runId>.service` 执行单回合指令。
 
-目标是由网页与 SQLite 管理 Agent 生命周期，Nix 打包软件与 skill，运行时驱动创建实例。容器驱动已接入首次 Run。宿主通过 systemd 和 Unix Socket 按需启动 Codex App Server，执行单轮指令。NixOS 全链路、工具执行和完整资产授权仍待验收。不要将草稿保存描述为实际构建、资源授予或启动。
+用户认证（Auth）、全局项目/任务编排（Central Control Plane / Router）、上游 API 密钥与流式转发（LLM Stream Gateway）以及管理前端均拆到独立微服务和各自数据库中，本仓库不再包含这些模块。
 
-API 凭证统一存入 SQLite，不放进 Nix store、Git、skill 或日志。模型网关不转发客户端认证头；流开始后不重试。未收到供应商 usage 时将 token 保持未知。
+## 模块结构
+
+- `src/main.rs`：CLI 入口，支持 `serve`（保留 `control` 别名）、`pack`、`openapi`。
+- `src/node_api.rs`、`src/node_api/turns.rs`、`src/node_api/openapi.rs`：节点内部 HTTP API（`/healthz`、`/internal/v1/**`）与 OpenAPI 3.1 文档生成。
+- `src/run_token.rs`：节点级 Ed25519 密钥持久化、RFC 8037 JWKS 与 Run JWT 签发/验签。
+- `src/migrations.rs`、`migrations/0001_node_runtime.sql`：统一使用 `rusqlite` 管理的 6 张本机 SQLite `STRICT` 表（另含单例 `node_meta` 持久化 `draining` 状态）。
+- `src/scheduler.rs`、`src/network.rs`、`src/resources.rs`：工作区 `epoch` 校验、角色包缓存、容器池复用、租户私网 IP/端口互斥、cgroup 配额与运行时扩容。
+- `src/instance_runtime.rs`、`src/instance_runtime/user_network.rs`、`src/codex-service.nix`、`src/codex.rs`：NixOS 容器驱动、网络命名空间挂载、凭证投递与 Codex App Server 客户端。
+
+## 安全与约束
+
+- 上游供应商 API 凭证永不进入本节点、SQLite 或 Nix store；节点 HTTP 响应永不返回原始 Run JWT。
+- `AGENTCLUSTER_NODE_KEY_FILE` 保存 Ed25519 PKCS#8 私钥（`0600`），`/internal/v1/jwks.json` 只暴露公钥。
+- 停机维护前调用 `PUT /internal/v1/node/drain` 设为 `draining: true`，拒绝接新执行并等本地 `activeExecutions` 归零。
 
 ## 验证
 
 ```sh
 cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 nix flake check path:.
 ```

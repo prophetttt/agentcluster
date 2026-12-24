@@ -1,16 +1,16 @@
-//! Admission accounts for reserved ceilings, including containers still being
-//! built or awaiting destruction. Actual CPU and memory use is enforced by systemd.
-use crate::{credentials::Failure, workspace};
+//! Node-local tenant resource ceilings and live container cgroup limit updates.
+use crate::{ids::valid_id, network, problem::Failure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
     pub cpu_percent: u32,
     pub memory_bytes: i64,
     pub tasks_max: u32,
 }
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -21,7 +21,7 @@ impl Default for Limits {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Quota {
     pub max_instances: u32,
@@ -39,26 +39,97 @@ impl Default for Quota {
         }
     }
 }
-pub fn quota(db: &Connection, tenant: &str) -> rusqlite::Result<Quota> {
-    Ok(db.query_row("SELECT max_instances,max_cpu_percent,max_memory_bytes FROM tenant_quotas WHERE tenant_id=?",[tenant],
-        |r|Ok(Quota{max_instances:r.get(0)?,max_cpu_percent:r.get(1)?,max_memory_bytes:r.get(2)?})).optional()?.unwrap_or_default())
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceAllocationView {
+    pub instance_id: String,
+    pub container_name: String,
+    pub state: String,
+    pub cpu_percent: u32,
+    pub memory_bytes: i64,
+    pub tasks_max: u32,
+    pub changing: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantResourcesView {
+    pub tenant_id: String,
+    pub quota: Quota,
+    pub used_instances: u32,
+    pub used_cpu_percent: i64,
+    pub used_memory_bytes: i64,
+    pub instances: Vec<InstanceAllocationView>,
+}
+
+pub fn quota(db: &Connection, tenant_id: &str) -> rusqlite::Result<Quota> {
+    Ok(db
+        .query_row(
+            "SELECT max_instances, max_cpu_percent, max_memory_bytes
+             FROM local_tenant_networks WHERE tenant_id = ?1",
+            [tenant_id],
+            |r| {
+                Ok(Quota {
+                    max_instances: r.get(0)?,
+                    max_cpu_percent: r.get(1)?,
+                    max_memory_bytes: r.get(2)?,
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub fn get_summary(db: &Connection, tenant_id: &str) -> rusqlite::Result<TenantResourcesView> {
+    let q = quota(db, tenant_id)?;
+    let mut stmt = db.prepare(
+        "SELECT instance_id, container_name, state, cpu_percent, memory_bytes, tasks_max, changing
+         FROM instances
+         WHERE tenant_id = ?1 AND state IN ('preparing', 'running')
+         ORDER BY started_at ASC, instance_id ASC",
+    )?;
+    let instances = stmt
+        .query_map([tenant_id], |r| {
+            Ok(InstanceAllocationView {
+                instance_id: r.get(0)?,
+                container_name: r.get(1)?,
+                state: r.get(2)?,
+                cpu_percent: r.get(3)?,
+                memory_bytes: r.get(4)?,
+                tasks_max: r.get(5)?,
+                changing: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let used_instances = instances.len() as u32;
+    let used_cpu_percent = instances.iter().map(|i| i64::from(i.cpu_percent)).sum();
+    let used_memory_bytes = instances.iter().map(|i| i.memory_bytes).sum();
+    Ok(TenantResourcesView {
+        tenant_id: tenant_id.to_owned(),
+        quota: q,
+        used_instances,
+        used_cpu_percent,
+        used_memory_bytes,
+        instances,
+    })
 }
 
 fn check(
     db: &Connection,
-    tenant: &str,
+    tenant_id: &str,
     q: Quota,
     skip: Option<&str>,
     new: Option<Limits>,
 ) -> Result<(), Failure> {
-    let (count,cpu,memory,unknown):(u32,i64,i64,u32)=db.query_row(
-        "SELECT count(*),coalesce(sum(cpu_percent),0),coalesce(sum(memory_bytes),0),count(*)-count(cpu_percent)
-         FROM tenant_allocations WHERE tenant_id=?1 AND instance_id IS NOT ?2",
-        params![tenant,skip],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    if unknown != 0
-        || count > q.max_instances
-        || cpu > i64::from(q.max_cpu_percent)
-        || memory > q.max_memory_bytes
+    let (count, cpu, memory): (u32, i64, i64) = db.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(cpu_percent), 0), COALESCE(SUM(memory_bytes), 0)
+         FROM instances
+         WHERE tenant_id = ?1 AND state IN ('preparing', 'running') AND instance_id IS NOT ?2",
+        params![tenant_id, skip],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if count > q.max_instances || cpu > i64::from(q.max_cpu_percent) || memory > q.max_memory_bytes
     {
         return Err(Failure::Conflict);
     }
@@ -72,82 +143,110 @@ fn check(
     Ok(())
 }
 
-pub fn set_quota(db: &mut Connection, user: &str, q: Quota) -> Result<(), Failure> {
-    if !crate::source_store::valid_id(user) || q.max_memory_bytes < 0 {
+pub fn set_quota(db: &mut Connection, tenant_id: &str, q: Quota) -> Result<Quota, Failure> {
+    if !valid_id(tenant_id) || q.max_memory_bytes < 0 {
         return Err(Failure::Invalid);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let tenant = workspace::personal(&tx, user)?.tenant_id;
-    check(&tx, &tenant, q, None, None)?;
-    let changed=tx.execute("INSERT INTO tenant_quotas(tenant_id,max_instances,max_resident_instances,max_cpu_percent,max_memory_bytes)
-        VALUES (?,?,0,?,?) ON CONFLICT(tenant_id) DO UPDATE SET max_instances=excluded.max_instances,
-        max_cpu_percent=excluded.max_cpu_percent,max_memory_bytes=excluded.max_memory_bytes
-        WHERE max_resident_instances<=excluded.max_instances",
-        params![tenant,q.max_instances,q.max_cpu_percent,q.max_memory_bytes])?;
-    if changed != 1 {
-        return Err(Failure::Conflict);
-    }
+    network::ensure_tenant(&tx, tenant_id)?;
+    check(&tx, tenant_id, q, None, None)?;
+    tx.execute(
+        "UPDATE local_tenant_networks
+         SET max_instances = ?1, max_cpu_percent = ?2, max_memory_bytes = ?3, updated_at = unixepoch()
+         WHERE tenant_id = ?4",
+        params![q.max_instances, q.max_cpu_percent, q.max_memory_bytes, tenant_id],
+    )?;
     tx.commit()?;
-    Ok(())
+    Ok(q)
 }
 
-pub(crate) fn allocate(
-    tx: &rusqlite::Transaction<'_>,
-    tenant: &str,
-    id: &str,
-) -> Result<Limits, Failure> {
-    let q = quota(tx, tenant)?;
-    let mut l = Limits::default();
-    l.cpu_percent = l.cpu_percent.min(q.max_cpu_percent);
-    l.memory_bytes = l.memory_bytes.min(q.max_memory_bytes);
-    if l.cpu_percent == 0 || l.memory_bytes == 0 {
+pub(crate) fn compute_initial_limits(tx: &Connection, tenant_id: &str) -> Result<Limits, Failure> {
+    let q = quota(tx, tenant_id)?;
+    let mut limits = Limits::default();
+    limits.cpu_percent = limits.cpu_percent.min(q.max_cpu_percent);
+    limits.memory_bytes = limits.memory_bytes.min(q.max_memory_bytes);
+    if limits.cpu_percent == 0 || limits.memory_bytes == 0 {
         return Err(Failure::Conflict);
     }
-    check(tx, tenant, q, Some(id), Some(l))?;
-    tx.execute("INSERT INTO instance_limits(instance_id,cpu_percent,memory_bytes,tasks_max) VALUES (?,?,?,?)",
-        params![id,l.cpu_percent,l.memory_bytes,l.tasks_max])?;
-    Ok(l)
+    check(tx, tenant_id, q, None, Some(limits))?;
+    Ok(limits)
 }
 
-// Reserve the larger of old and new values before releasing the DB lock.
-// systemd can apply only some properties on failure. Keep this reservation
-// until a successful retry, including across a control process restart.
+/// Reserves `max(old, next)` before applying cgroup updates so partial systemd failures never overcommit.
 pub fn begin_resize(
     db: &mut Connection,
-    user: &str,
-    id: &str,
+    tenant_id: &str,
+    instance_id: &str,
     next: Limits,
 ) -> Result<(String, Limits, bool), Failure> {
     if next.cpu_percent == 0 || next.memory_bytes <= 0 || next.tasks_max == 0 {
         return Err(Failure::Invalid);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (name,tenant,old,retry):(String,String,Limits,bool)=tx.query_row(
-        "SELECT a.container_name,a.tenant_id,a.cpu_percent,a.memory_bytes,a.tasks_max,a.changing=2
-         FROM tenant_allocations a JOIN tenants t ON t.id=a.tenant_id
-         WHERE t.owner_user_id=? AND a.instance_id=? AND a.state='running' AND a.retired_at IS NULL
-         AND a.changing IN (0,2) AND EXISTS(SELECT 1 FROM agent_instances WHERE id=a.instance_id AND node_id='local')",
-        params![user,id],|r|Ok((r.get(0)?,r.get(1)?,Limits{cpu_percent:r.get(2)?,memory_bytes:r.get(3)?,tasks_max:r.get(4)?},r.get(5)?))).optional()?.ok_or(Failure::Conflict)?;
+    let (name, old, retry): (String, Limits, bool) = tx
+        .query_row(
+            "SELECT container_name, cpu_percent, memory_bytes, tasks_max, changing = 2
+             FROM instances
+             WHERE tenant_id = ?1 AND instance_id = ?2
+               AND state = 'running' AND retired_at IS NULL AND changing IN (0, 2)",
+            params![tenant_id, instance_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    Limits {
+                        cpu_percent: r.get(1)?,
+                        memory_bytes: r.get(2)?,
+                        tasks_max: r.get(3)?,
+                    },
+                    r.get(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(Failure::Conflict)?;
     let held = Limits {
         cpu_percent: old.cpu_percent.max(next.cpu_percent),
         memory_bytes: old.memory_bytes.max(next.memory_bytes),
         tasks_max: old.tasks_max.max(next.tasks_max),
     };
-    check(&tx, &tenant, quota(&tx, &tenant)?, Some(id), Some(held))?;
-    tx.execute("UPDATE instance_limits SET changing=1,cpu_percent=?,memory_bytes=?,tasks_max=? WHERE instance_id=?",
-        params![held.cpu_percent,held.memory_bytes,held.tasks_max,id])?;
+    check(
+        &tx,
+        tenant_id,
+        quota(&tx, tenant_id)?,
+        Some(instance_id),
+        Some(held),
+    )?;
+    tx.execute(
+        "UPDATE instances
+         SET changing = 1, cpu_percent = ?1, memory_bytes = ?2, tasks_max = ?3
+         WHERE instance_id = ?4",
+        params![
+            held.cpu_percent,
+            held.memory_bytes,
+            held.tasks_max,
+            instance_id
+        ],
+    )?;
     tx.commit()?;
     Ok((name, old, retry))
 }
 
-pub fn finish_resize(db: &Connection, id: &str, applied: Option<Limits>) -> rusqlite::Result<()> {
+pub fn finish_resize(
+    db: &Connection,
+    instance_id: &str,
+    applied: Option<Limits>,
+) -> rusqlite::Result<()> {
     let changed = if let Some(l) = applied {
-        db.execute("UPDATE instance_limits SET changing=0,cpu_percent=?,memory_bytes=?,tasks_max=? WHERE instance_id=? AND changing=1",
-            params![l.cpu_percent,l.memory_bytes,l.tasks_max,id])?
+        db.execute(
+            "UPDATE instances
+             SET changing = 0, cpu_percent = ?1, memory_bytes = ?2, tasks_max = ?3
+             WHERE instance_id = ?4 AND changing = 1",
+            params![l.cpu_percent, l.memory_bytes, l.tasks_max, instance_id],
+        )?
     } else {
         db.execute(
-            "UPDATE instance_limits SET changing=2 WHERE instance_id=? AND changing=1",
-            [id],
+            "UPDATE instances SET changing = 2 WHERE instance_id = ?1 AND changing = 1",
+            [instance_id],
         )?
     };
     if changed != 1 {
@@ -159,135 +258,81 @@ pub fn finish_resize(db: &Connection, id: &str, applied: Option<Limits>) -> rusq
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        revisions,
-        scheduler::{self, Start},
-        source_store,
-    };
+    use crate::migrations;
+
     #[test]
-    fn admission_and_resize_share_tenant_budget() {
-        let path = std::env::temp_dir().join(format!("ac-limits-{}.sqlite", std::process::id()));
-        source_store::save(
-            &path,
-            source_store::SourceInput {
-                id: "test".into(),
-                name: "test".into(),
-                protocol: "openai-chat".into(),
-                upstream_base: "https://example.org/v1".into(),
-                provider_key: None,
-            },
+    fn quota_and_resize_track_active_instances() {
+        let path = std::env::temp_dir().join(format!("ac-node-res-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut db = migrations::open(&path).unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef";
+        db.execute(
+            "INSERT INTO local_workspaces(workspace_id, tenant_id, storage_key, epoch) VALUES ('ws_1', 'ten_a', ?1, 1)",
+            [key],
         )
         .unwrap();
-        let mut db = Connection::open(&path).unwrap();
-        let blueprint = |name: &str| {
-            db.execute("INSERT INTO agent_blueprints(name,nix_file_name,nix_source,stream_loop_engine,llm_source_id,network_mode,filesystem_mode,package_files,runtime_settings) VALUES (?,'agent.nix','{}','engine','source:test','bridge','isolated','{}','{}')",[name]).unwrap();
-            let id = db.last_insert_rowid();
-            revisions::publish(&db, id).unwrap();
-            id
-        };
-        let first = blueprint("a");
-        let second = blueprint("b");
-        let ids = crate::installations::fixtures(&mut db, &["alice", "bob"], &[first, second]);
-        let req = |blueprint_id, user: &str, task: &str| Start {
-            user_agent_id: ids[&(user.into(), blueprint_id)].clone(),
-            project_id: None,
-            user_id: user.into(),
-            task_id: task.into(),
-            ttl_seconds: 60,
-        };
         let q = Quota {
             max_instances: 1,
             max_cpu_percent: 200,
             max_memory_bytes: 1024 << 20,
         };
-        set_quota(&mut db, "alice", q).unwrap();
-        let barrier = std::sync::Barrier::new(2);
-        let race = |id, task: &str| {
-            let mut db = Connection::open(&path).unwrap();
-            barrier.wait();
-            scheduler::prepare(&mut db, &req(id, "alice", task), Some("10.247.0.128/25"))
-        };
-        let a = std::thread::scope(|s| {
-            let one = s.spawn(|| race(first, "one"));
-            let two = s.spawn(|| race(second, "two"));
-            match (one.join().unwrap(), two.join().unwrap()) {
-                (Ok(a), Err(Failure::Conflict)) | (Err(Failure::Conflict), Ok(a)) => a,
-                _ => panic!("only one tenant slot available"),
-            }
-        });
-        assert_eq!(a.initial_limits, Some(Limits::default()));
-        let id = &a.instance_id;
-        scheduler::ready(&db, id, &a.container_name, "/nix/store/test").unwrap();
-        scheduler::prepare(
-            &mut db,
-            &req(first, "bob", "other"),
-            Some("10.247.0.128/25"),
+        set_quota(&mut db, "ten_a", q).unwrap();
+        db.execute(
+            "INSERT INTO revision_cache(revision_id, package_hash, package_files, engine_type, engine_executable, default_settings)
+             VALUES ('rev_1', 'hash', '{}', 'codex', 'codex', '{}')",
+            [],
         )
         .unwrap();
-        assert!(
-            set_quota(
-                &mut db,
-                "alice",
-                Quota {
-                    max_instances: 0,
-                    ..q
-                }
-            )
-            .is_err()
-        );
-        assert!(begin_resize(&mut db, "bob", id, Limits::default()).is_err());
-        assert!(
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let initial = compute_initial_limits(&tx, "ten_a").unwrap();
+        assert_eq!(initial, Limits::default());
+        tx.execute(
+            "INSERT INTO instances(instance_id, tenant_id, workspace_id, storage_key, pool_key, revision_id, config_hash, runtime_settings, container_name, assigned_cidr, cpu_percent, memory_bytes, tasks_max, state)
+             VALUES ('inst_1', 'ten_a', 'ws_1', ?1, 'default', 'rev_1', 'cfg', '{}', 'ac-00000001', '10.247.0.17/32', ?2, ?3, ?4, 'running')",
+            params![key, initial.cpu_percent, initial.memory_bytes, initial.tasks_max],
+        )
+        .unwrap();
+        assert_eq!(compute_initial_limits(&tx, "ten_a"), Err(Failure::Conflict));
+        tx.commit().unwrap();
+
+        // Exceeds tenant quota.
+        assert_eq!(
             begin_resize(
                 &mut db,
-                "alice",
-                id,
+                "ten_a",
+                "inst_1",
                 Limits {
-                    cpu_percent: 201,
+                    cpu_percent: 250,
                     ..Limits::default()
-                }
-            )
-            .is_err()
-        );
-        let bigger = Limits {
-            memory_bytes: 768 << 20,
-            ..Limits::default()
-        };
-        begin_resize(&mut db, "alice", id, bigger).unwrap();
-        assert!(begin_resize(&mut db, "alice", id, bigger).is_err());
-        finish_resize(&db, id, None).unwrap();
-        set_quota(
-            &mut db,
-            "alice",
-            Quota {
-                max_instances: 2,
-                ..q
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            scheduler::prepare(
-                &mut db,
-                &req(second, "alice", "more"),
-                Some("10.247.0.128/25")
+                },
             ),
             Err(Failure::Conflict)
-        ));
-        begin_resize(&mut db, "alice", id, Limits::default()).unwrap();
-        finish_resize(&db, id, Some(Limits::default())).unwrap();
-        let other = scheduler::prepare(
-            &mut db,
-            &req(second, "alice", "more"),
-            Some("10.247.0.128/25"),
-        )
-        .unwrap();
-        scheduler::failed(&db, &other.instance_id, "test").unwrap();
-        scheduler::prepare(
-            &mut db,
-            &req(first, "alice", "again"),
-            Some("10.247.0.128/25"),
-        )
-        .unwrap();
+        );
+
+        let bigger = Limits {
+            cpu_percent: 150,
+            memory_bytes: 768 << 20,
+            tasks_max: 256,
+        };
+        let (name, old, retry) = begin_resize(&mut db, "ten_a", "inst_1", bigger).unwrap();
+        assert_eq!(name, "ac-00000001");
+        assert_eq!(old, Limits::default());
+        assert!(!retry);
+        // Simulate failure leaving instance in changing=2.
+        finish_resize(&db, "inst_1", None).unwrap();
+        let (_, _, retry) = begin_resize(&mut db, "ten_a", "inst_1", bigger).unwrap();
+        assert!(retry);
+        finish_resize(&db, "inst_1", Some(bigger)).unwrap();
+
+        let summary = get_summary(&db, "ten_a").unwrap();
+        assert_eq!(summary.used_instances, 1);
+        assert_eq!(summary.used_cpu_percent, 150);
+        assert_eq!(summary.used_memory_bytes, 768 << 20);
+
         drop(db);
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

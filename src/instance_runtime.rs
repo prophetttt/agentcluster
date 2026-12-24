@@ -1,5 +1,5 @@
 use crate::blueprint::{Package, Settings};
-use agentcluster::{resources::Limits, scheduler::UserNetwork};
+use crate::{resources::Limits, scheduler::UserNetwork};
 use ring::digest::{SHA256, digest};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -94,10 +94,35 @@ fn system_flake(flake_ref: &str, system: &str) -> String {
 }
 
 fn run_token_path(run_id: &str) -> Result<String, RuntimeError> {
-    if run_id.len() != 32 || !run_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::ids::valid_run_id(run_id) {
         return Err("invalid run id".into());
     }
     Ok(format!("/run/agentcluster/runs/{run_id}.token"))
+}
+
+pub fn purge_workspace_dir(root: &std::path::Path, key: &str) -> Result<(), RuntimeError> {
+    if !crate::ids::valid_storage_key(key) {
+        return Err("invalid workspace key".into());
+    }
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    let root = root.canonicalize()?;
+    let base = root.join("workspaces");
+    if !base.try_exists()? {
+        return Ok(());
+    }
+    if base.is_symlink() {
+        return Err("invalid workspace base directory".into());
+    }
+    let target = base.join(key);
+    if target.is_symlink() {
+        return Err("invalid workspace directory".into());
+    }
+    if target.try_exists()? {
+        fs::remove_dir_all(&target)?;
+    }
+    Ok(())
 }
 
 pub struct Provision {
@@ -252,17 +277,8 @@ impl RuntimeDriver for LocalNixos {
             let base = std::env::var("AGENTCLUSTER_GATEWAY_URL").map_err(
                 |_| "Codex requires AGENTCLUSTER_GATEWAY_URL (container-reachable OpenAI base URL)",
             )?;
-            let url = reqwest::Url::parse(&base)?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || !matches!(url.path(), "/providers/openai/v1" | "/providers/openai/v1/")
-            {
-                return Err("invalid AGENTCLUSTER_GATEWAY_URL".into());
-            }
-            build_inputs["gatewayUrl"] = url.as_str().trim_end_matches('/').into();
+            let normalized = validate_gateway_url(&base)?;
+            build_inputs["gatewayUrl"] = normalized.into();
         }
         let source = serde_json::to_vec(&(&package.files, &build_inputs, &flake, service))?;
         let hash = digest(&SHA256, &source);
@@ -389,9 +405,10 @@ impl RuntimeDriver for LocalNixos {
         }
         user_network::verify(name, assigned_cidr)?;
         let guest_path = run_token_path(run_id)?;
-        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid gateway token".into());
+        if !valid_jwt_token(token) {
+            return Err("invalid run JWT token".into());
         }
+        let _ = self.remove_run_token(name, run_id);
         guest_command(
             name,
             "install",
@@ -428,6 +445,7 @@ mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
         #[cfg(unix)]
         fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
         let host_path = staging.join(format!("{name}-{run_id}"));
+        let _ = fs::remove_file(&host_path);
         let mut file = fs::OpenOptions::new();
         file.write(true).create_new(true);
         #[cfg(unix)]
@@ -529,6 +547,35 @@ mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
     }
 }
 
+fn valid_jwt_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 4096
+        && token.split('.').count() == 3
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_gateway_url(base: &str) -> Result<String, RuntimeError> {
+    if base.contains('#') {
+        return Err("invalid AGENTCLUSTER_GATEWAY_URL".into());
+    }
+    let uri: axum::http::Uri = base
+        .parse()
+        .map_err(|_| "invalid AGENTCLUSTER_GATEWAY_URL")?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err("invalid AGENTCLUSTER_GATEWAY_URL".into());
+    }
+    let auth = uri.authority().ok_or("invalid AGENTCLUSTER_GATEWAY_URL")?;
+    if auth.as_str().contains('@') || auth.host().is_empty() {
+        return Err("invalid AGENTCLUSTER_GATEWAY_URL".into());
+    }
+    if uri.query().is_some() || uri.path().is_empty() || uri.path() == "/" {
+        return Err("invalid AGENTCLUSTER_GATEWAY_URL".into());
+    }
+    Ok(base.trim_end_matches('/').to_owned())
+}
+
 fn codex_exit_reason(status: &str) -> Option<&'static str> {
     if !status
         .lines()
@@ -570,11 +617,38 @@ fn detects_early_service_exit_without_rejecting_startup() {
 }
 
 #[test]
+fn gateway_url_and_jwt_validation() {
+    assert_eq!(
+        validate_gateway_url("http://10.247.0.1:8787/providers/openai/v1/").unwrap(),
+        "http://10.247.0.1:8787/providers/openai/v1"
+    );
+    assert_eq!(
+        validate_gateway_url("https://gw.example.internal/v1").unwrap(),
+        "https://gw.example.internal/v1"
+    );
+    for bad in [
+        "ftp://gw.internal/v1",
+        "http://user:pass@gw.internal/v1",
+        "http://gw.internal/",
+        "http://gw.internal/v1?foo=1",
+        "http://gw.internal/v1#frag",
+    ] {
+        assert!(validate_gateway_url(bad).is_err(), "{bad}");
+    }
+    assert!(valid_jwt_token("aaa.bbb.ccc"));
+    assert!(!valid_jwt_token("not-a-jwt"));
+    assert!(!valid_jwt_token("a.b.c.d"));
+    assert!(!valid_jwt_token("a.b.c$"));
+}
+
+#[test]
 fn generated_system_and_codex_unit_parse_as_nix() {
     for source in [
         system_flake("path:/nix/store/test", "aarch64-linux"),
         include_str!("codex-service.nix").to_owned(),
+        include_str!("../flake.nix").to_owned(),
         include_str!("../nix/mk-agent.nix").to_owned(),
+        include_str!("../nix/mk-agent-container.nix").to_owned(),
         include_str!("../nix/agent-module.nix").to_owned(),
         include_str!("../tests/nix/checks.nix").to_owned(),
     ] {

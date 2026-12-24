@@ -1,4 +1,4 @@
-//! Stable prefixed ULIDs, RFC 3339 timestamps, and SHA-256 helpers using `ring`.
+//! Stable identifiers, validation helpers, timestamps, and base64url/SHA-256 helpers using `ring`.
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -21,7 +21,7 @@ pub fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
-/// Generates a 26-character Crockford Base32 ULID prefixed with `prefix` (e.g. `"usr_"`).
+/// Generates a 26-character Crockford Base32 ULID prefixed with `prefix` (e.g. `"run_"`).
 pub fn ulid(prefix: &str) -> String {
     let mut bytes = [0u8; 16];
     let ts = now_millis();
@@ -43,6 +43,43 @@ pub fn ulid(prefix: &str) -> String {
     out
 }
 
+pub fn random_hex(byte_len: usize) -> Result<String, &'static str> {
+    let mut bytes = vec![0u8; byte_len];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "system RNG failed")?;
+    let mut out = String::with_capacity(byte_len * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn valid_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn valid_storage_key(key: &str) -> bool {
+    key.len() == 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let hash = digest::digest(&digest::SHA256, data);
     let mut out = String::with_capacity(hash.as_ref().len() * 2);
@@ -50,32 +87,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-/// Format unix epoch seconds as RFC 3339 UTC string (e.g. `2026-12-24T01:00:00Z`).
-pub fn format_rfc3339(epoch: i64) -> String {
-    let days = epoch.div_euclid(86_400);
-    let secs_of_day = epoch.rem_euclid(86_400);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-
-    // Howard Hinnant's civil_from_days algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-pub fn opt_rfc3339(epoch: Option<i64>) -> Option<String> {
-    epoch.map(format_rfc3339)
 }
 
 pub fn base64url_encode(input: &[u8]) -> String {
@@ -137,22 +148,30 @@ mod tests {
 
     #[test]
     fn ulid_has_prefix_and_length() {
-        let a = ulid("tsk_");
-        let b = ulid("tsk_");
-        assert!(a.starts_with("tsk_"));
+        let a = ulid("run_");
+        let b = ulid("run_");
+        assert!(a.starts_with("run_"));
         assert_eq!(a.len(), 30);
         assert_ne!(a, b);
     }
 
     #[test]
-    fn rfc3339_epoch_formatting() {
-        assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_rfc3339(1_798_074_000), "2026-12-24T01:00:00Z");
+    fn id_validators_reject_unsafe_values() {
+        assert!(valid_id("ws-1.prod_01"));
+        assert!(!valid_id(""));
+        assert!(!valid_id("."));
+        assert!(!valid_id(".."));
+        assert!(!valid_id("a/b"));
+        assert!(valid_run_id("run_01JABC-xyz"));
+        assert!(!valid_run_id("run.1"));
+        assert!(!valid_run_id("run/1"));
+        assert!(valid_storage_key(&random_hex(16).unwrap()));
+        assert!(!valid_storage_key("ABCDEF0123456789abcdef0123456789"));
     }
 
     #[test]
     fn base64url_roundtrip() {
-        for data in [&b""[..], b"a", b"ab", b"abc", b"{\"sub\":\"usr_1\"}"] {
+        for data in [&b""[..], b"a", b"ab", b"abc", b"{\"sub\":\"run_1\"}"] {
             let encoded = base64url_encode(data);
             assert_eq!(base64url_decode(&encoded).as_deref(), Some(data));
         }
