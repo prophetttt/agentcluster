@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agentcluster · 工作区与调试台</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">A</div>
+        <div class="brand-text">
+          <div class="brand-name">agent<span>cluster</span></div>
+          <div class="brand-sub">Control Plane v1</div>
+        </div>
+      </div>
+
+      <nav class="nav-group" aria-label="工作区">
+        <div class="nav-label">工作区</div>
+        <button class="nav-item active" data-view="workspace" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+          <span>Workspace</span>
+          <span class="nav-pill" id="nav-agent-count">0</span>
+        </button>
+        <button class="nav-item" data-view="agents" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7v10l8 4 8-4V7l-8-4Z"/><path d="M4 7l8 4 8-4M12 11v10"/></svg>
+          <span>Agent 列表与导入</span>
+        </button>
+        <button class="nav-item" data-view="tasks" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>
+          <span>任务与运行</span>
+          <span class="nav-pill" id="nav-task-count">0</span>
+        </button>
+      </nav>
+
+      <nav class="nav-group" aria-label="管理与调试" id="admin-nav-group">
+        <div class="nav-label">管理员专用 <span class="badge-mini admin">ADMIN</span></div>
+        <button class="nav-item" data-view="debug" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 9-3 3 3 3M16 9l3 3-3 3M13 6l-2 12"/></svg>
+          <span>调试面板</span>
+          <span class="nav-dot" id="nav-live-dot" hidden></span>
+        </button>
+        <button class="nav-item" data-view="audit" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+          <span>审计与实例</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="quota-card" id="sidebar-quota">
+          <div class="quota-title">
+            <span>资源配额</span>
+            <span id="quota-cidr">—</span>
+          </div>
+          <div class="quota-meter">
+            <div class="quota-bar"><span id="quota-inst-bar" style="width:0%"></span></div>
+            <div class="quota-meta"><span>实例</span><span id="quota-inst-text">0 / 0</span></div>
+          </div>
+          <div class="quota-meter">
+            <div class="quota-bar"><span id="quota-cpu-bar" style="width:0%"></span></div>
+            <div class="quota-meta"><span>CPU</span><span id="quota-cpu-text">0% / 0%</span></div>
+          </div>
+          <div class="quota-meter">
+            <div class="quota-bar"><span id="quota-mem-bar" style="width:0%"></span></div>
+            <div class="quota-meta"><span>内存</span><span id="quota-mem-text">0 / 0</span></div>
+          </div>
+        </div>
+
+        <button class="user-card" id="user-card-btn" type="button" title="点击切换权限预览或配置 API">
+          <div class="avatar" id="user-avatar">AD</div>
+          <div class="user-info">
+            <div class="user-name" id="user-display-name">默认管理员</div>
+            <div class="user-roles" id="user-roles-text">admin · user</div>
+          </div>
+          <span class="chevron" aria-hidden="true">⋯</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu-btn" id="mobile-menu-btn" type="button" aria-label="展开导航">☰</button>
+          <div>
+            <h1 class="page-title" id="page-title">Workspace 工作区</h1>
+            <p class="page-subtitle" id="page-subtitle">浏览 /workspace 目录内容，选择已导入的 Agent 并个性化配置后实例化</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="mode-badge" id="api-mode-btn" type="button" title="API 连接模式设置">
+            <span class="mode-dot"></span>
+            <span id="api-mode-text">本地模拟 · OpenAPI v1</span>
+          </button>
+          <button class="btn secondary small" id="quick-import-btn" type="button">＋ 导入 agent.nix</button>
+          <button class="btn primary small" id="quick-debug-btn" type="button">打开调试台</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- ==================== VIEW 1: WORKSPACE ==================== -->
+        <section class="view active" id="view-workspace" data-view-panel="workspace">
+          <!-- Workspace summary bar -->
+          <div class="stats-row">
+            <div class="stat-card">
+              <div class="stat-label">当前用户</div>
+              <div class="stat-value" id="ws-user-handle">admin</div>
+              <div class="stat-note" id="ws-user-roles">权限：admin, user（免登录默认）</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Workspace 文件</div>
+              <div class="stat-value" id="ws-file-count">0</div>
+              <div class="stat-note">挂载路径 /workspace（持久化）</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">已导入 Agent</div>
+              <div class="stat-value" id="ws-blueprint-count">0</div>
+              <div class="stat-note" id="ws-installed-count">已实例化配置 0 个</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Token 用量 (已知)</div>
+              <div class="stat-value" id="ws-token-count">0</div>
+              <div class="stat-note" id="ws-req-count">请求 0 次</div>
+            </div>
+          </div>
+
+          <div class="workspace-grid">
+            <!-- Left: /workspace Folder Explorer -->
+            <div class="card explorer-card">
+              <div class="card-header">
+                <div>
+                  <h2>Workspace 文件夹</h2>
+                  <div class="breadcrumbs" id="ws-breadcrumbs"></div>
+                </div>
+                <div class="actions">
+                  <label class="btn ghost small file-label">
+                    上传文件
+                    <input type="file" id="ws-upload-file" multiple hidden>
+                  </label>
+                  <button class="btn ghost small" id="ws-new-folder-btn" type="button">新建文件夹</button>
+                  <button class="btn ghost small" id="ws-new-file-btn" type="button">新建文件</button>
+                </div>
+              </div>
+              <div class="explorer-body">
+                <div class="file-list" id="ws-file-list" role="list"></div>
+                <div class="file-preview" id="ws-file-preview">
+                  <div class="file-preview-empty">选择左侧文件以查看或编辑内容</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Project Selector & Quick Actions -->
+            <div class="card projects-card">
+              <div class="card-header">
+                <div>
+                  <h2>项目空间</h2>
+                  <p class="card-desc">GET / POST /api/v1/me/projects</p>
+                </div>
+                <button class="btn ghost small" id="ws-new-project-btn" type="button">＋ 项目</button>
+              </div>
+              <div class="project-list" id="ws-project-list"></div>
+
+              <div class="divider"></div>
+              <div class="card-header compact">
+                <h3>已安装的 Agent 配置</h3>
+                <button class="link-btn" data-goto="agents" type="button">管理全部 →</button>
+              </div>
+              <div class="installation-mini-list" id="ws-installation-list"></div>
+            </div>
+          </div>
+
+          <!-- Bottom: Imported Agents Gallery with Pre-instantiation Customization -->
+          <div class="card section-card">
+            <div class="card-header">
+              <div>
+                <h2>可选 Agent（选择个性化内容后实例化）</h2>
+                <p class="card-desc">来自已导入的 agent.nix 蓝图，点击「配置并实例化」可在启动前自定义模型、环境变量、端口与空闲回收策略。</p>
+              </div>
+              <div class="actions">
+                <input class="search-input" id="ws-agent-search" type="search" placeholder="搜索 Agent 名称、软件、描述…">
+                <button class="btn secondary small" id="ws-import-nix-btn" type="button">导入 agent.nix</button>
+              </div>
+            </div>
+            <div class="agent-grid" id="ws-agent-grid"></div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2: AGENTS & IMPORT ==================== -->
+        <section class="view" id="view-agents" data-view-panel="agents">
+          <div class="two-col">
+            <!-- Importer -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>导入 agent.nix 到 Agent 列表</h2>
+                  <p class="card-desc">支持直接粘贴 Nix 代码、选择本地 .nix / .agent.json 文件或整个目录</p>
+                </div>
+                <div class="actions">
+                  <button class="btn ghost small" id="load-sample-codex" type="button">载入 codex 示例</button>
+                  <button class="btn ghost small" id="load-sample-douyin" type="button">载入 douyin 示例</button>
+                </div>
+              </div>
+
+              <div class="import-dropzone" id="nix-dropzone">
+                <div class="dropzone-text">
+                  <strong>拖拽 agent.nix / 目录到此处，或选择来源</strong>
+                  <span>解析后将自动提取 metadata、engine、software、skills、network 与 instancePolicy</span>
+                </div>
+                <div class="actions center">
+                  <label class="btn secondary small file-label">
+                    选择 .nix / .json
+                    <input id="import-nix-file" type="file" accept=".nix,.json" hidden>
+                  </label>
+                  <label class="btn secondary small file-label">
+                    选择 Agent 目录
+                    <input id="import-nix-dir" type="file" webkitdirectory multiple hidden>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row" style="margin-top:14px">
+                <label class="field">
+                  <span>Blueprint Key（可选，默认取 metadata.name）</span>
+                  <input id="import-key" type="text" placeholder="例如 douyin-agent" maxlength="64">
+                </label>
+                <label class="field">
+                  <span>显示名称（可选）</span>
+                  <input id="import-display-name" type="text" placeholder="例如 抖音数据分析" maxlength="100">
+                </label>
+              </div>
+
+              <label class="field" style="margin-top:12px">
+                <span>agent.nix 内容</span>
+                <textarea id="import-nix-source" class="code-input" spellcheck="false" rows="12" placeholder="{ pkgs, ... }:&#10;{&#10;  schemaVersion = 1;&#10;  metadata = {&#10;    name = &quot;my-agent&quot;;&#10;    displayName = &quot;我的助手&quot;;&#10;    version = &quot;1.0.0&quot;;&#10;    description = &quot;自定义 Agent&quot;;&#10;  };&#10;  engine = {&#10;    type = &quot;codex&quot;;&#10;    executable = &quot;codex&quot;;&#10;  };&#10;  software = with pkgs; [ curl jq ];&#10;  ...&#10;}"></textarea>
+              </label>
+
+              <div id="import-extra-files" class="note-line"></div>
+              <div id="import-preview-box" class="parse-preview" hidden></div>
+
+              <div class="actions right" style="margin-top:14px">
+                <button class="btn secondary" id="import-parse-btn" type="button">解析预览</button>
+                <button class="btn primary" id="import-submit-btn" type="button">导入到 Agent 列表</button>
+              </div>
+            </div>
+
+            <!-- Imported Blueprints List -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>已导入 Agent 列表</h2>
+                  <p class="card-desc">GET /api/v1/me/blueprints</p>
+                </div>
+                <span class="pill" id="agents-list-count">0 个</span>
+              </div>
+              <div class="blueprint-list" id="agents-blueprint-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: TASKS & RUNS ==================== -->
+        <section class="view" id="view-tasks" data-view-panel="tasks">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>任务与运行记录</h2>
+                <p class="card-desc">GET /api/v1/me/tasks · 支持重试、取消、验收与查看 Run 事件时间线</p>
+              </div>
+              <div class="actions">
+                <select id="task-state-filter" class="select-compact" aria-label="状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="queued">queued</option>
+                  <option value="running">running</option>
+                  <option value="blocked">blocked</option>
+                  <option value="delivered">delivered</option>
+                  <option value="failed">failed</option>
+                  <option value="cancelled">cancelled</option>
+                </select>
+                <button class="btn secondary small" id="refresh-tasks-btn" type="button">刷新</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>任务</th>
+                    <th>Agent 安装</th>
+                    <th>状态</th>
+                    <th>尝试 / 验收</th>
+                    <th>更新时间</th>
+                    <th class="text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tasks-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: DEBUG PANEL (ADMIN ONLY) ==================== -->
+        <section class="view" id="view-debug" data-view-panel="debug">
+          <div class="admin-lock-banner" id="debug-lock-banner" hidden>
+            <div class="lock-icon" aria-hidden="true">🔒</div>
+            <div>
+              <h3>调试面板仅限管理员访问</h3>
+              <p>当前预览角色缺少 <code>admin</code> 权限。请点击左下角用户卡片恢复「管理员 && 用户」权限。</p>
+            </div>
+            <button class="btn primary small" id="restore-admin-btn" type="button">恢复管理员权限</button>
+          </div>
+
+          <div id="debug-workspace">
+            <div class="debug-layout">
+              <!-- Left Column: Manual Instantiate & Instances List -->
+              <div class="debug-sidebar card">
+                <div class="card-header compact">
+                  <div>
+                    <h2>手动实例化 Agent <span class="badge-mini admin">ADMIN</span></h2>
+                    <p class="card-desc">创建调试实例并在容器环境中交互排障</p>
+                  </div>
+                </div>
+
+                <form id="debug-launch-form" class="stack-sm">
+                  <label class="field">
+                    <span>选择 Agent（来自已导入列表）</span>
+                    <select id="dbg-blueprint-select" required></select>
+                  </label>
+                  <div class="field-row">
+                    <label class="field">
+                      <span>模型 (override)</span>
+                      <input id="dbg-model" type="text" placeholder="默认跟随蓝图">
+                    </label>
+                    <label class="field">
+                      <span>TTL (秒)</span>
+                      <input id="dbg-ttl" type="number" min="60" max="86400" value="1800">
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>附加环境变量 (KEY=VALUE，每行一条)</span>
+                    <textarea id="dbg-env" class="code-input" rows="3" placeholder="DEBUG=1&#10;LOG_LEVEL=debug"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>调试目标 / 初始说明</span>
+                    <input id="dbg-goal" type="text" value="进入交互式调试模式，检查软件环境与 /workspace 文件">
+                  </label>
+                  <button class="btn primary" id="dbg-launch-btn" type="submit">🚀 手动实例化并进入对话</button>
+                </form>
+
+                <div class="divider"></div>
+
+                <div class="card-header compact">
+                  <h3>活动 / 历史实例</h3>
+                  <span class="pill" id="dbg-run-count">0</span>
+                </div>
+                <div class="run-list" id="dbg-run-list"></div>
+              </div>
+
+              <!-- Center Column: Interactive Chat with Agent Instance -->
+              <div class="debug-chat card">
+                <div class="chat-header">
+                  <div>
+                    <div class="chat-title-row">
+                      <h2 id="dbg-active-title">尚未选择实例</h2>
+                      <span class="status-pill muted" id="dbg-active-phase">—</span>
+                    </div>
+                    <div class="chat-meta" id="dbg-active-meta">请在左侧手动实例化一个 Agent 或选择已有实例开始对话与调试</div>
+                  </div>
+                  <div class="actions">
+                    <button class="btn ghost small" id="dbg-probe-btn" type="button" disabled>一键自检软件</button>
+                    <button class="btn danger small" id="dbg-cancel-run-btn" type="button" disabled>停止实例</button>
+                  </div>
+                </div>
+
+                <div class="chat-quick-bar" id="dbg-quick-bar">
+                  <span class="quick-label">快捷调试指令：</span>
+                  <button class="chip" data-prompt="请检查当前实例中安装的所有软件版本与可执行路径" type="button">检查软件版本</button>
+                  <button class="chip" data-prompt="列出 /workspace 目录中的所有文件并简述内容" type="button">列出 /workspace</button>
+                  <button class="chip" data-prompt="输出当前生效的环境变量与网络配置（隐藏密钥）" type="button">检查环境与网络</button>
+                  <button class="chip" data-prompt="运行一次引擎自检并汇报诊断结果" type="button">引擎自检</button>
+                </div>
+
+                <div class="chat-messages" id="dbg-chat-messages">
+                  <div class="chat-empty">
+                    <div class="chat-empty-icon">⌨️</div>
+                    <h3>实例交互调试终端</h3>
+                    <p>实例化 Agent 后，你可以直接在这里发送自然语言或调试指令，验证软件安装、Skill、环境变量、/workspace 挂载与事件回写。</p>
+                  </div>
+                </div>
+
+                <form class="chat-composer" id="dbg-chat-form">
+                  <textarea id="dbg-chat-input" rows="2" placeholder="向当前 Agent 实例发送调试消息… (Enter 发送，Shift+Enter 换行)" disabled></textarea>
+                  <div class="composer-actions">
+                    <span class="composer-hint" id="dbg-composer-hint">未连接实例</span>
+                    <button class="btn primary" id="dbg-send-btn" type="submit" disabled>发送</button>
+                  </div>
+                </form>
+              </div>
+
+              <!-- Right Column: Software Debugger / Events / Run JSON -->
+              <div class="debug-inspector card">
+                <div class="tab-bar" role="tablist">
+                  <button class="tab-btn active" data-dbg-tab="software" type="button" role="tab">软件与环境</button>
+                  <button class="tab-btn" data-dbg-tab="events" type="button" role="tab">事件流</button>
+                  <button class="tab-btn" data-dbg-tab="json" type="button" role="tab">Run JSON</button>
+                </div>
+
+                <div class="tab-panel active" id="dbg-tab-software"></div>
+                <div class="tab-panel" id="dbg-tab-events"></div>
+                <div class="tab-panel" id="dbg-tab-json"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 5: AUDIT & ADMIN INSTANCES ==================== -->
+        <section class="view" id="view-audit" data-view-panel="audit">
+          <div class="admin-lock-banner" id="audit-lock-banner" hidden>
+            <div class="lock-icon" aria-hidden="true">🔒</div>
+            <div>
+              <h3>审计与实例视图仅限管理员访问</h3>
+              <p>当前预览角色缺少 <code>admin</code> 权限。</p>
+            </div>
+          </div>
+          <div id="audit-content" class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>用户实例总览</h2>
+                  <p class="card-desc">GET /api/v1/admin/users/{userId}/instances</p>
+                </div>
+                <button class="btn secondary small" id="refresh-audit-btn" type="button">刷新</button>
+              </div>
+              <div id="admin-instances-list" class="stack-sm"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>平台审计日志</h2>
+                  <p class="card-desc">GET /api/v1/admin/audit-log</p>
+                </div>
+              </div>
+              <div id="admin-audit-list" class="audit-list"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ==================== DRAWER: PRE-INSTANTIATION CUSTOMIZATION ==================== -->
+  <div class="drawer-backdrop" id="customize-backdrop" hidden></div>
+  <aside class="drawer" id="customize-drawer" aria-label="个性化配置与实例化" hidden>
+    <div class="drawer-header">
+      <div>
+        <div class="eyebrow">实例化前个性化配置</div>
+        <h2 id="cust-title">Agent</h2>
+        <p class="card-desc" id="cust-subtitle"></p>
+      </div>
+      <button class="icon-btn" id="cust-close-btn" type="button" aria-label="关闭">✕</button>
+    </div>
+
+    <form id="cust-form" class="drawer-body">
+      <div class="info-strip" id="cust-summary-strip"></div>
+
+      <div class="field-row">
+        <label class="field">
+          <span>实例配置名称 (displayName)</span>
+          <input id="cust-display-name" type="text" required maxlength="100">
+        </label>
+        <label class="field">
+          <span>所属项目 (projectId)</span>
+          <select id="cust-project"></select>
+        </label>
+      </div>
+
+      <div class="field-row">
+        <label class="field">
+          <span>LLM 模型 (overrides.model)</span>
+          <input id="cust-model" type="text" placeholder="跟随蓝图默认">
+        </label>
+        <label class="field">
+          <span>LLM Source (overrides.sourceRef)</span>
+          <select id="cust-source">
+            <option value="">跟随蓝图默认</option>
+            <option value="default-gateway">default-gateway (内置网关)</option>
+            <option value="openai-prod">openai-prod</option>
+            <option value="anthropic-relay">anthropic-relay</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="field-row">
+        <label class="field">
+          <span>空闲回收超时 (秒)</span>
+          <input id="cust-idle" type="number" min="0" max="86400" placeholder="跟随蓝图">
+        </label>
+        <label class="field">
+          <span>空闲后自动销毁实例</span>
+          <select id="cust-destroy">
+            <option value="">跟随蓝图</option>
+            <option value="true">开启 (true)</option>
+            <option value="false">关闭 (false)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="field">
+        <div class="field-label-row">
+          <span>个性化环境变量 (overrides.environment)</span>
+          <button class="link-btn" id="cust-add-env-btn" type="button">＋ 添加变量</button>
+        </div>
+        <div id="cust-env-rows" class="kv-list"></div>
+      </div>
+
+      <div class="field">
+        <span>端口映射覆盖 (overrides.ports)</span>
+        <div id="cust-port-rows" class="kv-list"></div>
+      </div>
+
+      <div class="field">
+        <span>任务目标（若立即启动）</span>
+        <textarea id="cust-goal" rows="2" placeholder="例如：分析 /workspace 中的数据文件并生成摘要报告"></textarea>
+      </div>
+
+      <details class="json-details">
+        <summary>预览生效配置与 OpenAPI 请求体</summary>
+        <pre class="code-block" id="cust-json-preview"></pre>
+      </details>
+
+      <div class="drawer-footer">
+        <button class="btn secondary" id="cust-save-only-btn" type="button">仅保存配置 (Installation)</button>
+        <button class="btn primary" id="cust-launch-btn" type="submit">保存并立即实例化</button>
+        <button class="btn ghost" id="cust-launch-debug-btn" type="button">实例化并在调试台打开</button>
+      </div>
+    </form>
+  </aside>
+
+  <!-- ==================== MODAL: API / ROLE SETTINGS ==================== -->
+  <div class="modal-backdrop" id="settings-backdrop" hidden></div>
+  <div class="modal" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+    <div class="modal-header">
+      <h2 id="settings-title">连接与权限设置</h2>
+      <button class="icon-btn" id="settings-close-btn" type="button" aria-label="关闭">✕</button>
+    </div>
+    <form id="settings-form" class="modal-body stack-sm">
+      <div class="notice">
+        当前版本<strong>暂时没有用户验证</strong>，默认以 <code>admin</code> &amp;&amp; <code>user</code> 双重权限直接进入工作区。
+      </div>
+
+      <label class="field">
+        <span>运行模式</span>
+        <select id="cfg-mode">
+          <option value="mock">本地模拟模式（推荐 · 离线可用 · 遵循 OpenAPI v1 结构）</option>
+          <option value="live">连接真实后端 API（/api/v1/me/** · /api/v1/admin/**）</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>后端 Base URL（仅真实后端模式）</span>
+        <input id="cfg-base-url" type="url" placeholder="http://127.0.0.1:8080">
+      </label>
+
+      <label class="field">
+        <span>可选 Bearer Token（真实后端开启鉴权时填写）</span>
+        <input id="cfg-token" type="password" autocomplete="off" placeholder="留空表示免验证请求">
+      </label>
+
+      <label class="field">
+        <span>角色权限预览</span>
+        <select id="cfg-role-mode">
+          <option value="admin_user">默认：管理员 && 用户 (admin, user)</option>
+          <option value="user_only">仅普通用户 (user · 用于验证隐藏调试面板)</option>
+        </select>
+      </label>
+
+      <div class="modal-footer">
+        <button class="btn danger ghost" id="cfg-reset-mock-btn" type="button">重置模拟数据</button>
+        <div class="actions">
+          <button class="btn secondary" id="cfg-cancel-btn" type="button">取消</button>
+          <button class="btn primary" type="submit">保存设置</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script src="./nix-parser.js"></script>
+  <script src="./api.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
