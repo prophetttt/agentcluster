@@ -126,11 +126,28 @@ fn turn_failure(turn: &Value) -> &'static str {
     }
 }
 
+fn thread_start_params(cwd: &str, model: Option<&str>, model_provider: Option<&str>) -> Value {
+    let mut params = json!({
+        "cwd": cwd,
+        "approvalPolicy": "never",
+        "sandbox": "workspace-write",
+        "ephemeral": true
+    });
+    if let Some(m) = model {
+        params["model"] = json!(m);
+    }
+    if let Some(p) = model_provider {
+        params["modelProvider"] = json!(p);
+    }
+    params
+}
+
 pub async fn execute(
     root: &Path,
     path: &Path,
     cwd: &str,
-    model: &str,
+    model: Option<&str>,
+    model_provider: Option<&str>,
     goal: &str,
 ) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -153,10 +170,7 @@ pub async fn execute(
             &mut ws,
             2,
             "thread/start",
-            json!({
-                "model":model,"modelProvider":"cluster","cwd":cwd,
-                "approvalPolicy":"never","sandbox":"workspace-write","ephemeral":true
-            }),
+            thread_start_params(cwd, model, model_provider),
         ),
     )
     .await
@@ -222,6 +236,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn thread_start_params_match_llm_mode() {
+        let gw = thread_start_params("/workspace", Some("gpt-5.2"), Some("cluster"));
+        assert_eq!(gw["model"], "gpt-5.2");
+        assert_eq!(gw["modelProvider"], "cluster");
+
+        let rt = thread_start_params("/workspace", Some("gpt-5.2"), Some("runtime"));
+        assert_eq!(rt["model"], "gpt-5.2");
+        assert_eq!(rt["modelProvider"], "runtime");
+
+        let bi = thread_start_params("/workspace", None, None);
+        assert!(bi.get("model").is_none());
+        assert!(bi.get("modelProvider").is_none());
+        assert_eq!(bi["cwd"], "/workspace");
+    }
+
     #[tokio::test]
     async fn missing_socket_is_distinct_from_protocol_timeout() {
         let path = std::env::temp_dir().join(format!("missing-{}.sock", std::process::id()));
@@ -285,7 +315,8 @@ mod tests {
                 Path::new("/"),
                 &path,
                 home.to_str().unwrap(),
-                "gpt-5.2",
+                Some("gpt-5.2"),
+                Some("cluster"),
                 "reply agentcluster-ok",
             ),
         )

@@ -3,7 +3,7 @@ pub mod openapi;
 mod turns;
 
 use crate::{
-    blueprint::{Package, Preview},
+    blueprint::{LlmMode, Package, Preview},
     ids,
     instance_runtime::{self, Provision, RuntimeDriver},
     migrations, network,
@@ -12,7 +12,8 @@ use crate::{
     run_token::{GATEWAY_AUDIENCE, NodeSigner, RunClaims},
     scheduler::{
         self, CreateExecutionInput, ExecutionLeaseView, ExecutionListView, ExecutionStatusView,
-        NodeStats, PersonalBlueprintListView, PersonalBlueprintView, PutPersonalBlueprintInput,
+        LlmCredentialListView, LlmCredentialView, NodeStats, PersonalBlueprintListView,
+        PersonalBlueprintView, PutLlmCredentialInput, PutPersonalBlueprintInput,
         RevisionDetailView, RevisionListView, RevisionView, UpsertWorkspaceInput,
         WorkspaceListView, WorkspaceView,
     },
@@ -110,6 +111,12 @@ pub struct WorkspaceListQuery {
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalBlueprintListQuery {
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmCredentialListQuery {
     pub tenant_id: Option<String>,
 }
 
@@ -230,6 +237,13 @@ pub fn router_with_driver(
             get(get_personal_blueprint)
                 .put(put_personal_blueprint)
                 .delete(delete_personal_blueprint),
+        )
+        .route("/internal/v1/llm-credentials", get(list_llm_credentials))
+        .route(
+            "/internal/v1/llm-credentials/{credential_id}",
+            get(get_llm_credential)
+                .put(put_llm_credential)
+                .delete(delete_llm_credential),
         )
         .route("/internal/v1/instances/retire", post(retire_instances))
         .route(
@@ -649,6 +663,57 @@ async fn delete_personal_blueprint(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn list_llm_credentials(
+    State(state): State<Arc<NodeApp>>,
+    Query(query): Query<LlmCredentialListQuery>,
+    headers: HeaderMap,
+) -> Result<Json<LlmCredentialListView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let credentials = scheduler::list_llm_credentials(
+        &db,
+        query.tenant_id.as_deref().filter(|s| !s.trim().is_empty()),
+    )
+    .map_err(Problem::from_failure)?;
+    Ok(Json(LlmCredentialListView { credentials }))
+}
+
+async fn get_llm_credential(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(credential_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<LlmCredentialView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    scheduler::get_llm_credential(&db, &credential_id)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
+async fn put_llm_credential(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(credential_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(input): Json<PutLlmCredentialInput>,
+) -> Result<Json<LlmCredentialView>, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    scheduler::upsert_llm_credential(&mut db, &credential_id, input)
+        .map(Json)
+        .map_err(map_detailed_failure)
+}
+
+async fn delete_llm_credential(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(credential_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    scheduler::delete_llm_credential(&mut db, &credential_id).map_err(map_detailed_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_executions(
     State(state): State<Arc<NodeApp>>,
     Query(query): Query<ExecutionListQuery>,
@@ -726,7 +791,8 @@ async fn create_execution(
             id: prepared.instance_id.clone(),
             name: prepared.container_name.clone(),
             package: prepared.package,
-            settings: prepared.settings,
+            settings: prepared.settings.clone(),
+            llm_credential: prepared.llm_credential.clone(),
             limits,
             network: prepared.network.clone(),
             workspace_key: prepared.storage_key.clone(),
@@ -763,78 +829,114 @@ async fn create_execution(
         }
     }
 
-    let jti = ids::ulid("jti_");
-    let claims = RunClaims {
-        iss: format!("agentcluster-node:{}", state.signer.node_id()),
-        aud: GATEWAY_AUDIENCE.into(),
-        sub: prepared.run_id.clone(),
-        jti: jti.clone(),
-        iat: ids::now_secs(),
-        exp: prepared.deadline,
-        node_id: state.signer.node_id().to_owned(),
-        tenant_id: prepared.tenant_id.clone(),
-        workspace_id: prepared.workspace_id.clone(),
-        workspace_epoch: prepared.workspace_epoch,
-        instance_id: prepared.instance_id.clone(),
-        run_id: prepared.run_id.clone(),
-        user_id: prepared.user_id,
-        task_id: prepared.task_id,
-        agent_id: prepared.agent_id,
-        blueprint_key: prepared.blueprint_key,
-        source_id: prepared.source_id,
-    };
-    let jwt = match state.signer.sign(&claims) {
-        Ok(token) => token,
-        Err(err) => {
-            if let Ok(db) = state.db.lock() {
-                let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
-            }
-            return Err(Problem::from_failure(err));
-        }
-    };
+    let lease = match prepared.settings.llm.mode {
+        LlmMode::Gateway => {
+            let jti = ids::ulid("jti_");
+            let claims = RunClaims {
+                iss: format!("agentcluster-node:{}", state.signer.node_id()),
+                aud: GATEWAY_AUDIENCE.into(),
+                sub: prepared.run_id.clone(),
+                jti: jti.clone(),
+                iat: ids::now_secs(),
+                exp: prepared.deadline,
+                node_id: state.signer.node_id().to_owned(),
+                tenant_id: prepared.tenant_id.clone(),
+                workspace_id: prepared.workspace_id.clone(),
+                workspace_epoch: prepared.workspace_epoch,
+                instance_id: prepared.instance_id.clone(),
+                run_id: prepared.run_id.clone(),
+                user_id: prepared.user_id,
+                task_id: prepared.task_id,
+                agent_id: prepared.agent_id,
+                blueprint_key: prepared.blueprint_key,
+                source_id: prepared.source_id,
+            };
+            let jwt = match state.signer.sign(&claims) {
+                Ok(token) => token,
+                Err(err) => {
+                    if let Ok(db) = state.db.lock() {
+                        let _ =
+                            scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                    }
+                    return Err(Problem::from_failure(err));
+                }
+            };
 
-    let driver = state.driver.clone();
-    let cname = prepared.container_name.clone();
-    let rid = prepared.run_id.clone();
-    let cidr = prepared.network.cidr.clone();
-    let delivered =
-        tokio::task::spawn_blocking(move || driver.deliver_run_token(&cname, &rid, &jwt, &cidr))
-            .await;
-    match delivered {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            eprintln!(
-                "run token delivery failed for {} ({}): {err}",
-                prepared.run_id, prepared.container_name
-            );
-            let db = lock_db(&state)?;
-            let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
-            state.cleanup.notify_one();
-            return Err(Problem::unavailable(format!(
-                "向容器投递 Run JWT 凭证失败：{err}"
-            )));
-        }
-        Err(_) => {
-            let db = lock_db(&state)?;
-            let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
-            state.cleanup.notify_one();
-            return Err(Problem::unavailable("向容器投递 Run JWT 凭证任务异常中止"));
-        }
-    }
-
-    let activated = {
-        let db = lock_db(&state)?;
-        scheduler::activate_execution(&db, &prepared.run_id, &jti)
-    };
-    let lease = match activated {
-        Ok(lease) => lease,
-        Err(err) => {
             let driver = state.driver.clone();
-            let cname = prepared.container_name;
-            let rid = prepared.run_id;
-            let _ =
-                tokio::task::spawn_blocking(move || driver.remove_run_token(&cname, &rid)).await;
-            return Err(Problem::from_failure(err));
+            let cname = prepared.container_name.clone();
+            let rid = prepared.run_id.clone();
+            let cidr = prepared.network.cidr.clone();
+            let delivered = tokio::task::spawn_blocking(move || {
+                driver.deliver_run_token(&cname, &rid, &jwt, &cidr)
+            })
+            .await;
+            match delivered {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "run token delivery failed for {} ({}): {err}",
+                        prepared.run_id, prepared.container_name
+                    );
+                    let db = lock_db(&state)?;
+                    let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                    state.cleanup.notify_one();
+                    return Err(Problem::unavailable(format!(
+                        "向容器投递 Run JWT 凭证失败：{err}"
+                    )));
+                }
+                Err(_) => {
+                    let db = lock_db(&state)?;
+                    let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                    state.cleanup.notify_one();
+                    return Err(Problem::unavailable("向容器投递 Run JWT 凭证任务异常中止"));
+                }
+            }
+
+            let activated = {
+                let db = lock_db(&state)?;
+                scheduler::activate_execution(&db, &prepared.run_id, Some(&jti))
+            };
+            match activated {
+                Ok(lease) => lease,
+                Err(err) => {
+                    let driver = state.driver.clone();
+                    let cname = prepared.container_name;
+                    let rid = prepared.run_id;
+                    let _ =
+                        tokio::task::spawn_blocking(move || driver.remove_run_token(&cname, &rid))
+                            .await;
+                    return Err(Problem::from_failure(err));
+                }
+            }
+        }
+        LlmMode::Runtime | LlmMode::Builtin => {
+            let driver = state.driver.clone();
+            let cname = prepared.container_name.clone();
+            let cidr = prepared.network.cidr.clone();
+            let ready =
+                tokio::task::spawn_blocking(move || driver.prepare_run(&cname, &cidr)).await;
+            match ready {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "run environment preparation failed for {} ({}): {err}",
+                        prepared.run_id, prepared.container_name
+                    );
+                    let db = lock_db(&state)?;
+                    let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                    state.cleanup.notify_one();
+                    return Err(Problem::unavailable(format!("准备容器运行环境失败：{err}")));
+                }
+                Err(_) => {
+                    let db = lock_db(&state)?;
+                    let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                    state.cleanup.notify_one();
+                    return Err(Problem::unavailable("准备容器运行环境任务异常中止"));
+                }
+            }
+            let db = lock_db(&state)?;
+            scheduler::activate_execution(&db, &prepared.run_id, None)
+                .map_err(Problem::from_failure)?
         }
     };
     Ok((StatusCode::CREATED, Json(lease)))

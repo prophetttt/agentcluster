@@ -5,6 +5,7 @@ use agentcluster::{
     node_api,
     resources::Limits,
     run_token::{Jwks, NodeSigner, verify_with_jwk},
+    scheduler::ResolvedLlmCredential,
 };
 use axum::{
     Router,
@@ -26,6 +27,8 @@ type RuntimeError = Box<dyn Error + Send + Sync>;
 #[derive(Default)]
 struct MockState {
     provisioned: Vec<String>,
+    provisioned_credentials: HashMap<String, Option<ResolvedLlmCredential>>,
+    prepared_runs: Vec<(String, String)>,
     destroyed: Vec<String>,
     delivered_tokens: HashMap<String, (String, String, String)>,
     removed_tokens: Vec<(String, String)>,
@@ -40,11 +43,10 @@ struct MockDriver {
 
 impl RuntimeDriver for MockDriver {
     fn provision(&self, request: Provision) -> Result<Running, RuntimeError> {
-        self.state
-            .lock()
-            .unwrap()
-            .provisioned
-            .push(request.name.clone());
+        let mut st = self.state.lock().unwrap();
+        st.provisioned.push(request.name.clone());
+        st.provisioned_credentials
+            .insert(request.name.clone(), request.llm_credential);
         Ok(Running {
             name: request.name,
             system_path: "/nix/store/mock-system".into(),
@@ -72,6 +74,15 @@ impl RuntimeDriver for MockDriver {
 
     fn is_active(&self, _name: &str) -> bool {
         true
+    }
+
+    fn prepare_run(&self, name: &str, assigned_cidr: &str) -> Result<(), RuntimeError> {
+        self.state
+            .lock()
+            .unwrap()
+            .prepared_runs
+            .push((name.to_owned(), assigned_cidr.to_owned()));
+        Ok(())
     }
 
     fn deliver_run_token(
@@ -711,6 +722,522 @@ async fn debug_console_revisions_personal_blueprints_and_lists() {
         &mut app,
         Method::DELETE,
         "/internal/v1/revisions/rev_unused",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn llm_modes_runtime_credentials_and_builtin_flow() {
+    let dir = std::env::temp_dir().join(format!("ac-node-llm-modes-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("node.sqlite3");
+    let key_path = dir.join("node.key");
+    let signer = NodeSigner::load_or_generate("nixos-llm".into(), &key_path).unwrap();
+    let driver = MockDriver::default();
+    let token = "llm-token";
+    let mut app = node_api::router_with_driver(
+        &db_path,
+        signer,
+        Arc::new(driver.clone()),
+        token.into(),
+        false,
+        Some("10.247.0.64/28".into()),
+        Some(dir.clone()),
+    )
+    .unwrap();
+
+    let llm_pkg = |llm_block: &str| {
+        json!({
+            "files": {
+                "agent.nix": format!(r#"{{ pkgs, ... }}: {{
+  schemaVersion = 1;
+  metadata = {{ name = "llm-agent"; version = "1.0.0"; }};
+  engine = {{ type = "codex"; package = pkgs.codex; executable = "codex"; }};
+  {llm_block}
+}}"#)
+            }
+        })
+    };
+
+    // 1. Preview accepts runtime and builtin, rejects apiKey and credentialRef in agent.nix.
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/revisions/preview",
+        Some(token),
+        Some(llm_pkg(r#"llm = { mode = "runtime"; };"#)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rt_preview: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rt_preview["settings"]["llm"]["mode"], "runtime");
+
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/revisions/preview",
+        Some(token),
+        Some(llm_pkg(r#"llm = { mode = "builtin"; };"#)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bi_preview: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(bi_preview["settings"]["llm"]["mode"], "builtin");
+
+    for bad_llm in [
+        r#"llm = { mode = "runtime"; apiKey = "sk-bad"; };"#,
+        r#"llm = { mode = "runtime"; apiUrl = "https://api.example.com/v1"; };"#,
+        r#"llm = { mode = "runtime"; credentialRef = "cred_1"; };"#,
+    ] {
+        let (status, _, _) = send(
+            &mut app,
+            Method::POST,
+            "/internal/v1/revisions/preview",
+            Some(token),
+            Some(llm_pkg(bad_llm)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_llm}");
+    }
+
+    // 2. Credential CRUD validation, masking, preservation on omit, and tenant isolation.
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/llm-credentials/cred_missing_key",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_alice",
+            "name": "No Key",
+            "apiUrl": "https://api.example.com/v1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/llm-credentials/cred_bad_url",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_alice",
+            "name": "Bad URL",
+            "apiUrl": "ftp://api.example.com/v1",
+            "apiKey": "sk-test-12345678"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _, body) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/llm-credentials/cred_alice",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_alice",
+            "name": "Alice OpenAI",
+            "apiUrl": "https://api.example.com/v1/",
+            "apiKey": "sk-alice-1234",
+            "wireApi": "responses",
+            "defaultModel": "gpt-5.2"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cred: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cred["apiUrl"], "https://api.example.com/v1");
+    assert_eq!(cred["apiKeyHint"], "****1234");
+    assert!(cred.get("apiKey").is_none());
+
+    // Update omitting apiKey preserves existing key.
+    let (status, _, body) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/llm-credentials/cred_alice",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_alice",
+            "name": "Alice OpenAI Updated",
+            "apiUrl": "https://api.example.com/v1",
+            "wireApi": "chat",
+            "defaultModel": "gpt-5.2"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(updated["apiKeyHint"], "****1234");
+    assert_eq!(updated["wireApi"], "chat");
+    assert!(updated.get("apiKey").is_none());
+
+    // Wrong tenant cannot overwrite existing credential.
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/llm-credentials/cred_alice",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_bob",
+            "name": "Hijack",
+            "apiUrl": "https://evil.example.com/v1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/internal/v1/llm-credentials?tenantId=ten_alice",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cred_list: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(cred_list["credentials"].as_array().unwrap().len(), 1);
+    assert!(cred_list["credentials"][0].get("apiKey").is_none());
+
+    // Create a credential for ten_bob and a workspace/revision for ten_alice.
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/llm-credentials/cred_bob",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_bob",
+            "name": "Bob Key",
+            "apiUrl": "https://bob.example.com/v1",
+            "apiKey": "sk-bob-9999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/workspaces/ws_alice",
+        Some(token),
+        Some(json!({ "tenantId": "ten_alice", "epoch": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/revisions/rev_rt",
+        Some(token),
+        Some(json!({ "package": llm_pkg(r#"llm = { mode = "runtime"; };"#) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/revisions/rev_bi",
+        Some(token),
+        Some(json!({ "package": llm_pkg(r#"llm = { mode = "builtin"; };"#) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Personal blueprint validates runtime credentialRef existence & ownership.
+    for bad_ref in [json!(null), json!("cred_unknown"), json!("cred_bob")] {
+        let mut settings = rt_preview["settings"].clone();
+        settings["llm"]["credentialRef"] = bad_ref.clone();
+        let (status, _, _) = send(
+            &mut app,
+            Method::PUT,
+            "/internal/v1/personal-blueprints/pb_rt_bad",
+            Some(token),
+            Some(json!({
+                "tenantId": "ten_alice",
+                "name": "Bad Runtime",
+                "revisionId": "rev_rt",
+                "settings": settings
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_ref}");
+    }
+
+    let mut rt_settings = rt_preview["settings"].clone();
+    rt_settings["llm"]["credentialRef"] = json!("cred_alice");
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/personal-blueprints/pb_rt",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_alice",
+            "name": "Runtime Agent",
+            "revisionId": "rev_rt",
+            "settings": rt_settings
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Referenced credential cannot be deleted.
+    let (status, _, _) = send(
+        &mut app,
+        Method::DELETE,
+        "/internal/v1/llm-credentials/cred_alice",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 4. Execute in runtime mode: no Run JWT delivered, credential resolved, container reused until rotation.
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions",
+        Some(token),
+        Some(json!({
+            "runId": "run_rt_1",
+            "tenantId": "ten_alice",
+            "workspaceId": "ws_alice",
+            "workspaceEpoch": 1,
+            "revisionId": "rev_rt",
+            "settings": rt_settings,
+            "poolKey": "rt-pool",
+            "ttlSeconds": 600
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let lease1: Value = serde_json::from_slice(&body).unwrap();
+    let cname1 = lease1["containerName"].as_str().unwrap().to_owned();
+    let inst1 = lease1["instanceId"].as_str().unwrap().to_owned();
+    {
+        let st = driver.state.lock().unwrap();
+        assert!(!st.delivered_tokens.contains_key("run_rt_1"));
+        assert!(st.prepared_runs.iter().any(|(n, _)| n == &cname1));
+        let resolved = st.provisioned_credentials[&cname1]
+            .as_ref()
+            .expect("credential passed to provision");
+        assert_eq!(resolved.api_url, "https://api.example.com/v1");
+        assert_eq!(resolved.api_key, "sk-alice-1234");
+    }
+
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/internal/v1/executions/run_rt_1",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let st1: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st1["tokenDelivered"], false);
+    assert_eq!(st1["state"], "leased");
+
+    // Turn in runtime mode falls back to credential's defaultModel.
+    let (status, _, _) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions/run_rt_1/turn",
+        Some(token),
+        Some(json!({ "goal": "hi" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // Wait for background mock turn failure so instance becomes idle again.
+    let mut ended = false;
+    for _ in 0..50 {
+        let (_, _, body) = send(
+            &mut app,
+            Method::GET,
+            "/internal/v1/executions/run_rt_1",
+            Some(token),
+            None,
+        )
+        .await;
+        let exec: Value = serde_json::from_slice(&body).unwrap();
+        if exec["state"] == "ended" {
+            assert_eq!(exec["turnModel"], "gpt-5.2");
+            ended = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ended, "runtime turn should complete");
+
+    // Unchanged credential reuses the same container instance.
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions",
+        Some(token),
+        Some(json!({
+            "runId": "run_rt_2",
+            "tenantId": "ten_alice",
+            "workspaceId": "ws_alice",
+            "workspaceEpoch": 1,
+            "revisionId": "rev_rt",
+            "settings": rt_settings,
+            "poolKey": "rt-pool",
+            "ttlSeconds": 600
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["instanceId"],
+        inst1
+    );
+    send(
+        &mut app,
+        Method::DELETE,
+        "/internal/v1/executions/run_rt_2",
+        Some(token),
+        None,
+    )
+    .await;
+
+    // Rotating apiKey & clearing defaultModel triggers a new container instance and requires model on turn.
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/llm-credentials/cred_alice",
+        Some(token),
+        Some(json!({
+            "tenantId": "ten_alice",
+            "name": "Alice OpenAI Rotated",
+            "apiUrl": "https://api.example.com/v1",
+            "apiKey": "sk-alice-5678",
+            "wireApi": "responses"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions",
+        Some(token),
+        Some(json!({
+            "runId": "run_rt_3",
+            "tenantId": "ten_alice",
+            "workspaceId": "ws_alice",
+            "workspaceEpoch": 1,
+            "revisionId": "rev_rt",
+            "settings": rt_settings,
+            "poolKey": "rt-pool",
+            "ttlSeconds": 600
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let lease3: Value = serde_json::from_slice(&body).unwrap();
+    let cname3 = lease3["containerName"].as_str().unwrap().to_owned();
+    assert_ne!(lease3["instanceId"], inst1);
+    assert_eq!(
+        driver.state.lock().unwrap().provisioned_credentials[&cname3]
+            .as_ref()
+            .unwrap()
+            .api_key,
+        "sk-alice-5678"
+    );
+
+    // Without defaultModel anywhere, runtime turn returns 422.
+    let (status, _, _) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions/run_rt_3/turn",
+        Some(token),
+        Some(json!({ "goal": "hi" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    send(
+        &mut app,
+        Method::DELETE,
+        "/internal/v1/executions/run_rt_3",
+        Some(token),
+        None,
+    )
+    .await;
+
+    // 5. Builtin mode: no credentialRef, no Run JWT, omitted model allowed (turnModel == null).
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions",
+        Some(token),
+        Some(json!({
+            "runId": "run_bi_1",
+            "tenantId": "ten_alice",
+            "workspaceId": "ws_alice",
+            "workspaceEpoch": 1,
+            "revisionId": "rev_bi",
+            "settings": bi_preview["settings"],
+            "poolKey": "bi-pool",
+            "ttlSeconds": 600
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bi_lease: Value = serde_json::from_slice(&body).unwrap();
+    let bi_cname = bi_lease["containerName"].as_str().unwrap().to_owned();
+    {
+        let st = driver.state.lock().unwrap();
+        assert!(!st.delivered_tokens.contains_key("run_bi_1"));
+        assert!(st.provisioned_credentials[&bi_cname].is_none());
+        assert!(st.prepared_runs.iter().any(|(n, _)| n == &bi_cname));
+    }
+
+    let (status, _, _) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions/run_bi_1/turn",
+        Some(token),
+        Some(json!({ "goal": "hello builtin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let mut bi_ended = false;
+    for _ in 0..50 {
+        let (_, _, body) = send(
+            &mut app,
+            Method::GET,
+            "/internal/v1/executions/run_bi_1",
+            Some(token),
+            None,
+        )
+        .await;
+        let exec: Value = serde_json::from_slice(&body).unwrap();
+        if exec["state"] == "ended" {
+            assert!(exec["turnModel"].is_null());
+            assert_eq!(exec["tokenDelivered"], false);
+            bi_ended = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(bi_ended, "builtin turn should complete");
+
+    // Unused credential can be deleted cleanly.
+    let (status, _, _) = send(
+        &mut app,
+        Method::DELETE,
+        "/internal/v1/llm-credentials/cred_bob",
         Some(token),
         None,
     )

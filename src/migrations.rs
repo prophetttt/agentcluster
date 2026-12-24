@@ -11,6 +11,10 @@ const SCRIPTS: &[(&str, &str)] = &[
         "0002_debug_blueprints",
         include_str!("../migrations/0002_debug_blueprints.sql"),
     ),
+    (
+        "0003_llm_credentials",
+        include_str!("../migrations/0003_llm_credentials.sql"),
+    ),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -142,6 +146,22 @@ mod tests {
         assert_eq!(state, "ended");
         assert_eq!(outcome, "lost");
         assert_eq!(turn_status, "interrupted");
+
+        // llm_credentials accepts valid wire_api and rejects unknown values.
+        db.execute(
+            "INSERT INTO llm_credentials(credential_id, tenant_id, name, api_url, api_key, wire_api, default_model)
+             VALUES ('cred_1', 'ten_1', 'OpenAI Runtime', 'https://api.example.com/v1', 'sk-test-1234', 'responses', 'gpt-5.2')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            db.execute(
+                "INSERT INTO llm_credentials(credential_id, tenant_id, name, api_url, api_key, wire_api)
+                 VALUES ('cred_bad', 'ten_1', 'Bad', 'https://api.example.com/v1', 'sk-test-1234', 'invalid')",
+                [],
+            )
+            .is_err()
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

@@ -14,7 +14,19 @@ let
     metadata = { name = "test-codex"; version = "1.0.0"; };
     engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
   };
-  codexSystem = nixpkgs.lib.nixosSystem {
+  codexRuntimeBundle = mkAgent { inherit pkgs; } {
+    schemaVersion = 1;
+    metadata = { name = "test-codex-runtime"; version = "1.0.0"; };
+    engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
+    llm = { mode = "runtime"; model = "gpt-5.2"; };
+  };
+  codexBuiltinBundle = mkAgent { inherit pkgs; } {
+    schemaVersion = 1;
+    metadata = { name = "test-codex-builtin"; version = "1.0.0"; };
+    engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
+    llm = { mode = "builtin"; };
+  };
+  mkCodexSystem = bundle: settings: nixpkgs.lib.nixosSystem {
     inherit system;
     modules = [
       {
@@ -24,11 +36,22 @@ let
         users.users.agent = { isNormalUser = true; group = "agent"; };
       }
       (import ../../src/codex-service.nix {
-        inherit pkgs;
-        bundle = codexBundle;
-        settings = { environment = { }; gatewayUrl = "http://10.1.0.1:8787/providers/openai/v1"; };
+        inherit pkgs bundle settings;
       })
     ];
+  };
+  codexSystem = mkCodexSystem codexBundle {
+    environment = { };
+    llmMode = "gateway";
+    gatewayUrl = "http://10.1.0.1:8787/providers/openai/v1";
+  };
+  codexRuntimeSystem = mkCodexSystem codexRuntimeBundle {
+    environment = { };
+    llmMode = "runtime";
+  };
+  codexBuiltinSystem = mkCodexSystem codexBuiltinBundle {
+    environment = { };
+    llmMode = "builtin";
   };
   singleContainer = mkAgentContainer {
     bundle = single;
@@ -55,6 +78,35 @@ in
     grep -q '^User=agent$' "$unit"
     grep -q '^RequiresMountsFor=.*workspace' "$unit"
     grep -q '^KillMode=control-group$' "$unit"
+    grep -q 'AGENTCLUSTER_GATEWAY_URL=' "$unit"
+    exec_script="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit")"
+    grep -q 'model_provider="cluster"' "$exec_script"
+    touch "$out"
+  '';
+  codex-runtime-unit = pkgs.runCommand "codex-runtime-unit-check" {
+    unit = pkgs.writeText "codex-agent-runtime@.service" codexRuntimeSystem.config.systemd.units."codex-agent@.service".text;
+  } ''
+    test -x ${codexRuntimeBundle}/bin/codex
+    grep -q '^EnvironmentFile=/opt/agentcluster.env$' "$unit"
+    ! grep -q 'AGENTCLUSTER_GATEWAY_URL' "$unit"
+    exec_script="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit")"
+    grep -q 'AGENTCLUSTER_LLM_API_URL' "$exec_script"
+    grep -q 'AGENTCLUSTER_LLM_API_KEY' "$exec_script"
+    grep -q 'model_provider="runtime"' "$exec_script"
+    ! grep -q 'AGENTCLUSTER_GATEWAY_URL' "$exec_script"
+    ! grep -q '\.token' "$exec_script"
+    touch "$out"
+  '';
+  codex-builtin-unit = pkgs.runCommand "codex-builtin-unit-check" {
+    unit = pkgs.writeText "codex-agent-builtin@.service" codexBuiltinSystem.config.systemd.units."codex-agent@.service".text;
+  } ''
+    test -x ${codexBuiltinBundle}/bin/codex
+    ! grep -q 'AGENTCLUSTER_GATEWAY_URL' "$unit"
+    exec_script="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit")"
+    grep -q 'codex app-server' "$exec_script"
+    ! grep -q 'model_provider=' "$exec_script"
+    ! grep -q 'AGENTCLUSTER_GATEWAY_URL' "$exec_script"
+    ! grep -q '\.token' "$exec_script"
     touch "$out"
   '';
   bundle = pkgs.runCommand "agent-bundle-smoke" {

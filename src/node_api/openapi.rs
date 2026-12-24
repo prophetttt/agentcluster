@@ -2,18 +2,19 @@
 #![allow(dead_code)]
 
 use super::{
-    DrainInput, ExecutionListQuery, NodeStatusView, PersonalBlueprintListQuery, PutRevisionInput,
-    RetireInput, RetireResultView, SetNetworkInput, TenantNetworkView, TurnInput,
-    WorkspaceListQuery,
+    DrainInput, ExecutionListQuery, LlmCredentialListQuery, NodeStatusView,
+    PersonalBlueprintListQuery, PutRevisionInput, RetireInput, RetireResultView, SetNetworkInput,
+    TenantNetworkView, TurnInput, WorkspaceListQuery,
 };
 use crate::{
-    blueprint::{Build, Engine, Metadata, Package, Preview},
+    blueprint::{Build, Engine, Llm, LlmMode, Metadata, Package, Preview},
     problem::Problem,
     resources::{Limits, Quota, TenantResourcesView},
     run_token::{Jwk, Jwks},
     scheduler::{
         CreateExecutionInput, ExecutionLeaseView, ExecutionListView, ExecutionStatusView,
-        NodeStats, PersonalBlueprintListView, PersonalBlueprintView, PutPersonalBlueprintInput,
+        LlmCredentialListView, LlmCredentialView, LlmWireApi, NodeStats, PersonalBlueprintListView,
+        PersonalBlueprintView, PutLlmCredentialInput, PutPersonalBlueprintInput,
         RevisionDetailView, RevisionListView, RevisionSummaryView, RevisionView,
         UpsertWorkspaceInput, WorkspaceListView, WorkspaceView,
     },
@@ -299,6 +300,58 @@ fn put_personal_blueprint() {}
 fn delete_personal_blueprint() {}
 
 #[utoipa::path(
+    get,
+    path = "/internal/v1/llm-credentials",
+    tag = "llm-credentials",
+    security(("node_bearer" = [])),
+    params(LlmCredentialListQuery),
+    responses((status = 200, body = LlmCredentialListView))
+)]
+fn list_llm_credentials() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/llm-credentials/{credentialId}",
+    tag = "llm-credentials",
+    security(("node_bearer" = [])),
+    params(("credentialId" = String, Path)),
+    responses(
+        (status = 200, body = LlmCredentialView),
+        (status = 404, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn get_llm_credential() {}
+
+#[utoipa::path(
+    put,
+    path = "/internal/v1/llm-credentials/{credentialId}",
+    tag = "llm-credentials",
+    security(("node_bearer" = [])),
+    params(("credentialId" = String, Path)),
+    request_body = PutLlmCredentialInput,
+    responses(
+        (status = 200, body = LlmCredentialView),
+        (status = 409, body = Problem, content_type = "application/problem+json"),
+        (status = 422, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn put_llm_credential() {}
+
+#[utoipa::path(
+    delete,
+    path = "/internal/v1/llm-credentials/{credentialId}",
+    tag = "llm-credentials",
+    security(("node_bearer" = [])),
+    params(("credentialId" = String, Path)),
+    responses(
+        (status = 204, description = "LLM credential deleted"),
+        (status = 404, body = Problem, content_type = "application/problem+json"),
+        (status = 409, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn delete_llm_credential() {}
+
+#[utoipa::path(
     post,
     path = "/internal/v1/instances/retire",
     tag = "instances",
@@ -395,6 +448,10 @@ fn submit_turn() {}
         get_personal_blueprint,
         put_personal_blueprint,
         delete_personal_blueprint,
+        list_llm_credentials,
+        get_llm_credential,
+        put_llm_credential,
+        delete_llm_credential,
         retire_instances,
         list_executions,
         create_execution,
@@ -430,6 +487,12 @@ fn submit_turn() {}
         PutPersonalBlueprintInput,
         PersonalBlueprintView,
         PersonalBlueprintListView,
+        LlmMode,
+        Llm,
+        LlmWireApi,
+        PutLlmCredentialInput,
+        LlmCredentialView,
+        LlmCredentialListView,
         RetireInput,
         RetireResultView,
         CreateExecutionInput,

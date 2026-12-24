@@ -308,6 +308,198 @@
         }
       }
     },
+    "/internal/v1/llm-credentials": {
+      "get": {
+        "tags": [
+          "llm-credentials"
+        ],
+        "operationId": "list_llm_credentials",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmCredentialListView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/llm-credentials/{credentialId}": {
+      "get": {
+        "tags": [
+          "llm-credentials"
+        ],
+        "operationId": "get_llm_credential",
+        "parameters": [
+          {
+            "name": "credentialId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmCredentialView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "llm-credentials"
+        ],
+        "operationId": "put_llm_credential",
+        "parameters": [
+          {
+            "name": "credentialId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutLlmCredentialInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmCredentialView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "llm-credentials"
+        ],
+        "operationId": "delete_llm_credential",
+        "parameters": [
+          {
+            "name": "credentialId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "LLM credential deleted"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
     "/internal/v1/node": {
       "get": {
         "tags": [
@@ -1728,8 +1920,14 @@
           "mode"
         ],
         "properties": {
+          "credentialRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
-            "type": "string"
+            "$ref": "#/components/schemas/LlmMode"
           },
           "model": {
             "type": [
@@ -1745,6 +1943,82 @@
           }
         },
         "additionalProperties": false
+      },
+      "LlmCredentialListView": {
+        "type": "object",
+        "required": [
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmCredentialView"
+            }
+          }
+        }
+      },
+      "LlmCredentialView": {
+        "type": "object",
+        "required": [
+          "credentialId",
+          "tenantId",
+          "name",
+          "apiUrl",
+          "apiKeyHint",
+          "wireApi",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "apiKeyHint": {
+            "type": "string"
+          },
+          "apiUrl": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "credentialId": {
+            "type": "string"
+          },
+          "defaultModel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "wireApi": {
+            "$ref": "#/components/schemas/LlmWireApi"
+          }
+        }
+      },
+      "LlmMode": {
+        "type": "string",
+        "enum": [
+          "gateway",
+          "runtime",
+          "builtin"
+        ]
+      },
+      "LlmWireApi": {
+        "type": "string",
+        "enum": [
+          "responses",
+          "chat"
+        ]
       },
       "Metadata": {
         "type": "object",
@@ -2079,6 +2353,48 @@
             "type": "string"
           }
         }
+      },
+      "PutLlmCredentialInput": {
+        "type": "object",
+        "required": [
+          "tenantId",
+          "name",
+          "apiUrl"
+        ],
+        "properties": {
+          "apiKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "apiUrl": {
+            "type": "string"
+          },
+          "defaultModel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "wireApi": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmWireApi"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "PutPersonalBlueprintInput": {
         "type": "object",

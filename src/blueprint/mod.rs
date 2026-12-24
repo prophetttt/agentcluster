@@ -29,11 +29,34 @@ pub struct Settings {
     _legacy_resources: Option<serde::de::IgnoredAny>,
     pub instance_policy: Policy,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmMode {
+    #[default]
+    Gateway,
+    Runtime,
+    Builtin,
+}
+
+impl LlmMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gateway => "gateway",
+            Self::Runtime => "runtime",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Llm {
-    mode: String,
+    pub mode: LlmMode,
+    #[serde(default)]
     pub source_ref: Option<String>,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -217,8 +240,7 @@ impl Settings {
             &self.network,
             &self.filesystem,
             &self.environment,
-            &self.llm.source_ref,
-            &self.llm.model,
+            &self.llm,
         ))
         .expect("settings serialization is infallible");
         crate::ids::sha256_hex(&bytes)
@@ -239,10 +261,43 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.llm.mode != "gateway"
-            || self.llm.source_ref.as_deref().is_some_and(|s| !valid_id(s))
-        {
-            return Err("LLM Source 无效".into());
+        if self.llm.model.as_deref().is_some_and(|m| {
+            m.trim().is_empty() || m.len() > 128 || m.chars().any(char::is_control)
+        }) {
+            return Err("LLM model 无效".into());
+        }
+        match self.llm.mode {
+            LlmMode::Gateway => {
+                if self.llm.credential_ref.is_some()
+                    || self.llm.source_ref.as_deref().is_some_and(|s| !valid_id(s))
+                {
+                    return Err("LLM gateway 配置无效".into());
+                }
+            }
+            LlmMode::Runtime => {
+                if self.llm.source_ref.is_some()
+                    || self
+                        .llm
+                        .credential_ref
+                        .as_deref()
+                        .is_some_and(|s| !valid_id(s))
+                {
+                    return Err("LLM runtime 配置无效".into());
+                }
+                if self.environment.contains_key("OPENAI_API_KEY")
+                    || self.environment.contains_key("OPENAI_BASE_URL")
+                {
+                    return Err(
+                        "runtime 模式下禁止在 environment 中覆盖 OPENAI_API_KEY 或 OPENAI_BASE_URL"
+                            .into(),
+                    );
+                }
+            }
+            LlmMode::Builtin => {
+                if self.llm.source_ref.is_some() || self.llm.credential_ref.is_some() {
+                    return Err("LLM builtin 模式不能设置 sourceRef 或 credentialRef".into());
+                }
+            }
         }
         if !self.instance_policy.valid() {
             return Err("检查实例调度策略".into());
@@ -386,6 +441,9 @@ impl Package {
         let settings: Settings =
             serde_json::from_value(runtime).map_err(|e| format!("运行配置：{e}"))?;
         settings.validate()?;
+        if settings.llm.credential_ref.is_some() {
+            return Err("agent.nix 不能直接绑定用户 LLM 凭证，请在自定义蓝图时选择".into());
+        }
         let build: Build = serde_json::from_value(spec).map_err(|e| format!("构建配置：{e}"))?;
         let engine = &build.engine;
         if build.schema_version != 1
@@ -523,5 +581,97 @@ mod runtime_tests {
                 "{pointer}"
             );
         }
+    }
+
+    #[test]
+    fn llm_modes_validation_legacy_decode_and_package_guards() {
+        let base = |llm_block: &str| Package {
+            files: [(
+                "agent.nix".into(),
+                format!(
+                    r#"{{ pkgs, ... }}: {{
+  schemaVersion = 1;
+  metadata = {{ name = "llm-agent"; version = "1.0.0"; }};
+  engine = {{ type = "codex"; package = pkgs.codex; executable = "codex"; }};
+  {llm_block}
+}}"#
+                ),
+            )]
+            .into(),
+        };
+
+        // Preview accepts gateway, runtime, and builtin.
+        assert_eq!(
+            base(r#"llm = { mode = "gateway"; };"#)
+                .preview()
+                .unwrap()
+                .settings
+                .llm
+                .mode,
+            LlmMode::Gateway
+        );
+        let rt = base(r#"llm = { mode = "runtime"; model = "gpt-5.2"; };"#)
+            .preview()
+            .unwrap()
+            .settings;
+        assert_eq!(rt.llm.mode, LlmMode::Runtime);
+        assert_eq!(rt.llm.model.as_deref(), Some("gpt-5.2"));
+        let bi = base(r#"llm = { mode = "builtin"; };"#)
+            .preview()
+            .unwrap()
+            .settings;
+        assert_eq!(bi.llm.mode, LlmMode::Builtin);
+
+        // Preview rejects apiKey, apiUrl, and credentialRef in agent.nix.
+        assert!(
+            base(r#"llm = { mode = "runtime"; apiKey = "sk-bad"; };"#)
+                .preview()
+                .is_err()
+        );
+        assert!(
+            base(r#"llm = { mode = "runtime"; apiUrl = "https://api.example.com/v1"; };"#)
+                .preview()
+                .is_err()
+        );
+        assert!(
+            base(r#"llm = { mode = "runtime"; credentialRef = "cred_1"; };"#)
+                .preview()
+                .is_err()
+        );
+
+        // Legacy Settings JSON without credentialRef still decodes.
+        let mut raw = serde_json::to_value(&bi).unwrap();
+        raw["llm"] = json!({ "mode": "gateway", "sourceRef": "openai-main", "model": "gpt-5.2" });
+        let legacy = Settings::decode(1, &raw.to_string()).unwrap();
+        assert_eq!(legacy.llm.mode, LlmMode::Gateway);
+        assert!(legacy.llm.credential_ref.is_none());
+
+        // Cross-field validation and config_hash sensitivity.
+        let mut bad_gw = legacy.clone();
+        bad_gw.llm.credential_ref = Some("cred_1".into());
+        assert!(bad_gw.validate().is_err());
+
+        let mut bad_rt_src = rt.clone();
+        bad_rt_src.llm.source_ref = Some("openai-main".into());
+        assert!(bad_rt_src.validate().is_err());
+
+        let mut bad_rt_env = rt.clone();
+        bad_rt_env
+            .environment
+            .insert("OPENAI_API_KEY".into(), "sk-leak".into());
+        assert!(bad_rt_env.validate().is_err());
+
+        let mut bad_bi = bi.clone();
+        bad_bi.llm.source_ref = Some("openai-main".into());
+        assert!(bad_bi.validate().is_err());
+        let mut bad_bi_cred = bi.clone();
+        bad_bi_cred.llm.credential_ref = Some("cred_1".into());
+        assert!(bad_bi_cred.validate().is_err());
+
+        let mut rt_cred = rt.clone();
+        rt_cred.llm.credential_ref = Some("cred_1".into());
+        assert!(rt_cred.validate().is_ok());
+        assert_ne!(rt.config_hash(), rt_cred.config_hash());
+        assert_ne!(rt.config_hash(), bi.config_hash());
     }
 }

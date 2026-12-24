@@ -1,5 +1,8 @@
-use crate::blueprint::{Package, Settings};
-use crate::{resources::Limits, scheduler::UserNetwork};
+use crate::blueprint::{LlmMode, Package, Settings};
+use crate::{
+    resources::Limits,
+    scheduler::{ResolvedLlmCredential, UserNetwork},
+};
 use ring::digest::{SHA256, digest};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -65,7 +68,7 @@ fn system_flake(flake_ref: &str, system: &str) -> String {
             settings = builtins.fromJSON (builtins.readFile ./settings.json);
         in {{ packages.${{system}}.system = (nixpkgs.lib.nixosSystem {{
           inherit system;
-          modules = [ (if settings ? gatewayUrl then
+          modules = [ (if settings ? llmMode || settings ? gatewayUrl then
             (import ./codex-service.nix {{ inherit pkgs bundle settings; }}) else {{}}) {{
             boot.isContainer = true;
             system.stateVersion = "25.11";
@@ -131,6 +134,7 @@ pub struct Provision {
     pub name: String,
     pub package: Package,
     pub settings: Settings,
+    pub llm_credential: Option<ResolvedLlmCredential>,
     pub limits: Limits,
     pub network: UserNetwork,
     pub workspace_key: String,
@@ -141,6 +145,7 @@ pub trait RuntimeDriver: Send + Sync {
     fn set_limits(&self, name: &str, limits: Limits) -> Result<(), RuntimeError>;
     fn destroy(&self, name: &str) -> Result<(), RuntimeError>;
     fn is_active(&self, name: &str) -> bool;
+    fn prepare_run(&self, name: &str, assigned_cidr: &str) -> Result<(), RuntimeError>;
     fn deliver_run_token(
         &self,
         name: &str,
@@ -204,6 +209,60 @@ fn verify_mounts(name: &str, workspace: &std::path::Path) -> Result<(), RuntimeE
     }
     Ok(())
 }
+fn prepare_guest_run_env(name: &str, assigned_cidr: &str) -> Result<(), RuntimeError> {
+    if !cfg!(target_os = "linux") {
+        return Err("run preparation requires Linux".into());
+    }
+    user_network::verify(name, assigned_cidr)?;
+    let mut last_err = None;
+    for attempt in 0..10 {
+        match guest_command(
+            name,
+            "install",
+            &[
+                "-d",
+                "-m",
+                "0711",
+                "-o",
+                "root",
+                "-g",
+                "root",
+                "/run/agentcluster/runs",
+            ],
+        ) {
+            Ok(_) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    // Keep the control DB on the host. Publish only this instance's
+    // non-secret allocation, including after a guest /run reset.
+    guest_command(
+        name,
+        "bash",
+        &[
+            "-c",
+            r#"set -eu
+umask 022
+echo "$1" > /run/agentcluster/assigned-cidr.tmp
+/run/current-system/sw/bin/mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
+            "assigned-cidr",
+            assigned_cidr,
+        ],
+    )?;
+    Ok(())
+}
+
 pub struct LocalNixos;
 impl RuntimeDriver for LocalNixos {
     fn provision(&self, request: Provision) -> Result<Running, RuntimeError> {
@@ -212,6 +271,7 @@ impl RuntimeDriver for LocalNixos {
             ref name,
             ref package,
             ref settings,
+            ref llm_credential,
             limits,
             ref network,
             ref workspace_key,
@@ -233,6 +293,9 @@ impl RuntimeDriver for LocalNixos {
             return Err("this container driver does not support lifecycle hooks".into());
         }
         settings.validate()?;
+        if settings.llm.mode == LlmMode::Runtime && llm_credential.is_none() {
+            return Err("runtime LLM mode requires a resolved credential".into());
+        }
         if !cfg!(target_os = "linux") {
             return Err("NixOS containers require a Linux host".into());
         }
@@ -275,11 +338,22 @@ impl RuntimeDriver for LocalNixos {
         let mut build_inputs = settings.build_inputs();
         let service = include_str!("codex-service.nix");
         if preview.build.engine.r#type == "codex" {
-            let base = std::env::var("AGENTCLUSTER_GATEWAY_URL").map_err(
-                |_| "Codex requires AGENTCLUSTER_GATEWAY_URL (container-reachable OpenAI base URL)",
-            )?;
-            let normalized = validate_gateway_url(&base)?;
-            build_inputs["gatewayUrl"] = normalized.into();
+            match settings.llm.mode {
+                LlmMode::Gateway => {
+                    let base = std::env::var("AGENTCLUSTER_GATEWAY_URL").map_err(|_| {
+                        "Codex requires AGENTCLUSTER_GATEWAY_URL (container-reachable OpenAI base URL)"
+                    })?;
+                    let normalized = validate_gateway_url(&base)?;
+                    build_inputs["llmMode"] = "gateway".into();
+                    build_inputs["gatewayUrl"] = normalized.into();
+                }
+                LlmMode::Runtime => {
+                    build_inputs["llmMode"] = "runtime".into();
+                }
+                LlmMode::Builtin => {
+                    build_inputs["llmMode"] = "builtin".into();
+                }
+            }
         }
         let source = serde_json::to_vec(&(&package.files, &build_inputs, &flake, service))?;
         let hash = digest(&SHA256, &source);
@@ -335,11 +409,18 @@ impl RuntimeDriver for LocalNixos {
         )?;
         let unit = format!("container@{name}.service");
         let guard = user_network::lock(&network.cidr)?;
-        if let Err(err) = user_network::attach(name, network, &bridge, &workspace, settings)
-            .and_then(|_| self.set_limits(name, limits))
-            .and_then(|_| command("nixos-container", &["start", name]))
-            .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
-            .and_then(|_| verify_mounts(name, &workspace))
+        if let Err(err) = user_network::attach(
+            name,
+            network,
+            &bridge,
+            &workspace,
+            settings,
+            llm_credential.as_ref(),
+        )
+        .and_then(|_| self.set_limits(name, limits))
+        .and_then(|_| command("nixos-container", &["start", name]))
+        .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
+        .and_then(|_| verify_mounts(name, &workspace))
         {
             drop(guard);
             let _ = self.destroy(name);
@@ -394,6 +475,10 @@ impl RuntimeDriver for LocalNixos {
         command("systemctl", &["is-active", "--quiet", &unit]).is_ok()
     }
 
+    fn prepare_run(&self, name: &str, assigned_cidr: &str) -> Result<(), RuntimeError> {
+        prepare_guest_run_env(name, assigned_cidr)
+    }
+
     fn deliver_run_token(
         &self,
         name: &str,
@@ -404,60 +489,12 @@ impl RuntimeDriver for LocalNixos {
         if !cfg!(target_os = "linux") {
             return Err("credential delivery requires Linux".into());
         }
-        user_network::verify(name, assigned_cidr)?;
         let guest_path = run_token_path(run_id)?;
         if !valid_jwt_token(token) {
             return Err("invalid run JWT token".into());
         }
         let _ = self.remove_run_token(name, run_id);
-        let mut last_err = None;
-        for attempt in 0..10 {
-            match guest_command(
-                name,
-                "install",
-                &[
-                    "-d",
-                    "-m",
-                    "0711",
-                    "-o",
-                    "root",
-                    "-g",
-                    "root",
-                    "/run/agentcluster/runs",
-                ],
-            ) {
-                Ok(_) => {
-                    last_err = None;
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 9 {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                }
-            }
-        }
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-        // Keep the control DB on the host. Publish only this instance's
-        // non-secret allocation, including after a guest /run reset.
-        {
-            guest_command(
-                name,
-                "bash",
-                &[
-                    "-c",
-                    r#"set -eu
-umask 022
-echo "$1" > /run/agentcluster/assigned-cidr.tmp
-/run/current-system/sw/bin/mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
-                    "assigned-cidr",
-                    assigned_cidr,
-                ],
-            )?;
-        }
+        prepare_guest_run_env(name, assigned_cidr)?;
         let staging = PathBuf::from("/run/agentcluster/credential-staging");
         fs::create_dir_all(&staging)
             .map_err(|e| format!("create staging dir {}: {e}", staging.display()))?;

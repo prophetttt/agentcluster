@@ -34,7 +34,11 @@ in
     })) [ ];
     software = option (types.listOf types.package) [ ];
     llm = {
-      mode = option (types.enum [ "gateway" ]) "gateway";
+      mode = option (types.enum [
+        "gateway"
+        "runtime"
+        "builtin"
+      ]) "gateway";
       sourceRef = option (types.nullOr id) null;
       model = option (types.nullOr types.str) null;
     };

@@ -1,13 +1,30 @@
 //! Single-turn Codex App Server execution bound to an active `executions` row.
 use super::*;
-use crate::{blueprint::Settings, codex, ids};
+use crate::{
+    blueprint::{LlmMode, Settings},
+    codex, ids,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::time::Duration;
+
+struct TurnRow {
+    container_name: String,
+    tenant_id: String,
+    engine_type: String,
+    engine_executable: String,
+    settings_json: String,
+    exec_state: String,
+    deadline: i64,
+    inst_state: String,
+    token_delivered: bool,
+}
 
 #[derive(Clone)]
 struct Job {
     run_id: String,
     container_name: String,
+    has_run_token: bool,
+    model_provider: Option<&'static str>,
 }
 
 pub(super) async fn submit(
@@ -29,38 +46,43 @@ pub(super) async fn submit(
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Problem::internal())?;
-        let row: Option<(String, String, String, String, String, i64, String)> = tx
+        let row: Option<TurnRow> = tx
             .query_row(
-                "SELECT i.container_name, r.engine_type, r.engine_executable, i.runtime_settings,
-                        e.state, e.deadline, i.state
+                "SELECT i.container_name, i.tenant_id, r.engine_type, r.engine_executable,
+                        i.runtime_settings, e.state, e.deadline, i.state,
+                        e.token_delivered_at IS NOT NULL
                  FROM executions e
                  JOIN instances i ON i.instance_id = e.instance_id
                  JOIN revision_cache r ON r.revision_id = i.revision_id
-                 WHERE e.run_id = ?1 AND e.token_delivered_at IS NOT NULL",
+                 WHERE e.run_id = ?1",
                 [&run_id],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
+                    Ok(TurnRow {
+                        container_name: r.get(0)?,
+                        tenant_id: r.get(1)?,
+                        engine_type: r.get(2)?,
+                        engine_executable: r.get(3)?,
+                        settings_json: r.get(4)?,
+                        exec_state: r.get(5)?,
+                        deadline: r.get(6)?,
+                        inst_state: r.get(7)?,
+                        token_delivered: r.get(8)?,
+                    })
                 },
             )
             .optional()
             .map_err(|_| Problem::internal())?;
-        let Some((
+        let Some(TurnRow {
             container_name,
+            tenant_id,
             engine_type,
             engine_executable,
             settings_json,
             exec_state,
             deadline,
             inst_state,
-        )) = row
+            token_delivered,
+        }) = row
         else {
             return Err(Problem::not_found("执行不存在或凭证尚未投递"));
         };
@@ -75,11 +97,35 @@ pub(super) async fn submit(
         }
         let settings: Settings =
             serde_json::from_str(&settings_json).map_err(|_| Problem::internal())?;
-        let model = input
-            .model
-            .or(settings.llm.model)
-            .filter(|m| !m.trim().is_empty() && m.len() <= 128 && !m.chars().any(char::is_control))
-            .ok_or_else(|| Problem::validation("缺少有效的 model 参数"))?;
+        if settings.llm.mode == LlmMode::Gateway && !token_delivered {
+            return Err(Problem::not_found("执行不存在或凭证尚未投递"));
+        }
+        let override_model = scheduler::validate_optional_model(input.model.as_deref())
+            .map_err(Problem::validation)?;
+        let (model, model_provider, has_run_token) = match settings.llm.mode {
+            LlmMode::Gateway => {
+                let model = override_model
+                    .or(settings.llm.model)
+                    .ok_or_else(|| Problem::validation("缺少有效的 model 参数"))?;
+                (Some(model), Some("cluster"), true)
+            }
+            LlmMode::Runtime => {
+                let cred_default_model =
+                    if let Some(cred_id) = settings.llm.credential_ref.as_deref() {
+                        scheduler::resolve_llm_credential(&tx, &tenant_id, cred_id)
+                            .map_err(Problem::from_failure)?
+                            .and_then(|c| c.default_model)
+                    } else {
+                        None
+                    };
+                let model = override_model
+                    .or(settings.llm.model)
+                    .or(cred_default_model)
+                    .ok_or_else(|| Problem::validation("缺少有效的 model 参数"))?;
+                (Some(model), Some("runtime"), false)
+            }
+            LlmMode::Builtin => (override_model.or(settings.llm.model), None, false),
+        };
 
         tx.execute(
             "UPDATE executions
@@ -94,13 +140,15 @@ pub(super) async fn submit(
             Job {
                 run_id,
                 container_name,
+                has_run_token,
+                model_provider,
             },
             model,
         )
     };
 
     tokio::spawn(async move {
-        let result = execute(&state, &job, &model, &input.goal).await;
+        let result = execute(&state, &job, model.as_deref(), &input.goal).await;
         finish(state, job, result).await;
     });
     Ok(StatusCode::ACCEPTED)
@@ -138,7 +186,7 @@ fn check_active(state: &NodeApp, run_id: &str) -> Result<(), &'static str> {
 async fn execute(
     state: &NodeApp,
     job: &Job,
-    model: &str,
+    model: Option<&str>,
     goal: &str,
 ) -> Result<String, &'static str> {
     check_active(state, &job.run_id)?;
@@ -150,7 +198,7 @@ async fn execute(
         .map_err(|_| "Codex service start failed")?
         .map_err(|_| "Codex service start failed")?;
     let sock = PathBuf::from(format!("run/ac-{}/rpc.sock", job.run_id));
-    let work = codex::execute(&root, &sock, "/workspace", model, goal);
+    let work = codex::execute(&root, &sock, "/workspace", model, job.model_provider, goal);
     tokio::pin!(work);
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -178,14 +226,20 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<String, &'static s
         eprintln!("failed to stop codex unit for {}", job.run_id);
         return;
     }
-    let token_driver = state.driver.clone();
-    let cname = job.container_name.clone();
-    let rid = job.run_id.clone();
-    let removed =
-        tokio::task::spawn_blocking(move || token_driver.remove_run_token(&cname, &rid)).await;
+    let removed = if job.has_run_token {
+        let token_driver = state.driver.clone();
+        let cname = job.container_name.clone();
+        let rid = job.run_id.clone();
+        matches!(
+            tokio::task::spawn_blocking(move || token_driver.remove_run_token(&cname, &rid)).await,
+            Ok(Ok(()))
+        )
+    } else {
+        false
+    };
 
     if let Ok(db) = state.db.lock() {
-        if matches!(removed, Ok(Ok(()))) {
+        if removed {
             let _ = scheduler::mark_token_removed(&db, &job.run_id);
         }
         let current: Option<String> = db

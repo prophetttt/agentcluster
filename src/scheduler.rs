@@ -1,6 +1,6 @@
 //! Node-local workspace registry, revision cache, container pool scheduler, and execution state machine.
 use crate::{
-    blueprint::{Build, Metadata, Package, Settings},
+    blueprint::{Build, LlmMode, Metadata, Package, Settings},
     ids::{self, valid_id, valid_run_id, valid_storage_key},
     network,
     problem::Failure,
@@ -8,6 +8,100 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmWireApi {
+    #[default]
+    Responses,
+    Chat,
+}
+
+impl LlmWireApi {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::Chat => "chat",
+        }
+    }
+
+    fn from_db(s: &str) -> Result<Self, Failure> {
+        match s {
+            "responses" => Ok(Self::Responses),
+            "chat" => Ok(Self::Chat),
+            _ => Err(Failure::Storage),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutLlmCredentialInput {
+    pub tenant_id: String,
+    pub name: String,
+    pub api_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub wire_api: Option<LlmWireApi>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmCredentialView {
+    pub credential_id: String,
+    pub tenant_id: String,
+    pub name: String,
+    pub api_url: String,
+    pub api_key_hint: String,
+    pub wire_api: LlmWireApi,
+    pub default_model: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmCredentialListView {
+    pub credentials: Vec<LlmCredentialView>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedLlmCredential {
+    pub credential_id: String,
+    pub api_url: String,
+    pub api_key: String,
+    pub wire_api: LlmWireApi,
+    pub default_model: Option<String>,
+}
+
+impl fmt::Debug for ResolvedLlmCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedLlmCredential")
+            .field("credential_id", &self.credential_id)
+            .field("api_url", &self.api_url)
+            .field("api_key", &"[REDACTED]")
+            .field("wire_api", &self.wire_api)
+            .field("default_model", &self.default_model)
+            .finish()
+    }
+}
+
+impl ResolvedLlmCredential {
+    pub fn fingerprint(&self) -> String {
+        let bytes = serde_json::to_vec(&(
+            &self.credential_id,
+            &self.api_url,
+            &self.api_key,
+            self.wire_api.as_str(),
+        ))
+        .expect("credential fingerprint serialization is infallible");
+        ids::sha256_hex(&bytes)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -236,6 +330,7 @@ pub struct PreparedExecution {
     pub revision_id: String,
     pub package: Package,
     pub settings: Settings,
+    pub llm_credential: Option<ResolvedLlmCredential>,
     pub network: UserNetwork,
     pub initial_limits: Option<Limits>,
     pub deadline: i64,
@@ -914,6 +1009,27 @@ pub fn upsert_personal_blueprint(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| (Failure::from(e), None))?;
+    if input.settings.llm.mode == LlmMode::Runtime {
+        let Some(ref cred_id) = input.settings.llm.credential_ref else {
+            return Err((
+                Failure::Invalid,
+                Some("runtime 模式必须指定已保存的 credentialRef".into()),
+            ));
+        };
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM llm_credentials WHERE credential_id = ?1 AND tenant_id = ?2)",
+                params![cred_id, input.tenant_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| (Failure::from(e), None))?;
+        if !exists {
+            return Err((
+                Failure::Invalid,
+                Some("指定的 LLM 凭证不存在或不属于当前租户".into()),
+            ));
+        }
+    }
     let default_settings_json: String = tx
         .query_row(
             "SELECT default_settings FROM revision_cache WHERE revision_id = ?1",
@@ -962,6 +1078,302 @@ pub fn upsert_personal_blueprint(
     .map_err(|e| (Failure::from(e), None))?;
     tx.commit().map_err(|e| (Failure::from(e), None))?;
     get_personal_blueprint(db, blueprint_id).map_err(|e| (e, None))
+}
+
+pub fn validate_llm_api_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '#' | '?' | '"' | '\'' | '\\' | '$' | '`')
+        })
+    {
+        return Err("LLM apiUrl 无效");
+    }
+    let uri: axum::http::Uri = trimmed.parse().map_err(|_| "LLM apiUrl 无效")?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err("LLM apiUrl 仅支持 http 或 https");
+    }
+    let auth = uri.authority().ok_or("LLM apiUrl 缺少主机地址")?;
+    if auth.as_str().contains('@') || auth.host().is_empty() {
+        return Err("LLM apiUrl 主机地址无效");
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+pub fn validate_llm_api_key(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return Err("LLM apiKey 必须非空、不超过 4096 字符且不含控制字符");
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_optional_model(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err("model 长度不能超过 128 且不含控制字符");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn mask_api_key(key: &str) -> String {
+    if key.len() >= 8 && key.is_ascii() {
+        format!("****{}", &key[key.len() - 4..])
+    } else {
+        "****".into()
+    }
+}
+
+struct LlmCredentialRow {
+    credential_id: String,
+    tenant_id: String,
+    name: String,
+    api_url: String,
+    api_key: String,
+    wire_api: String,
+    default_model: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn read_llm_credential_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LlmCredentialRow> {
+    Ok(LlmCredentialRow {
+        credential_id: r.get(0)?,
+        tenant_id: r.get(1)?,
+        name: r.get(2)?,
+        api_url: r.get(3)?,
+        api_key: r.get(4)?,
+        wire_api: r.get(5)?,
+        default_model: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+fn map_llm_credential_row(row: LlmCredentialRow) -> Result<LlmCredentialView, Failure> {
+    Ok(LlmCredentialView {
+        credential_id: row.credential_id,
+        tenant_id: row.tenant_id,
+        name: row.name,
+        api_url: row.api_url,
+        api_key_hint: mask_api_key(&row.api_key),
+        wire_api: LlmWireApi::from_db(&row.wire_api)?,
+        default_model: row.default_model,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+pub fn list_llm_credentials(
+    db: &Connection,
+    tenant_id: Option<&str>,
+) -> Result<Vec<LlmCredentialView>, Failure> {
+    if let Some(tid) = tenant_id
+        && !valid_id(tid)
+    {
+        return Err(Failure::Invalid);
+    }
+    let mut stmt = db.prepare(
+        "SELECT credential_id, tenant_id, name, api_url, api_key, wire_api, default_model,
+                created_at, updated_at
+         FROM llm_credentials
+         WHERE (?1 IS NULL OR tenant_id = ?1)
+         ORDER BY updated_at DESC, created_at DESC, credential_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([tenant_id], read_llm_credential_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(map_llm_credential_row).collect()
+}
+
+pub fn get_llm_credential(
+    db: &Connection,
+    credential_id: &str,
+) -> Result<LlmCredentialView, Failure> {
+    if !valid_id(credential_id) {
+        return Err(Failure::Invalid);
+    }
+    let row = db
+        .query_row(
+            "SELECT credential_id, tenant_id, name, api_url, api_key, wire_api, default_model,
+                    created_at, updated_at
+             FROM llm_credentials
+             WHERE credential_id = ?1",
+            [credential_id],
+            read_llm_credential_row,
+        )
+        .optional()?
+        .ok_or(Failure::NotFound)?;
+    map_llm_credential_row(row)
+}
+
+pub fn resolve_llm_credential(
+    db: &Connection,
+    tenant_id: &str,
+    credential_id: &str,
+) -> Result<Option<ResolvedLlmCredential>, Failure> {
+    if !valid_id(tenant_id) || !valid_id(credential_id) {
+        return Err(Failure::Invalid);
+    }
+    let row: Option<(String, String, String, String, Option<String>)> = db
+        .query_row(
+            "SELECT credential_id, api_url, api_key, wire_api, default_model
+             FROM llm_credentials
+             WHERE credential_id = ?1 AND tenant_id = ?2",
+            params![credential_id, tenant_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    match row {
+        Some((credential_id, api_url, api_key, wire_api, default_model)) => {
+            Ok(Some(ResolvedLlmCredential {
+                credential_id,
+                api_url,
+                api_key,
+                wire_api: LlmWireApi::from_db(&wire_api)?,
+                default_model,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn upsert_llm_credential(
+    db: &mut Connection,
+    credential_id: &str,
+    input: PutLlmCredentialInput,
+) -> Result<LlmCredentialView, (Failure, Option<String>)> {
+    if !valid_id(credential_id) {
+        return Err((Failure::Invalid, Some("credentialId 无效".into())));
+    }
+    if !valid_id(&input.tenant_id) {
+        return Err((Failure::Invalid, Some("tenantId 无效".into())));
+    }
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err((
+            Failure::Invalid,
+            Some("name 必须为 1-128 个字符且不含控制字符".into()),
+        ));
+    }
+    let api_url =
+        validate_llm_api_url(&input.api_url).map_err(|msg| (Failure::Invalid, Some(msg.into())))?;
+    let wire_api = input.wire_api.unwrap_or_default();
+    let default_model = validate_optional_model(input.default_model.as_deref())
+        .map_err(|msg| (Failure::Invalid, Some(msg.into())))?;
+
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| (Failure::from(e), None))?;
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT tenant_id, api_key FROM llm_credentials WHERE credential_id = ?1",
+            [credential_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| (Failure::from(e), None))?;
+    let api_key = match (existing, input.api_key) {
+        (Some((existing_tenant, _)), _) if existing_tenant != input.tenant_id => {
+            return Err((Failure::Conflict, Some("LLM 凭证已归属其他租户".into())));
+        }
+        (Some(_), Some(new_key)) | (None, Some(new_key)) => {
+            validate_llm_api_key(&new_key).map_err(|msg| (Failure::Invalid, Some(msg.into())))?
+        }
+        (Some((_, existing_key)), None) => existing_key,
+        (None, None) => {
+            return Err((
+                Failure::Invalid,
+                Some("新建 LLM 凭证必须提供 apiKey".into()),
+            ));
+        }
+    };
+
+    tx.execute(
+        "INSERT INTO llm_credentials(
+            credential_id, tenant_id, name, api_url, api_key, wire_api, default_model
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(credential_id) DO UPDATE SET
+            name = excluded.name,
+            api_url = excluded.api_url,
+            api_key = excluded.api_key,
+            wire_api = excluded.wire_api,
+            default_model = excluded.default_model,
+            updated_at = unixepoch()",
+        params![
+            credential_id,
+            input.tenant_id,
+            name,
+            api_url,
+            api_key,
+            wire_api.as_str(),
+            default_model,
+        ],
+    )
+    .map_err(|e| (Failure::from(e), None))?;
+    tx.commit().map_err(|e| (Failure::from(e), None))?;
+    get_llm_credential(db, credential_id).map_err(|e| (e, None))
+}
+
+pub fn delete_llm_credential(
+    db: &mut Connection,
+    credential_id: &str,
+) -> Result<(), (Failure, Option<String>)> {
+    if !valid_id(credential_id) {
+        return Err((Failure::Invalid, Some("credentialId 无效".into())));
+    }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| (Failure::from(e), None))?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM llm_credentials WHERE credential_id = ?1)",
+            [credential_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| (Failure::from(e), None))?;
+    if !exists {
+        return Err((Failure::NotFound, Some("目标 LLM 凭证不存在".into())));
+    }
+    let bp_refs: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM personal_blueprints
+             WHERE json_extract(runtime_settings, '$.llm.credentialRef') = ?1",
+            [credential_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| (Failure::from(e), None))?;
+    let inst_refs: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM instances
+             WHERE state IN ('preparing', 'running')
+               AND json_extract(runtime_settings, '$.llm.credentialRef') = ?1",
+            [credential_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| (Failure::from(e), None))?;
+    if bp_refs > 0 || inst_refs > 0 {
+        return Err((
+            Failure::Conflict,
+            Some("仍有个人 Blueprint 或运行中容器引用该 LLM 凭证，无法删除".into()),
+        ));
+    }
+    tx.execute(
+        "DELETE FROM llm_credentials WHERE credential_id = ?1",
+        [credential_id],
+    )
+    .map_err(|e| (Failure::from(e), None))?;
+    tx.commit().map_err(|e| (Failure::from(e), None))?;
+    Ok(())
 }
 
 pub fn delete_personal_blueprint(db: &mut Connection, blueprint_id: &str) -> Result<(), Failure> {
@@ -1186,7 +1598,20 @@ pub fn prepare_execution(
         }
         None => default_settings,
     };
-    let config_hash = settings.config_hash();
+    let (llm_credential, config_hash) = if settings.llm.mode == LlmMode::Runtime {
+        let cred_id = settings
+            .llm
+            .credential_ref
+            .as_deref()
+            .ok_or(Failure::Invalid)?;
+        let cred = resolve_llm_credential(&tx, &req.tenant_id, cred_id)?.ok_or(Failure::Invalid)?;
+        let hash = ids::sha256_hex(
+            format!("{}:{}", settings.config_hash(), cred.fingerprint()).as_bytes(),
+        );
+        (Some(cred), hash)
+    } else {
+        (None, settings.config_hash())
+    };
     let policy = &settings.instance_policy;
     if !policy.valid() {
         return Err(Failure::Invalid);
@@ -1331,6 +1756,7 @@ pub fn prepare_execution(
         revision_id: req.revision_id.clone(),
         package,
         settings,
+        llm_credential,
         network: UserNetwork {
             tenant_id: req.tenant_id.clone(),
             cidr: assigned_cidr,
@@ -1396,14 +1822,22 @@ pub fn abort_execution_reservation(
 pub fn activate_execution(
     db: &Connection,
     run_id: &str,
-    jti: &str,
+    jti: Option<&str>,
 ) -> Result<ExecutionLeaseView, Failure> {
-    let changed = db.execute(
-        "UPDATE executions
-         SET state = 'leased', token_jti = ?1, token_delivered_at = unixepoch()
-         WHERE run_id = ?2 AND state = 'reserved'",
-        params![jti, run_id],
-    )?;
+    let changed = match jti {
+        Some(jti) => db.execute(
+            "UPDATE executions
+             SET state = 'leased', token_jti = ?1, token_delivered_at = unixepoch()
+             WHERE run_id = ?2 AND state = 'reserved'",
+            params![jti, run_id],
+        )?,
+        None => db.execute(
+            "UPDATE executions
+             SET state = 'leased', token_jti = NULL, token_delivered_at = NULL
+             WHERE run_id = ?1 AND state = 'reserved'",
+            [run_id],
+        )?,
+    };
     if changed != 1 {
         return Err(Failure::Conflict);
     }
@@ -1698,7 +2132,7 @@ mod tests {
         let p1 =
             prepare_execution(&mut db, &req("run_1", 2, "dev"), Some("10.247.0.16/30")).unwrap();
         mark_instance_ready(&db, &p1.instance_id, "/nix/store/mock").unwrap();
-        activate_execution(&db, "run_1", "jti_1").unwrap();
+        activate_execution(&db, "run_1", Some("jti_1")).unwrap();
 
         // Port conflict when another pool tries the same port for the same tenant.
         assert_eq!(
