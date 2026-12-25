@@ -160,9 +160,20 @@ pub fn set_quota(db: &mut Connection, tenant_id: &str, q: Quota) -> Result<Quota
     Ok(q)
 }
 
+#[cfg(test)]
 pub(crate) fn compute_initial_limits(tx: &Connection, tenant_id: &str) -> Result<Limits, Failure> {
+    compute_initial_limits_for(tx, tenant_id, 1)
+}
+
+pub(crate) fn compute_initial_limits_for(
+    tx: &Connection,
+    tenant_id: &str,
+    max_concurrent_tasks: u32,
+) -> Result<Limits, Failure> {
     let q = quota(tx, tenant_id)?;
     let mut limits = Limits::default();
+    let extra_tasks = max_concurrent_tasks.saturating_sub(1).saturating_mul(32);
+    limits.tasks_max = limits.tasks_max.saturating_add(extra_tasks).min(2048);
     limits.cpu_percent = limits.cpu_percent.min(q.max_cpu_percent);
     limits.memory_bytes = limits.memory_bytes.min(q.max_memory_bytes);
     if limits.cpu_percent == 0 || limits.memory_bytes == 0 {

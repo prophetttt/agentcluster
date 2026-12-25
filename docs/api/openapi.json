@@ -2258,6 +2258,11 @@
             "format": "int32",
             "minimum": 0
           },
+          "maxConcurrentTasks": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
           "maxInstances": {
             "type": "integer",
             "format": "int32",

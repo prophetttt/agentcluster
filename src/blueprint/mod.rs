@@ -236,12 +236,22 @@ impl Settings {
                 })
     }
     pub fn config_hash(&self) -> String {
-        let bytes = serde_json::to_vec(&(
-            &self.network,
-            &self.filesystem,
-            &self.environment,
-            &self.llm,
-        ))
+        let bytes = if self.instance_policy.max_concurrent_tasks <= 1 {
+            serde_json::to_vec(&(
+                &self.network,
+                &self.filesystem,
+                &self.environment,
+                &self.llm,
+            ))
+        } else {
+            serde_json::to_vec(&(
+                &self.network,
+                &self.filesystem,
+                &self.environment,
+                &self.llm,
+                self.instance_policy.max_concurrent_tasks,
+            ))
+        }
         .expect("settings serialization is infallible");
         crate::ids::sha256_hex(&bytes)
     }

@@ -153,10 +153,11 @@ pub trait RuntimeDriver: Send + Sync {
         token: &str,
         assigned_cidr: &str,
     ) -> Result<(), RuntimeError>;
+    fn read_run_token(&self, name: &str, run_id: &str) -> Result<String, RuntimeError>;
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError>;
-    fn start_codex(&self, name: &str, run: &str) -> Result<PathBuf, RuntimeError>;
-    fn codex_exit(&self, name: &str, run: &str) -> Option<&'static str>;
-    fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError>;
+    fn start_codex(&self, name: &str, run: &str, shared: bool) -> Result<PathBuf, RuntimeError>;
+    fn codex_exit(&self, name: &str, run: &str, shared: bool) -> Option<&'static str>;
+    fn stop_codex(&self, name: &str, run: &str, shared: bool) -> Result<(), RuntimeError>;
 }
 
 fn workspace_path(root: &std::path::Path, key: &str) -> Result<PathBuf, RuntimeError> {
@@ -254,8 +255,8 @@ fn prepare_guest_run_env(name: &str, assigned_cidr: &str) -> Result<(), RuntimeE
             "-c",
             r#"set -eu
 umask 022
-echo "$1" > /run/agentcluster/assigned-cidr.tmp
-/run/current-system/sw/bin/mv -f /run/agentcluster/assigned-cidr.tmp /run/agentcluster/assigned-cidr"#,
+echo "$1" > "/run/agentcluster/assigned-cidr.$$.tmp"
+/run/current-system/sw/bin/mv -f "/run/agentcluster/assigned-cidr.$$.tmp" /run/agentcluster/assigned-cidr"#,
             "assigned-cidr",
             assigned_cidr,
         ],
@@ -537,15 +538,50 @@ impl RuntimeDriver for LocalNixos {
         configured.map(|_| ())
     }
 
+    fn read_run_token(&self, name: &str, run_id: &str) -> Result<String, RuntimeError> {
+        if !cfg!(target_os = "linux") {
+            return Err("credential read requires Linux".into());
+        }
+        let path = run_token_path(run_id)?;
+        let token = guest_command(name, "cat", &[&path])?;
+        if !valid_jwt_token(&token) {
+            return Err("invalid run JWT token".into());
+        }
+        Ok(token)
+    }
+
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError> {
         let path = run_token_path(run_id)?;
         guest_command(name, "rm", &["-f", &path]).map(|_| ())
     }
 
-    fn start_codex(&self, name: &str, run: &str) -> Result<PathBuf, RuntimeError> {
+    fn start_codex(&self, name: &str, run: &str, shared: bool) -> Result<PathBuf, RuntimeError> {
         run_token_path(run)?;
-        let unit = format!("codex-agent@{run}.service");
-        command("systemctl", &["--machine", name, "start", &unit])?;
+        if shared {
+            let run_dir = format!("/workspace/runs/{run}");
+            guest_command(
+                name,
+                "install",
+                &[
+                    "-d",
+                    "-m",
+                    "0750",
+                    "-o",
+                    "agent",
+                    "-g",
+                    "agent",
+                    "/workspace/runs",
+                    &run_dir,
+                ],
+            )?;
+            command(
+                "systemctl",
+                &["--machine", name, "start", "codex-shared.service"],
+            )?;
+        } else {
+            let unit = format!("codex-agent@{run}.service");
+            command("systemctl", &["--machine", name, "start", &unit])?;
+        }
         let pid: u32 = command(
             "machinectl",
             &["show", name, "--property=Leader", "--value"],
@@ -554,8 +590,12 @@ impl RuntimeDriver for LocalNixos {
         Ok(format!("/proc/{pid}/root").into())
     }
 
-    fn codex_exit(&self, name: &str, run: &str) -> Option<&'static str> {
-        let unit = format!("codex-agent@{run}.service");
+    fn codex_exit(&self, name: &str, run: &str, shared: bool) -> Option<&'static str> {
+        let unit = if shared {
+            "codex-shared.service".to_owned()
+        } else {
+            format!("codex-agent@{run}.service")
+        };
         let status = command(
             "systemctl",
             &[
@@ -572,8 +612,11 @@ impl RuntimeDriver for LocalNixos {
         })
     }
 
-    fn stop_codex(&self, name: &str, run: &str) -> Result<(), RuntimeError> {
+    fn stop_codex(&self, name: &str, run: &str, shared: bool) -> Result<(), RuntimeError> {
         run_token_path(run)?;
+        if shared {
+            return Ok(());
+        }
         let unit = format!("codex-agent@{run}.service");
         let stop = command("systemctl", &["--machine", name, "stop", &unit]);
         if let Err(error) = stop {

@@ -66,6 +66,34 @@ fn pack_accepts_a_single_nix_file() {
 }
 
 #[test]
+fn pack_accepts_instance_policy_max_concurrent_tasks() {
+    let fixture = Fixture::new();
+    let agent = r#"{ pkgs, ... }: {
+  schemaVersion = 1;
+  metadata = { name = "douyin-like"; version = "1.0.0"; };
+  engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
+  instancePolicy = {
+    mode = "per-user";
+    maxInstances = 20;
+    maxConcurrentTasks = 8;
+    idleTimeoutSeconds = 300;
+    destroyOnIdle = true;
+  };
+}"#;
+    fixture.write("agent.nix", agent);
+
+    let output = fixture.pack(&fixture.0.join("agent.nix"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let package: agentcluster::blueprint::Package = serde_json::from_slice(&output.stdout).unwrap();
+    let preview = package.preview().unwrap();
+    assert_eq!(preview.settings.instance_policy.max_concurrent_tasks, 8);
+}
+
+#[test]
 fn pack_preserves_a_complete_agent_directory() {
     let fixture = Fixture::new();
     let agent = MINIMAL_AGENT.replace(

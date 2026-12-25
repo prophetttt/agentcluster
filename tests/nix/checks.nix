@@ -73,6 +73,7 @@ in
 {
   codex-unit = pkgs.runCommand "codex-unit-check" {
     unit = pkgs.writeText "codex-agent@.service" codexSystem.config.systemd.units."codex-agent@.service".text;
+    sharedUnit = pkgs.writeText "codex-shared.service" codexSystem.config.systemd.units."codex-shared.service".text;
   } ''
     test -x ${codexBundle}/bin/codex
     grep -q '^User=agent$' "$unit"
@@ -81,6 +82,10 @@ in
     grep -q 'AGENTCLUSTER_GATEWAY_URL=' "$unit"
     exec_script="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit")"
     grep -q 'model_provider="cluster"' "$exec_script"
+    grep -q '^RuntimeDirectory=ac-shared$' "$sharedUnit"
+    shared_script="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$sharedUnit")"
+    grep -q 'model_provider="cluster"' "$shared_script"
+    ! grep -q 'AGENTCLUSTER_RUN_TOKEN' "$shared_script"
     touch "$out"
   '';
   codex-runtime-unit = pkgs.runCommand "codex-runtime-unit-check" {

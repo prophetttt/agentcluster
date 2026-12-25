@@ -118,6 +118,8 @@ pub struct Policy {
     pub mode: Mode,
     #[serde(default = "default_max")]
     pub max_instances: u32,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_tasks: u32,
     #[serde(default = "default_idle")]
     pub idle_timeout_seconds: u32,
     #[serde(default = "default_destroy")]
@@ -126,6 +128,9 @@ pub struct Policy {
 
 fn default_max() -> u32 {
     20
+}
+fn default_max_concurrent() -> u32 {
+    1
 }
 fn default_idle() -> u32 {
     600
@@ -139,6 +144,7 @@ impl Default for Policy {
         Self {
             mode: Mode::PerUser,
             max_instances: default_max(),
+            max_concurrent_tasks: default_max_concurrent(),
             idle_timeout_seconds: default_idle(),
             destroy_on_idle: default_destroy(),
         }
@@ -147,7 +153,9 @@ impl Default for Policy {
 
 impl Policy {
     pub fn valid(&self) -> bool {
-        (1..=100).contains(&self.max_instances) && self.idle_timeout_seconds <= 86400
+        (1..=100).contains(&self.max_instances)
+            && (1..=64).contains(&self.max_concurrent_tasks)
+            && self.idle_timeout_seconds <= 86400
     }
 }
 
@@ -1635,29 +1643,54 @@ pub fn prepare_execution(
 
     let assigned_cidr = network::allocate(&tx, &req.tenant_id, ip_pool)?;
 
-    // Retire idle containers in the same pool that are running an older revision or config.
+    // Retire idle containers for the same user+pool that are running an older revision or config.
     tx.execute(
         "UPDATE instances
          SET retired_at = unixepoch()
-         WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3
+         WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?7
            AND state = 'running' AND retired_at IS NULL
            AND (revision_id <> ?4 OR config_hash <> ?5 OR assigned_cidr <> ?6)
            AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = instances.instance_id AND ended_at IS NULL)
            AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = instances.instance_id AND token_delivered_at IS NOT NULL AND token_removed_at IS NULL)",
-        params![req.tenant_id, req.workspace_id, pool_key, req.revision_id, config_hash, assigned_cidr],
+        params![
+            req.tenant_id,
+            req.workspace_id,
+            pool_key,
+            req.revision_id,
+            config_hash,
+            assigned_cidr,
+            req.user_id,
+        ],
     )?;
 
+    let max_concurrent = i64::from(policy.max_concurrent_tasks);
     let reusable: Option<(String, String)> = tx
         .query_row(
-            "SELECT instance_id, container_name
+            "SELECT i.instance_id, i.container_name
              FROM instances i
-             WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3
-               AND revision_id = ?4 AND config_hash = ?5 AND assigned_cidr = ?6
-               AND state = 'running' AND retired_at IS NULL AND changing = 0
-               AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = i.instance_id AND ended_at IS NULL)
-               AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = i.instance_id AND token_delivered_at IS NOT NULL AND token_removed_at IS NULL)
+             WHERE i.tenant_id = ?1 AND i.workspace_id = ?2 AND i.pool_key = ?3 AND i.user_id IS ?8
+               AND i.revision_id = ?4 AND i.config_hash = ?5 AND i.assigned_cidr = ?6
+               AND i.state = 'running' AND i.retired_at IS NULL AND i.changing = 0
+               AND (
+                   SELECT COUNT(*) FROM executions e
+                   WHERE e.instance_id = i.instance_id
+                     AND (e.ended_at IS NULL OR (e.token_delivered_at IS NOT NULL AND e.token_removed_at IS NULL))
+               ) < ?7
+             ORDER BY (
+                 SELECT COUNT(*) FROM executions e
+                 WHERE e.instance_id = i.instance_id AND e.ended_at IS NULL
+             ) DESC, i.started_at ASC
              LIMIT 1",
-            params![req.tenant_id, req.workspace_id, pool_key, req.revision_id, config_hash, assigned_cidr],
+            params![
+                req.tenant_id,
+                req.workspace_id,
+                pool_key,
+                req.revision_id,
+                config_hash,
+                assigned_cidr,
+                max_concurrent,
+                req.user_id,
+            ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -1667,15 +1700,19 @@ pub fn prepare_execution(
     } else {
         let pool_total: u32 = tx.query_row(
             "SELECT COUNT(*) FROM instances
-             WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3
+             WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?4
                AND state IN ('preparing', 'running') AND retired_at IS NULL",
-            params![req.tenant_id, req.workspace_id, pool_key],
+            params![req.tenant_id, req.workspace_id, pool_key, req.user_id],
             |r| r.get(0),
         )?;
         if pool_total >= policy.max_instances {
             return Err(Failure::Conflict);
         }
-        let limits = resources::compute_initial_limits(&tx, &req.tenant_id)?;
+        let limits = resources::compute_initial_limits_for(
+            &tx,
+            &req.tenant_id,
+            policy.max_concurrent_tasks,
+        )?;
         let mut chosen = None;
         for _ in 0..10 {
             let hex = ids::random_hex(16).map_err(|_| Failure::Storage)?;
@@ -1697,13 +1734,14 @@ pub fn prepare_execution(
             .then_some(i64::from(policy.idle_timeout_seconds));
         tx.execute(
             "INSERT INTO instances(
-                instance_id, tenant_id, workspace_id, storage_key, pool_key,
+                instance_id, tenant_id, user_id, workspace_id, storage_key, pool_key,
                 revision_id, config_hash, runtime_settings, container_name,
                 assigned_cidr, cpu_percent, memory_bytes, tasks_max, state, idle_seconds
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'preparing', ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'preparing', ?15)",
             params![
                 instance_id,
                 req.tenant_id,
+                req.user_id,
                 req.workspace_id,
                 storage_key,
                 pool_key,
@@ -1888,7 +1926,7 @@ pub fn get_execution(db: &Connection, run_id: &str) -> Result<ExecutionStatusVie
 }
 
 /// Cancels a leased/reserved execution immediately, or moves an executing turn to `stopping`.
-/// Returns `Some(container_name)` when a running turn must be stopped asynchronously.
+/// Returns `Some((container_name, shared_codex))` when a running turn must be stopped asynchronously.
 pub fn cancel_execution(
     db: &mut Connection,
     run_id: &str,
@@ -1897,18 +1935,21 @@ pub fn cancel_execution(
         return Err(Failure::Invalid);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String)> = tx
+    let row: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT e.state, i.container_name
+            "SELECT e.state, i.container_name, i.runtime_settings
              FROM executions e JOIN instances i ON i.instance_id = e.instance_id
              WHERE e.run_id = ?1",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((state, container_name)) = row else {
+    let Some((state, container_name, settings_json)) = row else {
         return Err(Failure::NotFound);
     };
+    let shared_codex = serde_json::from_str::<Settings>(&settings_json)
+        .map(|s| s.instance_policy.max_concurrent_tasks > 1)
+        .unwrap_or(false);
     let result = match state.as_str() {
         "reserved" | "leased" => {
             tx.execute(
@@ -1922,9 +1963,9 @@ pub fn cancel_execution(
                 "UPDATE executions SET state = 'stopping' WHERE run_id = ?1",
                 [run_id],
             )?;
-            Some((container_name, true))
+            Some((container_name, shared_codex))
         }
-        "stopping" => Some((container_name, false)),
+        "stopping" => Some((container_name, shared_codex)),
         "ended" => None,
         _ => return Err(Failure::Storage),
     };
@@ -2160,6 +2201,119 @@ mod tests {
             prepare_execution(&mut db, &req("run_2", 2, "dev"), Some("10.247.0.16/30")).unwrap();
         assert_eq!(p1.instance_id, p2.instance_id);
         assert!(p2.initial_limits.is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bin_packs_concurrent_runs_onto_busier_container_to_save_memory() {
+        let path = std::env::temp_dir().join(format!(
+            "ac-node-sched-binpack-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut db = migrations::open(&path).unwrap();
+
+        upsert_workspace(
+            &mut db,
+            "ws_crawl",
+            UpsertWorkspaceInput {
+                tenant_id: "ten_crawl".into(),
+                epoch: 1,
+                storage_key: None,
+                disk_quota_bytes: None,
+                state: None,
+            },
+        )
+        .unwrap();
+
+        let pkg = Package {
+            files: [(
+                "agent.nix".into(),
+                r#"{ pkgs, ... }: {
+  schemaVersion = 1;
+  metadata = { name = "crawl"; version = "1.0.0"; };
+  engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
+  llm = { mode = "builtin"; };
+  instancePolicy = { mode = "per-user"; maxInstances = 3; maxConcurrentTasks = 3; };
+}"#
+                .into(),
+            )]
+            .into(),
+        };
+        put_revision(&mut db, "rev_crawl", &pkg).unwrap();
+
+        let mk_req = |run_id: &str| CreateExecutionInput {
+            run_id: Some(run_id.into()),
+            tenant_id: "ten_crawl".into(),
+            workspace_id: "ws_crawl".into(),
+            workspace_epoch: 1,
+            revision_id: "rev_crawl".into(),
+            package: None,
+            settings: None,
+            pool_key: Some("crawler".into()),
+            ttl_seconds: 300,
+            user_id: None,
+            task_id: None,
+            agent_id: None,
+            blueprint_key: None,
+            source_id: None,
+        };
+
+        // Fill container A (3 runs) and container B (3 runs).
+        let a1 = prepare_execution(&mut db, &mk_req("run_a1"), Some("10.247.0.16/29")).unwrap();
+        mark_instance_ready(&db, &a1.instance_id, "/nix/store/mock").unwrap();
+        activate_execution(&db, "run_a1", None).unwrap();
+        for rid in ["run_a2", "run_a3"] {
+            let p = prepare_execution(&mut db, &mk_req(rid), Some("10.247.0.16/29")).unwrap();
+            assert_eq!(p.instance_id, a1.instance_id);
+            activate_execution(&db, rid, None).unwrap();
+        }
+
+        let b1 = prepare_execution(&mut db, &mk_req("run_b1"), Some("10.247.0.16/29")).unwrap();
+        assert_ne!(b1.instance_id, a1.instance_id);
+        mark_instance_ready(&db, &b1.instance_id, "/nix/store/mock").unwrap();
+        activate_execution(&db, "run_b1", None).unwrap();
+        for rid in ["run_b2", "run_b3"] {
+            let p = prepare_execution(&mut db, &mk_req(rid), Some("10.247.0.16/29")).unwrap();
+            assert_eq!(p.instance_id, b1.instance_id);
+            activate_execution(&db, rid, None).unwrap();
+        }
+
+        // Free 1 slot on B (leaving 2 active) and 2 slots on A (leaving 1 active).
+        // Bin-packing must pick B first so A can drain to idle and be destroyed.
+        cancel_execution(&mut db, "run_b3").unwrap();
+        cancel_execution(&mut db, "run_a2").unwrap();
+        cancel_execution(&mut db, "run_a3").unwrap();
+
+        let next = prepare_execution(&mut db, &mk_req("run_next"), Some("10.247.0.16/29")).unwrap();
+        assert_eq!(next.instance_id, b1.instance_id);
+
+        // A different user in the exact same tenant, workspace, and pool_key must NEVER match
+        // an existing user's container (neither concurrently nor when idle).
+        let mut alice_req = mk_req("run_alice_1");
+        alice_req.user_id = Some("usr_alice".into());
+        let alice_1 = prepare_execution(&mut db, &alice_req, Some("10.247.0.16/29")).unwrap();
+        assert_ne!(alice_1.instance_id, a1.instance_id);
+        assert_ne!(alice_1.instance_id, b1.instance_id);
+        mark_instance_ready(&db, &alice_1.instance_id, "/nix/store/mock").unwrap();
+        activate_execution(&db, "run_alice_1", None).unwrap();
+
+        // Same user (usr_alice) shares alice_1 concurrently.
+        let mut alice_req_2 = mk_req("run_alice_2");
+        alice_req_2.user_id = Some("usr_alice".into());
+        let alice_2 = prepare_execution(&mut db, &alice_req_2, Some("10.247.0.16/29")).unwrap();
+        assert_eq!(alice_2.instance_id, alice_1.instance_id);
+
+        // Even after usr_alice finishes both runs and alice_1 is completely idle,
+        // usr_bob in the same tenant/workspace/pool_key must get a separate container.
+        cancel_execution(&mut db, "run_alice_1").unwrap();
+        cancel_execution(&mut db, "run_alice_2").unwrap();
+        let mut bob_req = mk_req("run_bob_1");
+        bob_req.user_id = Some("usr_bob".into());
+        let bob_1 = prepare_execution(&mut db, &bob_req, Some("10.247.0.16/29")).unwrap();
+        assert_ne!(bob_1.instance_id, alice_1.instance_id);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

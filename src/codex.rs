@@ -3,15 +3,19 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::UnixStream,
     time::{Instant, sleep, timeout_at},
 };
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
-type Socket = WebSocketStream<UnixStream>;
 type Result<T> = std::result::Result<T, &'static str>;
 
-async fn connect(root: &Path, path: &Path, deadline: Instant) -> Result<Socket> {
+async fn connect(
+    root: &Path,
+    path: &Path,
+    deadline: Instant,
+) -> Result<WebSocketStream<UnixStream>> {
     loop {
         match timeout_at(deadline, crate::guest_socket::connect(root, path))
             .await
@@ -44,13 +48,16 @@ async fn connect(root: &Path, path: &Path, deadline: Instant) -> Result<Socket> 
     }
 }
 
-async fn send(ws: &mut Socket, value: Value) -> Result<()> {
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    value: Value,
+) -> Result<()> {
     ws.send(Message::Text(value.to_string().into()))
         .await
         .map_err(|_| "Codex write failed")
 }
 
-async fn read(ws: &mut Socket) -> Result<Value> {
+async fn read<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>) -> Result<Value> {
     loop {
         match ws.next().await {
             Some(Ok(Message::Text(s))) => {
@@ -66,7 +73,12 @@ async fn read(ws: &mut Socket) -> Result<Value> {
     }
 }
 
-async fn request(ws: &mut Socket, id: u64, method: &str, params: Value) -> Result<Value> {
+async fn request<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
     send(ws, json!({"id":id,"method":method,"params":params})).await?;
     loop {
         let msg = read(ws).await?;
@@ -126,7 +138,23 @@ fn turn_failure(turn: &Value) -> &'static str {
     }
 }
 
-fn thread_start_params(cwd: &str, model: Option<&str>, model_provider: Option<&str>) -> Value {
+pub struct Session<'a> {
+    pub root: &'a Path,
+    pub path: &'a Path,
+    pub cwd: &'a str,
+    pub model: Option<&'a str>,
+    pub model_provider: Option<&'a str>,
+    pub bearer_token: Option<&'a str>,
+    pub shared: bool,
+    pub goal: &'a str,
+}
+
+fn thread_start_params(
+    cwd: &str,
+    model: Option<&str>,
+    model_provider: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Value {
     let mut params = json!({
         "cwd": cwd,
         "approvalPolicy": "never",
@@ -138,8 +166,47 @@ fn thread_start_params(cwd: &str, model: Option<&str>, model_provider: Option<&s
     }
     if let Some(p) = model_provider {
         params["modelProvider"] = json!(p);
+        if let Some(tok) = bearer_token {
+            params["config"] = json!({
+                format!("model_providers.{p}.experimental_bearer_token"): tok
+            });
+        }
     }
     params
+}
+
+async fn cleanup_shared_thread<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    thread: &str,
+    turn_to_interrupt: Option<&str>,
+) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        if let Some(turn) = turn_to_interrupt {
+            let _ = send(
+                ws,
+                json!({
+                    "id": 9001,
+                    "method": "turn/interrupt",
+                    "params": { "threadId": thread, "turnId": turn }
+                }),
+            )
+            .await;
+            while let Ok(msg) = read(ws).await {
+                if msg["method"] == "turn/completed" && msg["params"]["turn"]["id"] == turn {
+                    break;
+                }
+            }
+        }
+        let _ = request(
+            ws,
+            9002,
+            "thread/unsubscribe",
+            json!({ "threadId": thread }),
+        )
+        .await;
+        let _ = ws.close(None).await;
+    })
+    .await;
 }
 
 pub async fn execute(
@@ -150,8 +217,41 @@ pub async fn execute(
     model_provider: Option<&str>,
     goal: &str,
 ) -> Result<String> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    execute_session(
+        Session {
+            root,
+            path,
+            cwd,
+            model,
+            model_provider,
+            bearer_token: None,
+            shared: false,
+            goal,
+        },
+        rx,
+    )
+    .await
+}
+
+pub async fn execute_session(
+    session: Session<'_>,
+    abort: tokio::sync::watch::Receiver<bool>,
+) -> Result<String> {
+    if *abort.borrow() {
+        return Err("Codex turn interrupted");
+    }
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut ws = connect(root, path, deadline).await?;
+    let ws = connect(session.root, session.path, deadline).await?;
+    run_session(ws, session, deadline, abort).await
+}
+
+async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
+    mut ws: WebSocketStream<S>,
+    session: Session<'_>,
+    deadline: Instant,
+    mut abort: tokio::sync::watch::Receiver<bool>,
+) -> Result<String> {
     timeout_at(deadline, async {
         request(
             &mut ws,
@@ -170,7 +270,12 @@ pub async fn execute(
             &mut ws,
             2,
             "thread/start",
-            thread_start_params(cwd, model, model_provider),
+            thread_start_params(
+                session.cwd,
+                session.model,
+                session.model_provider,
+                session.bearer_token,
+            ),
         ),
     )
     .await
@@ -179,17 +284,44 @@ pub async fn execute(
         .as_str()
         .ok_or("missing thread id")?
         .to_owned();
+    if *abort.borrow() {
+        if session.shared {
+            cleanup_shared_thread(&mut ws, &thread, None).await;
+        }
+        return Err("Codex turn interrupted");
+    }
     let started = request(
         &mut ws,
         3,
         "turn/start",
-        json!({"threadId":thread,"input":[{"type":"text","text":goal}]}),
+        json!({"threadId":thread,"input":[{"type":"text","text":session.goal}]}),
     )
     .await?;
-    let turn = started["turn"]["id"].as_str().ok_or("missing turn id")?;
+    let turn = started["turn"]["id"]
+        .as_str()
+        .ok_or("missing turn id")?
+        .to_owned();
     let mut output = String::new();
     loop {
-        let msg = read(&mut ws).await?;
+        if *abort.borrow() {
+            if session.shared {
+                cleanup_shared_thread(&mut ws, &thread, Some(&turn)).await;
+            }
+            return Err("Codex turn interrupted");
+        }
+        let msg = tokio::select! {
+            biased;
+            changed = abort.changed() => {
+                if changed.is_ok() && *abort.borrow() {
+                    if session.shared {
+                        cleanup_shared_thread(&mut ws, &thread, Some(&turn)).await;
+                    }
+                    return Err("Codex turn interrupted");
+                }
+                continue;
+            }
+            res = read(&mut ws) => res?,
+        };
         let params = &msg["params"];
         if params["threadId"] != thread {
             continue;
@@ -202,15 +334,25 @@ pub async fn execute(
                     .as_str()
                     .ok_or("invalid agent message")?;
                 if text.len() > 1024 * 1024 {
+                    if session.shared {
+                        cleanup_shared_thread(&mut ws, &thread, None).await;
+                    }
                     return Err("Codex result exceeds 1 MiB");
                 }
                 output = text.to_owned();
             }
             Some("turn/completed") if params["turn"]["id"] == turn => {
-                return if params["turn"]["status"] == "completed" {
-                    Ok(output)
+                let err = if params["turn"]["status"] == "completed" {
+                    None
                 } else {
-                    Err(turn_failure(&params["turn"]))
+                    Some(turn_failure(&params["turn"]))
+                };
+                if session.shared {
+                    cleanup_shared_thread(&mut ws, &thread, None).await;
+                }
+                return match err {
+                    None => Ok(output),
+                    Some(e) => Err(e),
                 };
             }
             _ => {}
@@ -238,15 +380,28 @@ mod tests {
 
     #[test]
     fn thread_start_params_match_llm_mode() {
-        let gw = thread_start_params("/workspace", Some("gpt-5.2"), Some("cluster"));
+        let gw = thread_start_params("/workspace", Some("gpt-5.2"), Some("cluster"), None);
         assert_eq!(gw["model"], "gpt-5.2");
         assert_eq!(gw["modelProvider"], "cluster");
+        assert!(gw.get("config").is_none());
 
-        let rt = thread_start_params("/workspace", Some("gpt-5.2"), Some("runtime"));
+        let gw_shared = thread_start_params(
+            "/workspace/runs/run_1",
+            Some("gpt-5.2"),
+            Some("cluster"),
+            Some("jwt-run-1"),
+        );
+        assert_eq!(gw_shared["cwd"], "/workspace/runs/run_1");
+        assert_eq!(
+            gw_shared["config"]["model_providers.cluster.experimental_bearer_token"],
+            "jwt-run-1"
+        );
+
+        let rt = thread_start_params("/workspace", Some("gpt-5.2"), Some("runtime"), None);
         assert_eq!(rt["model"], "gpt-5.2");
         assert_eq!(rt["modelProvider"], "runtime");
 
-        let bi = thread_start_params("/workspace", None, None);
+        let bi = thread_start_params("/workspace", None, None, None);
         assert!(bi.get("model").is_none());
         assert!(bi.get("modelProvider").is_none());
         assert_eq!(bi["cwd"], "/workspace");
@@ -260,6 +415,225 @@ mod tests {
                 .await
                 .unwrap_err(),
             "Codex socket not found after 30s"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_session_unsubscribes_on_completion_and_interrupts_on_abort() {
+        use tokio_tungstenite::accept_async;
+
+        // 1. Normal completion on shared daemon unsubscribes thread cleanly.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut ws = accept_async(server_io).await.unwrap();
+            let mut methods = Vec::new();
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                methods.push(method.to_owned());
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {}}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        assert_eq!(msg["params"]["cwd"], "/workspace/runs/run_1");
+                        assert_eq!(
+                            msg["params"]["config"]["model_providers.cluster.experimental_bearer_token"],
+                            "jwt-1"
+                        );
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {"thread": {"id": "thr_1"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {"turn": {"id": "trn_1"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        // Emit noise for another threadId (must be ignored) then our result.
+                        ws.send(Message::Text(
+                            json!({"method":"item/completed","params":{"threadId":"thr_other","turnId":"trn_9","item":{"type":"agentMessage","text":"wrong"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({"method":"item/completed","params":{"threadId":"thr_1","turnId":"trn_1","item":{"type":"agentMessage","text":"crawl-ok"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"trn_1","status":"completed"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/unsubscribe" => {
+                        assert_eq!(msg["params"]["threadId"], "thr_1");
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {"status": "unsubscribed"}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            methods
+        });
+
+        let (ws_client, _) = client_async("ws://localhost/", client_io).await.unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let out = run_session(
+            ws_client,
+            Session {
+                root: Path::new("/"),
+                path: Path::new("rpc.sock"),
+                cwd: "/workspace/runs/run_1",
+                model: Some("gpt-5.2"),
+                model_provider: Some("cluster"),
+                bearer_token: Some("jwt-1"),
+                shared: true,
+                goal: "crawl url A",
+            },
+            Instant::now() + Duration::from_secs(5),
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "crawl-ok");
+        assert_eq!(
+            server.await.unwrap(),
+            vec![
+                "initialize",
+                "initialized",
+                "thread/start",
+                "turn/start",
+                "thread/unsubscribe"
+            ]
+        );
+
+        // 2. Aborting an in-flight turn sends turn/interrupt + thread/unsubscribe without killing daemon.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let mut ws = accept_async(server_io).await.unwrap();
+            let mut methods = Vec::new();
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                let Some(method) = msg["method"].as_str() else {
+                    continue;
+                };
+                methods.push(method.to_owned());
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {}}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {"thread": {"id": "thr_2"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {"turn": {"id": "trn_2"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        let _ = abort_tx.send(true);
+                    }
+                    "turn/interrupt" => {
+                        assert_eq!(msg["params"]["threadId"], "thr_2");
+                        assert_eq!(msg["params"]["turnId"], "trn_2");
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {}}).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({"method":"turn/completed","params":{"threadId":"thr_2","turn":{"id":"trn_2","status":"interrupted"}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/unsubscribe" => {
+                        assert_eq!(msg["params"]["threadId"], "thr_2");
+                        ws.send(Message::Text(
+                            json!({"id": msg["id"], "result": {"status": "unsubscribed"}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            methods
+        });
+
+        let (ws_client, _) = client_async("ws://localhost/", client_io).await.unwrap();
+        let res = run_session(
+            ws_client,
+            Session {
+                root: Path::new("/"),
+                path: Path::new("rpc.sock"),
+                cwd: "/workspace/runs/run_2",
+                model: None,
+                model_provider: None,
+                bearer_token: None,
+                shared: true,
+                goal: "crawl url B",
+            },
+            Instant::now() + Duration::from_secs(5),
+            abort_rx,
+        )
+        .await;
+        assert_eq!(res, Err("Codex turn interrupted"));
+        assert_eq!(
+            server.await.unwrap(),
+            vec![
+                "initialize",
+                "initialized",
+                "thread/start",
+                "turn/start",
+                "turn/interrupt",
+                "thread/unsubscribe"
+            ]
         );
     }
 

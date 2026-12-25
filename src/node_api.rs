@@ -965,10 +965,15 @@ async fn cancel_execution(
         scheduler::cancel_execution(&mut db, &run_id).map_err(Problem::from_failure)?
     };
     state.cleanup.notify_one();
-    if let Some((container_name, _)) = stopping {
-        let driver = state.driver.clone();
-        let rid = run_id.clone();
-        let _ = tokio::task::spawn_blocking(move || driver.stop_codex(&container_name, &rid)).await;
+    if let Some((container_name, shared_codex)) = stopping {
+        if !shared_codex {
+            let driver = state.driver.clone();
+            let rid = run_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                driver.stop_codex(&container_name, &rid, false)
+            })
+            .await;
+        }
         return Ok(StatusCode::ACCEPTED);
     }
     Ok(StatusCode::NO_CONTENT)

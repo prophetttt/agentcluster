@@ -15,6 +15,10 @@ const SCRIPTS: &[(&str, &str)] = &[
         "0003_llm_credentials",
         include_str!("../migrations/0003_llm_credentials.sql"),
     ),
+    (
+        "0004_concurrent_executions",
+        include_str!("../migrations/0004_concurrent_executions.sql"),
+    ),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -116,17 +120,16 @@ mod tests {
         )
         .unwrap();
 
-        // Single-execution-per-instance partial unique index.
-        assert!(
-            db.execute(
-                "INSERT INTO executions(run_id, instance_id, tenant_id, workspace_id, workspace_epoch, state, deadline)
-                 VALUES ('run_2', 'inst_1', 'ten_1', 'ws_1', 1, 'reserved', unixepoch() + 60)",
-                [],
-            )
-            .is_err()
-        );
+        // Multiple active executions on the same instance are allowed at the schema layer
+        // for maxConcurrentTasks > 1, and all active executions close if the instance stops.
+        db.execute(
+            "INSERT INTO executions(run_id, instance_id, tenant_id, workspace_id, workspace_epoch, state, deadline)
+             VALUES ('run_2', 'inst_1', 'ten_1', 'ws_1', 1, 'reserved', unixepoch() + 60)",
+            [],
+        )
+        .unwrap();
 
-        // Stopping instance releases ports and closes lost execution.
+        // Stopping instance releases ports and closes all active executions.
         db.execute(
             "UPDATE instances SET state = 'stopped' WHERE instance_id = 'inst_1'",
             [],
@@ -146,6 +149,15 @@ mod tests {
         assert_eq!(state, "ended");
         assert_eq!(outcome, "lost");
         assert_eq!(turn_status, "interrupted");
+        let (state2, outcome2): (String, String) = db
+            .query_row(
+                "SELECT state, outcome FROM executions WHERE run_id = 'run_2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state2, "ended");
+        assert_eq!(outcome2, "lost");
 
         // llm_credentials accepts valid wire_api and rejects unknown values.
         db.execute(

@@ -24,6 +24,7 @@ struct Job {
     run_id: String,
     container_name: String,
     has_run_token: bool,
+    shared_codex: bool,
     model_provider: Option<&'static str>,
 }
 
@@ -100,8 +101,10 @@ pub(super) async fn submit(
         if settings.llm.mode == LlmMode::Gateway && !token_delivered {
             return Err(Problem::not_found("执行不存在或凭证尚未投递"));
         }
+        let shared_codex = settings.instance_policy.max_concurrent_tasks > 1;
         let override_model = scheduler::validate_optional_model(input.model.as_deref())
             .map_err(Problem::validation)?;
+        // chose the actual LLM mode
         let (model, model_provider, has_run_token) = match settings.llm.mode {
             LlmMode::Gateway => {
                 let model = override_model
@@ -141,6 +144,7 @@ pub(super) async fn submit(
                 run_id,
                 container_name,
                 has_run_token,
+                shared_codex,
                 model_provider,
             },
             model,
@@ -193,24 +197,74 @@ async fn execute(
     let driver = state.driver.clone();
     let cname = job.container_name.clone();
     let rid = job.run_id.clone();
-    let root = tokio::task::spawn_blocking(move || driver.start_codex(&cname, &rid))
+    let shared = job.shared_codex;
+    let root = tokio::task::spawn_blocking(move || driver.start_codex(&cname, &rid, shared))
         .await
         .map_err(|_| "Codex service start failed")?
         .map_err(|_| "Codex service start failed")?;
-    let sock = PathBuf::from(format!("run/ac-{}/rpc.sock", job.run_id));
-    let work = codex::execute(&root, &sock, "/workspace", model, job.model_provider, goal);
+    let bearer_token = if shared && job.has_run_token {
+        let driver = state.driver.clone();
+        let cname = job.container_name.clone();
+        let rid = job.run_id.clone();
+        Some(
+            tokio::task::spawn_blocking(move || driver.read_run_token(&cname, &rid))
+                .await
+                .map_err(|_| "failed to read Run JWT")?
+                .map_err(|_| "failed to read Run JWT")?,
+        )
+    } else {
+        None
+    };
+    let sock = if shared {
+        PathBuf::from("run/ac-shared/rpc.sock")
+    } else {
+        PathBuf::from(format!("run/ac-{}/rpc.sock", job.run_id))
+    };
+    let cwd = if shared {
+        format!("/workspace/runs/{}", job.run_id)
+    } else {
+        "/workspace".to_owned()
+    };
+    let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+    let work = codex::execute_session(
+        codex::Session {
+            root: &root,
+            path: &sock,
+            cwd: &cwd,
+            model,
+            model_provider: job.model_provider,
+            bearer_token: bearer_token.as_deref(),
+            shared,
+            goal,
+        },
+        abort_rx,
+    );
     tokio::pin!(work);
     let mut poll = tokio::time::interval(Duration::from_millis(250));
+    let mut abort_reason: Option<&'static str> = None;
     loop {
         tokio::select! {
-            res = &mut work => return res,
-            _ = poll.tick() => {
-                check_active(state, &job.run_id)?;
-                let driver = state.driver.clone();
-                let cname = job.container_name.clone();
-                let rid = job.run_id.clone();
-                if let Ok(Some(reason)) = tokio::task::spawn_blocking(move || driver.codex_exit(&cname, &rid)).await {
-                    return Err(reason);
+            res = &mut work => {
+                return match abort_reason {
+                    Some(reason) => Err(reason),
+                    None => res,
+                };
+            }
+            _ = poll.tick(), if abort_reason.is_none() => {
+                if let Err(reason) = check_active(state, &job.run_id) {
+                    if shared {
+                        abort_reason = Some(reason);
+                        let _ = abort_tx.send(true);
+                    } else {
+                        return Err(reason);
+                    }
+                } else {
+                    let driver = state.driver.clone();
+                    let cname = job.container_name.clone();
+                    let rid = job.run_id.clone();
+                    if let Ok(Some(reason)) = tokio::task::spawn_blocking(move || driver.codex_exit(&cname, &rid, shared)).await {
+                        return Err(reason);
+                    }
                 }
             }
         }
@@ -221,7 +275,9 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<String, &'static s
     let driver = state.driver.clone();
     let cname = job.container_name.clone();
     let rid = job.run_id.clone();
-    let stopped = tokio::task::spawn_blocking(move || driver.stop_codex(&cname, &rid)).await;
+    let shared = job.shared_codex;
+    let stopped =
+        tokio::task::spawn_blocking(move || driver.stop_codex(&cname, &rid, shared)).await;
     if !matches!(stopped, Ok(Ok(()))) {
         eprintln!("failed to stop codex unit for {}", job.run_id);
         return;
