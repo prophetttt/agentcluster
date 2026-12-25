@@ -336,6 +336,7 @@ pub struct PreparedExecution {
     pub workspace_epoch: i64,
     pub storage_key: String,
     pub revision_id: String,
+    pub engine_type: String,
     pub package: Package,
     pub settings: Settings,
     pub llm_credential: Option<ResolvedLlmCredential>,
@@ -347,6 +348,13 @@ pub struct PreparedExecution {
     pub agent_id: Option<String>,
     pub blueprint_key: Option<String>,
     pub source_id: Option<String>,
+}
+
+pub struct CancelledTurn {
+    pub container_name: String,
+    pub engine_type: String,
+    pub engine_executable: String,
+    pub shared_instance: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1575,15 +1583,16 @@ pub fn prepare_execution(
     }
     let storage_key = ws.1;
 
-    let (package, default_settings) = if let Some(ref inline_pkg) = req.package {
+    let (engine_type, package, default_settings) = if let Some(ref inline_pkg) = req.package {
+        let preview = inline_pkg.preview().map_err(|_| Failure::Invalid)?;
         let (_, pkg, defaults, _) = upsert_revision_in(&tx, &req.revision_id, inline_pkg)?;
-        (pkg, defaults)
+        (preview.build.engine.r#type, pkg, defaults)
     } else {
-        let row: (String, String) = tx
+        let row: (String, String, String) = tx
             .query_row(
-                "SELECT package_files, default_settings FROM revision_cache WHERE revision_id = ?1",
+                "SELECT engine_type, package_files, default_settings FROM revision_cache WHERE revision_id = ?1",
                 [&req.revision_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or(Failure::NotFound)?;
@@ -1591,9 +1600,9 @@ pub fn prepare_execution(
             "UPDATE revision_cache SET last_used_at = unixepoch() WHERE revision_id = ?1",
             [&req.revision_id],
         )?;
-        let pkg: Package = serde_json::from_str(&row.0).map_err(|_| Failure::Storage)?;
-        let defaults: Settings = serde_json::from_str(&row.1).map_err(|_| Failure::Storage)?;
-        (pkg, defaults)
+        let pkg: Package = serde_json::from_str(&row.1).map_err(|_| Failure::Storage)?;
+        let defaults: Settings = serde_json::from_str(&row.2).map_err(|_| Failure::Storage)?;
+        (row.0, pkg, defaults)
     };
 
     let settings = match req.settings {
@@ -1792,6 +1801,7 @@ pub fn prepare_execution(
         workspace_epoch: req.workspace_epoch,
         storage_key,
         revision_id: req.revision_id.clone(),
+        engine_type,
         package,
         settings,
         llm_credential,
@@ -1926,30 +1936,38 @@ pub fn get_execution(db: &Connection, run_id: &str) -> Result<ExecutionStatusVie
 }
 
 /// Cancels a leased/reserved execution immediately, or moves an executing turn to `stopping`.
-/// Returns `Some((container_name, shared_codex))` when a running turn must be stopped asynchronously.
+/// Returns `Some(CancelledTurn)` when a running turn must be stopped asynchronously.
 pub fn cancel_execution(
     db: &mut Connection,
     run_id: &str,
-) -> Result<Option<(String, bool)>, Failure> {
+) -> Result<Option<CancelledTurn>, Failure> {
     if !valid_run_id(run_id) {
         return Err(Failure::Invalid);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String, String)> = tx
+    let row: Option<(String, String, String, String, String)> = tx
         .query_row(
-            "SELECT e.state, i.container_name, i.runtime_settings
-             FROM executions e JOIN instances i ON i.instance_id = e.instance_id
+            "SELECT e.state, i.container_name, i.runtime_settings, r.engine_type, r.engine_executable
+             FROM executions e
+             JOIN instances i ON i.instance_id = e.instance_id
+             JOIN revision_cache r ON r.revision_id = i.revision_id
              WHERE e.run_id = ?1",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((state, container_name, settings_json)) = row else {
+    let Some((state, container_name, settings_json, engine_type, engine_executable)) = row else {
         return Err(Failure::NotFound);
     };
-    let shared_codex = serde_json::from_str::<Settings>(&settings_json)
+    let shared_instance = serde_json::from_str::<Settings>(&settings_json)
         .map(|s| s.instance_policy.max_concurrent_tasks > 1)
         .unwrap_or(false);
+    let cancelled = CancelledTurn {
+        container_name,
+        engine_type,
+        engine_executable,
+        shared_instance,
+    };
     let result = match state.as_str() {
         "reserved" | "leased" => {
             tx.execute(
@@ -1963,9 +1981,9 @@ pub fn cancel_execution(
                 "UPDATE executions SET state = 'stopping' WHERE run_id = ?1",
                 [run_id],
             )?;
-            Some((container_name, shared_codex))
+            Some(cancelled)
         }
-        "stopping" => Some((container_name, shared_codex)),
+        "stopping" => Some(cancelled),
         "ended" => None,
         _ => return Err(Failure::Storage),
     };

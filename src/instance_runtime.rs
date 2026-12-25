@@ -68,8 +68,8 @@ fn system_flake(flake_ref: &str, system: &str) -> String {
             settings = builtins.fromJSON (builtins.readFile ./settings.json);
         in {{ packages.${{system}}.system = (nixpkgs.lib.nixosSystem {{
           inherit system;
-          modules = [ (if settings ? llmMode || settings ? gatewayUrl then
-            (import ./codex-service.nix {{ inherit pkgs bundle settings; }}) else {{}}) {{
+          modules = [ (if builtins.pathExists ./engine-service.nix && (settings ? llmMode || settings ? gatewayUrl) then
+            (import ./engine-service.nix {{ inherit pkgs bundle settings; }}) else {{}}) {{
             boot.isContainer = true;
             system.stateVersion = "25.11";
             networking.useDHCP = false;
@@ -135,6 +135,7 @@ pub struct Provision {
     pub package: Package,
     pub settings: Settings,
     pub llm_credential: Option<ResolvedLlmCredential>,
+    pub service_module: Option<String>,
     pub limits: Limits,
     pub network: UserNetwork,
     pub workspace_key: String,
@@ -155,9 +156,10 @@ pub trait RuntimeDriver: Send + Sync {
     ) -> Result<(), RuntimeError>;
     fn read_run_token(&self, name: &str, run_id: &str) -> Result<String, RuntimeError>;
     fn remove_run_token(&self, name: &str, run_id: &str) -> Result<(), RuntimeError>;
-    fn start_codex(&self, name: &str, run: &str, shared: bool) -> Result<PathBuf, RuntimeError>;
-    fn codex_exit(&self, name: &str, run: &str, shared: bool) -> Option<&'static str>;
-    fn stop_codex(&self, name: &str, run: &str, shared: bool) -> Result<(), RuntimeError>;
+    fn ensure_run_workdir(&self, name: &str, run_id: &str) -> Result<String, RuntimeError>;
+    fn start_service(&self, name: &str, unit: &str) -> Result<PathBuf, RuntimeError>;
+    fn service_exit(&self, name: &str, unit: &str) -> Option<&'static str>;
+    fn stop_service(&self, name: &str, unit: &str) -> Result<(), RuntimeError>;
 }
 
 fn workspace_path(root: &std::path::Path, key: &str) -> Result<PathBuf, RuntimeError> {
@@ -273,6 +275,7 @@ impl RuntimeDriver for LocalNixos {
             ref package,
             ref settings,
             ref llm_credential,
+            ref service_module,
             limits,
             ref network,
             ref workspace_key,
@@ -337,12 +340,11 @@ impl RuntimeDriver for LocalNixos {
         let workspace = workspace_path(&root, workspace_key)?;
         let flake = system_flake(&flake_ref, system);
         let mut build_inputs = settings.build_inputs();
-        let service = include_str!("codex-service.nix");
-        if preview.build.engine.r#type == "codex" {
+        if service_module.is_some() {
             match settings.llm.mode {
                 LlmMode::Gateway => {
                     let base = std::env::var("AGENTCLUSTER_GATEWAY_URL").map_err(|_| {
-                        "Codex requires AGENTCLUSTER_GATEWAY_URL (container-reachable OpenAI base URL)"
+                        "gateway LLM mode requires AGENTCLUSTER_GATEWAY_URL (container-reachable base URL)"
                     })?;
                     let normalized = validate_gateway_url(&base)?;
                     build_inputs["llmMode"] = "gateway".into();
@@ -356,7 +358,12 @@ impl RuntimeDriver for LocalNixos {
                 }
             }
         }
-        let source = serde_json::to_vec(&(&package.files, &build_inputs, &flake, service))?;
+        let source = serde_json::to_vec(&(
+            &package.files,
+            &build_inputs,
+            &flake,
+            service_module.as_deref(),
+        ))?;
         let hash = digest(&SHA256, &source);
         let revision = hash.as_ref()[..12]
             .iter()
@@ -380,7 +387,9 @@ impl RuntimeDriver for LocalNixos {
                 serde_json::to_vec(&build_inputs)?,
             )?;
             fs::write(build_dir.join("flake.nix"), flake)?;
-            fs::write(build_dir.join("codex-service.nix"), service)?;
+            if let Some(service) = service_module {
+                fs::write(build_dir.join("engine-service.nix"), service)?;
+            }
             let built = command(
                 "nix",
                 &[
@@ -555,33 +564,30 @@ impl RuntimeDriver for LocalNixos {
         guest_command(name, "rm", &["-f", &path]).map(|_| ())
     }
 
-    fn start_codex(&self, name: &str, run: &str, shared: bool) -> Result<PathBuf, RuntimeError> {
-        run_token_path(run)?;
-        if shared {
-            let run_dir = format!("/workspace/runs/{run}");
-            guest_command(
-                name,
-                "install",
-                &[
-                    "-d",
-                    "-m",
-                    "0750",
-                    "-o",
-                    "agent",
-                    "-g",
-                    "agent",
-                    "/workspace/runs",
-                    &run_dir,
-                ],
-            )?;
-            command(
-                "systemctl",
-                &["--machine", name, "start", "codex-shared.service"],
-            )?;
-        } else {
-            let unit = format!("codex-agent@{run}.service");
-            command("systemctl", &["--machine", name, "start", &unit])?;
-        }
+    fn ensure_run_workdir(&self, name: &str, run_id: &str) -> Result<String, RuntimeError> {
+        run_token_path(run_id)?;
+        let run_dir = format!("/workspace/runs/{run_id}");
+        guest_command(
+            name,
+            "install",
+            &[
+                "-d",
+                "-m",
+                "0750",
+                "-o",
+                "agent",
+                "-g",
+                "agent",
+                "/workspace/runs",
+                &run_dir,
+            ],
+        )?;
+        Ok(run_dir)
+    }
+
+    fn start_service(&self, name: &str, unit: &str) -> Result<PathBuf, RuntimeError> {
+        validate_unit_name(unit)?;
+        command("systemctl", &["--machine", name, "start", unit])?;
         let pid: u32 = command(
             "machinectl",
             &["show", name, "--property=Leader", "--value"],
@@ -590,35 +596,27 @@ impl RuntimeDriver for LocalNixos {
         Ok(format!("/proc/{pid}/root").into())
     }
 
-    fn codex_exit(&self, name: &str, run: &str, shared: bool) -> Option<&'static str> {
-        let unit = if shared {
-            "codex-shared.service".to_owned()
-        } else {
-            format!("codex-agent@{run}.service")
-        };
+    fn service_exit(&self, name: &str, unit: &str) -> Option<&'static str> {
+        validate_unit_name(unit).ok()?;
         let status = command(
             "systemctl",
             &[
                 "--machine",
                 name,
                 "show",
-                &unit,
+                unit,
                 "--property=ActiveState,Result,ExecMainCode,ExecMainStatus",
             ],
         )
         .ok()?;
-        codex_exit_reason(&status).inspect(|_| {
-            eprintln!("Codex {name} {unit}: {}", status.replace('\n', " "));
+        service_exit_reason(&status).inspect(|_| {
+            eprintln!("guest service {name} {unit}: {}", status.replace('\n', " "));
         })
     }
 
-    fn stop_codex(&self, name: &str, run: &str, shared: bool) -> Result<(), RuntimeError> {
-        run_token_path(run)?;
-        if shared {
-            return Ok(());
-        }
-        let unit = format!("codex-agent@{run}.service");
-        let stop = command("systemctl", &["--machine", name, "stop", &unit]);
+    fn stop_service(&self, name: &str, unit: &str) -> Result<(), RuntimeError> {
+        validate_unit_name(unit)?;
+        let stop = command("systemctl", &["--machine", name, "stop", unit]);
         if let Err(error) = stop {
             // A pre-upgrade container may not have the template. Never infer
             // exit from a failed control command alone.
@@ -636,7 +634,7 @@ impl RuntimeDriver for LocalNixos {
                     "--machine",
                     name,
                     "show",
-                    &unit,
+                    unit,
                     "-p",
                     "LoadState",
                     "--value",
@@ -648,6 +646,20 @@ impl RuntimeDriver for LocalNixos {
         }
         Ok(())
     }
+}
+
+fn validate_unit_name(unit: &str) -> Result<(), RuntimeError> {
+    if unit.is_empty()
+        || unit.len() > 128
+        || unit.starts_with('-')
+        || !unit.ends_with(".service")
+        || !unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'-' | b'_' | b'.'))
+    {
+        return Err("invalid guest service unit".into());
+    }
+    Ok(())
 }
 
 fn valid_jwt_token(token: &str) -> bool {
@@ -679,7 +691,7 @@ fn validate_gateway_url(base: &str) -> Result<String, RuntimeError> {
     Ok(base.trim_end_matches('/').to_owned())
 }
 
-fn codex_exit_reason(status: &str) -> Option<&'static str> {
+fn service_exit_reason(status: &str) -> Option<&'static str> {
     if !status
         .lines()
         .any(|line| matches!(line, "ActiveState=failed" | "ActiveState=inactive"))
@@ -687,13 +699,13 @@ fn codex_exit_reason(status: &str) -> Option<&'static str> {
         return None;
     }
     Some(if status.lines().any(|line| line == "Result=oom-kill") {
-        "Codex service killed by OOM before readiness"
+        "agent service killed by OOM before readiness"
     } else if status.lines().any(|line| line == "ExecMainStatus=200") {
-        "Codex service failed to enter working directory"
+        "agent service failed to enter working directory"
     } else if status.lines().any(|line| line == "ExecMainStatus=203") {
-        "Codex service failed to execute startup program"
+        "agent service failed to execute startup program"
     } else {
-        "Codex service exited before readiness; inspect container journal"
+        "agent service exited before readiness; inspect container journal"
     })
 }
 
@@ -710,12 +722,12 @@ fn build_failure_preserves_final_error_after_verbose_warnings() {
 #[test]
 fn detects_early_service_exit_without_rejecting_startup() {
     assert_eq!(
-        codex_exit_reason("ActiveState=activating\nResult=success"),
+        service_exit_reason("ActiveState=activating\nResult=success"),
         None
     );
     assert_eq!(
-        codex_exit_reason("ActiveState=failed\nResult=oom-kill\nExecMainStatus=9"),
-        Some("Codex service killed by OOM before readiness")
+        service_exit_reason("ActiveState=failed\nResult=oom-kill\nExecMainStatus=9"),
+        Some("agent service killed by OOM before readiness")
     );
 }
 

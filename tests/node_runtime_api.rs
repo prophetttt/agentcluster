@@ -1,6 +1,7 @@
 //! In-process integration tests for the NixOS runtime node agent HTTP contract.
 //! Exercises `axum::Router` directly via `tower_service::Service` without loopback sockets.
 use agentcluster::{
+    engine::{AgentEngine, BoxFuture, EngineRegistry, TurnHandle, TurnRequest},
     instance_runtime::{Provision, Running, RuntimeDriver},
     node_api,
     resources::Limits,
@@ -28,6 +29,7 @@ type RuntimeError = Box<dyn Error + Send + Sync>;
 struct MockState {
     provisioned: Vec<String>,
     provisioned_credentials: HashMap<String, Option<ResolvedLlmCredential>>,
+    provisioned_services: HashMap<String, Option<String>>,
     prepared_runs: Vec<(String, String)>,
     destroyed: Vec<String>,
     delivered_tokens: HashMap<String, (String, String, String)>,
@@ -47,6 +49,8 @@ impl RuntimeDriver for MockDriver {
         st.provisioned.push(request.name.clone());
         st.provisioned_credentials
             .insert(request.name.clone(), request.llm_credential);
+        st.provisioned_services
+            .insert(request.name.clone(), request.service_module);
         Ok(Running {
             name: request.name,
             system_path: "/nix/store/mock-system".into(),
@@ -118,15 +122,19 @@ impl RuntimeDriver for MockDriver {
         Ok(())
     }
 
-    fn start_codex(&self, _name: &str, _run: &str, _shared: bool) -> Result<PathBuf, RuntimeError> {
-        Err("codex mock not started".into())
+    fn ensure_run_workdir(&self, _name: &str, run_id: &str) -> Result<String, RuntimeError> {
+        Ok(format!("/workspace/runs/{run_id}"))
     }
 
-    fn codex_exit(&self, _name: &str, _run: &str, _shared: bool) -> Option<&'static str> {
+    fn start_service(&self, _name: &str, _unit: &str) -> Result<PathBuf, RuntimeError> {
+        Err("guest service mock not started".into())
+    }
+
+    fn service_exit(&self, _name: &str, _unit: &str) -> Option<&'static str> {
         None
     }
 
-    fn stop_codex(&self, _name: &str, _run: &str, _shared: bool) -> Result<(), RuntimeError> {
+    fn stop_service(&self, _name: &str, _unit: &str) -> Result<(), RuntimeError> {
         Ok(())
     }
 }
@@ -1490,6 +1498,272 @@ async fn single_container_concurrent_tasks_bin_packing_and_memory_savings() {
         0,
         "busy containers with remaining active runs must not be retired"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[derive(Default)]
+struct CustomClaudeEngine {
+    cleaned: Mutex<Vec<(String, bool)>>,
+}
+
+impl AgentEngine for CustomClaudeEngine {
+    fn engine_type(&self) -> &str {
+        "claude-code"
+    }
+
+    fn supports_executable(&self, executable: &str) -> bool {
+        executable == "claude"
+    }
+
+    fn nixos_service_module(&self) -> Option<&'static str> {
+        Some("{ pkgs, bundle, settings }: { /* custom claude-code guest unit */ }")
+    }
+
+    fn execute_turn<'a>(
+        &'a self,
+        driver: &'a Arc<dyn RuntimeDriver>,
+        request: &'a TurnRequest,
+        mut abort: tokio::sync::watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let cwd = if request.shared_instance {
+                driver
+                    .ensure_run_workdir(&request.container_name, &request.run_id)
+                    .map_err(|e| e.to_string())?
+            } else {
+                "/workspace".to_owned()
+            };
+            if request.goal == "hang-until-cancelled" {
+                let _ = abort.changed().await;
+                return Err("claude turn cancelled".into());
+            }
+            let model = request.model.as_deref().unwrap_or("claude-default");
+            Ok(format!("claude[{model}@{cwd}]: {}", request.goal))
+        })
+    }
+
+    fn cleanup_turn<'a>(
+        &'a self,
+        _driver: &'a Arc<dyn RuntimeDriver>,
+        handle: &'a TurnHandle,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.cleaned
+            .lock()
+            .unwrap()
+            .push((handle.run_id.clone(), handle.shared_instance));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn pluggable_custom_agent_engine_executes_and_cancels_turns() {
+    let dir = std::env::temp_dir().join(format!("ac-node-engine-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("node.sqlite3");
+    let key_path = dir.join("node.key");
+    let signer = NodeSigner::load_or_generate("nixos-engines".into(), &key_path).unwrap();
+    let driver = MockDriver::default();
+    let custom_engine = Arc::new(CustomClaudeEngine::default());
+    let mut engines = EngineRegistry::with_defaults();
+    engines.register(custom_engine.clone());
+
+    let token = "engine-token";
+    let mut app = node_api::router_with_driver_and_engines(
+        &db_path,
+        signer,
+        Arc::new(driver.clone()),
+        engines,
+        token.into(),
+        false,
+        Some("10.247.0.128/28".into()),
+        Some(dir.clone()),
+    )
+    .unwrap();
+
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/workspaces/ws_eng",
+        Some(token),
+        Some(json!({ "tenantId": "ten_eng", "epoch": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1. Register a custom claude-code agent with maxConcurrentTasks = 4 and builtin LLM mode.
+    let claude_pkg = json!({
+        "files": {
+            "agent.nix": r#"{ pkgs, ... }: {
+  schemaVersion = 1;
+  metadata = { name = "claude-crawler"; version = "1.0.0"; };
+  engine = { type = "claude-code"; package = pkgs.claude; executable = "claude"; };
+  llm = { mode = "builtin"; };
+  instancePolicy = { mode = "per-user"; maxInstances = 2; maxConcurrentTasks = 4; };
+}"#
+        }
+    });
+    let (status, _, _) = send(
+        &mut app,
+        Method::PUT,
+        "/internal/v1/revisions/rev_claude",
+        Some(token),
+        Some(json!({ "package": claude_pkg })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Dispatch two concurrent runs for the same user onto the custom engine.
+    let mut cname = String::new();
+    for rid in ["run_cl_1", "run_cl_2"] {
+        let (status, _, body) = send(
+            &mut app,
+            Method::POST,
+            "/internal/v1/executions",
+            Some(token),
+            Some(json!({
+                "runId": rid,
+                "tenantId": "ten_eng",
+                "workspaceId": "ws_eng",
+                "workspaceEpoch": 1,
+                "revisionId": "rev_claude",
+                "ttlSeconds": 600,
+                "userId": "usr_alice"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let lease: Value = serde_json::from_slice(&body).unwrap();
+        cname = lease["containerName"].as_str().unwrap().to_owned();
+    }
+
+    // Verify custom engine's NixOS service module was injected during container provisioning.
+    assert_eq!(
+        driver.state.lock().unwrap().provisioned_services[&cname].as_deref(),
+        Some("{ pkgs, bundle, settings }: { /* custom claude-code guest unit */ }")
+    );
+
+    // Start run_cl_2 as a long-running turn and run_cl_1 as an immediate turn simultaneously.
+    let (status, _, _) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions/run_cl_2/turn",
+        Some(token),
+        Some(json!({ "goal": "hang-until-cancelled" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let (status, _, _) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions/run_cl_1/turn",
+        Some(token),
+        Some(json!({ "goal": "scrape https://a.test", "model": "claude-sonnet-4-6" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let mut succeeded = false;
+    for _ in 0..50 {
+        let (_, _, body) = send(
+            &mut app,
+            Method::GET,
+            "/internal/v1/executions/run_cl_1",
+            Some(token),
+            None,
+        )
+        .await;
+        let exec: Value = serde_json::from_slice(&body).unwrap();
+        if exec["state"] == "ended" {
+            assert_eq!(exec["outcome"], "succeeded");
+            assert_eq!(
+                exec["output"],
+                "claude[claude-sonnet-4-6@/workspace/runs/run_cl_1]: scrape https://a.test"
+            );
+            succeeded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(succeeded, "custom engine turn 1 should succeed");
+
+    // Cancel run_cl_2 while it is executing and verify cooperative cancellation completes.
+    let (status, _, _) = send(
+        &mut app,
+        Method::DELETE,
+        "/internal/v1/executions/run_cl_2",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let mut cancelled = false;
+    for _ in 0..50 {
+        let (_, _, body) = send(
+            &mut app,
+            Method::GET,
+            "/internal/v1/executions/run_cl_2",
+            Some(token),
+            None,
+        )
+        .await;
+        let exec: Value = serde_json::from_slice(&body).unwrap();
+        if exec["state"] == "ended" {
+            assert_eq!(exec["outcome"], "cancelled");
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(cancelled, "custom engine turn 2 should cancel cleanly");
+    assert_eq!(custom_engine.cleaned.lock().unwrap().len(), 2);
+
+    // 3. Unregistered engine type can still be provisioned as a plain container,
+    //    but /turn rejects it cleanly with 422 validation_failed.
+    let unknown_pkg = json!({
+        "files": {
+            "agent.nix": r#"{ pkgs, ... }: {
+  schemaVersion = 1;
+  metadata = { name = "unknown-agent"; version = "1.0.0"; };
+  engine = { type = "opencode"; package = pkgs.opencode; executable = "opencode"; };
+  llm = { mode = "builtin"; };
+}"#
+        }
+    });
+    let (status, _, _) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions",
+        Some(token),
+        Some(json!({
+            "runId": "run_unknown_eng",
+            "tenantId": "ten_eng",
+            "workspaceId": "ws_eng",
+            "workspaceEpoch": 1,
+            "revisionId": "rev_unknown",
+            "package": unknown_pkg,
+            "ttlSeconds": 600,
+            "userId": "usr_alice"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/internal/v1/executions/run_unknown_eng/turn",
+        Some(token),
+        Some(json!({ "goal": "hello" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let problem: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(problem["code"], "validation_failed");
+    assert!(problem["detail"].as_str().unwrap().contains("opencode"));
 
     let _ = fs::remove_dir_all(&dir);
 }

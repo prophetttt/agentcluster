@@ -1,5 +1,6 @@
 pub mod blueprint;
-pub mod codex;
+pub mod engine;
+pub use engine::codex;
 pub mod guest_socket;
 pub mod ids;
 pub mod instance_runtime;

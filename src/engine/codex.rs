@@ -1,15 +1,174 @@
-//! One connection, thread and turn per Run. No provider credentials on this channel.
+//! Codex App Server [`AgentEngine`] adapter over guest Unix domain WebSocket JSON-RPC.
+use super::{AgentEngine, BoxFuture, TurnHandle, TurnRequest};
+use crate::{blueprint::LlmMode, instance_runtime::RuntimeDriver};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
+    sync::watch,
     time::{Instant, sleep, timeout_at},
 };
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
 type Result<T> = std::result::Result<T, &'static str>;
+
+/// Built-in adapter for `engine.type = "codex"`.
+pub struct CodexEngine;
+
+impl CodexEngine {
+    fn unit_name(run_id: &str, shared: bool) -> String {
+        if shared {
+            "codex-shared.service".to_owned()
+        } else {
+            format!("codex-agent@{run_id}.service")
+        }
+    }
+
+    fn model_provider(mode: LlmMode) -> Option<&'static str> {
+        match mode {
+            LlmMode::Gateway => Some("cluster"),
+            LlmMode::Runtime => Some("runtime"),
+            LlmMode::Builtin => None,
+        }
+    }
+}
+
+impl AgentEngine for CodexEngine {
+    fn engine_type(&self) -> &str {
+        "codex"
+    }
+
+    fn supports_executable(&self, executable: &str) -> bool {
+        executable == "codex"
+    }
+
+    fn nixos_service_module(&self) -> Option<&'static str> {
+        Some(include_str!("../codex-service.nix"))
+    }
+
+    fn execute_turn<'a>(
+        &'a self,
+        driver: &'a Arc<dyn RuntimeDriver>,
+        request: &'a TurnRequest,
+        abort: watch::Receiver<bool>,
+    ) -> BoxFuture<'a, std::result::Result<String, String>> {
+        Box::pin(async move {
+            let shared = request.shared_instance;
+            let unit = Self::unit_name(&request.run_id, shared);
+            let cwd = if shared {
+                let d = driver.clone();
+                let cname = request.container_name.clone();
+                let rid = request.run_id.clone();
+                tokio::task::spawn_blocking(move || d.ensure_run_workdir(&cname, &rid))
+                    .await
+                    .map_err(|_| "failed to prepare run workdir".to_owned())?
+                    .map_err(|_| "failed to prepare run workdir".to_owned())?
+            } else {
+                "/workspace".to_owned()
+            };
+            let root = {
+                let d = driver.clone();
+                let cname = request.container_name.clone();
+                let u = unit.clone();
+                tokio::task::spawn_blocking(move || d.start_service(&cname, &u))
+                    .await
+                    .map_err(|_| "Codex service start failed".to_owned())?
+                    .map_err(|_| "Codex service start failed".to_owned())?
+            };
+            let bearer_token = if shared && request.llm_mode == LlmMode::Gateway {
+                let d = driver.clone();
+                let cname = request.container_name.clone();
+                let rid = request.run_id.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || d.read_run_token(&cname, &rid))
+                        .await
+                        .map_err(|_| "failed to read Run JWT".to_owned())?
+                        .map_err(|_| "failed to read Run JWT".to_owned())?,
+                )
+            } else {
+                None
+            };
+            let sock = if shared {
+                PathBuf::from("run/ac-shared/rpc.sock")
+            } else {
+                PathBuf::from(format!("run/ac-{}/rpc.sock", request.run_id))
+            };
+            let provider = Self::model_provider(request.llm_mode);
+            let mut abort_poll = abort.clone();
+            let work = execute_session(
+                Session {
+                    root: &root,
+                    path: &sock,
+                    cwd: &cwd,
+                    model: request.model.as_deref(),
+                    model_provider: provider,
+                    bearer_token: bearer_token.as_deref(),
+                    shared,
+                    goal: &request.goal,
+                },
+                abort,
+            );
+            tokio::pin!(work);
+            let mut health = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    res = &mut work => return res.map_err(str::to_owned),
+                    _ = health.tick(), if !*abort_poll.borrow() => {
+                        let d = driver.clone();
+                        let cname = request.container_name.clone();
+                        let u = unit.clone();
+                        if let Ok(Some(reason)) =
+                            tokio::task::spawn_blocking(move || d.service_exit(&cname, &u)).await
+                        {
+                            return Err(reason.to_owned());
+                        }
+                    }
+                    _ = abort_poll.changed(), if !shared => {
+                        if *abort_poll.borrow() {
+                            return Err("Codex turn interrupted".to_owned());
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn cleanup_turn<'a>(
+        &'a self,
+        driver: &'a Arc<dyn RuntimeDriver>,
+        handle: &'a TurnHandle,
+    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            if handle.shared_instance {
+                return Ok(());
+            }
+            let unit = Self::unit_name(&handle.run_id, false);
+            let d = driver.clone();
+            let cname = handle.container_name.clone();
+            tokio::task::spawn_blocking(move || d.stop_service(&cname, &unit))
+                .await
+                .map_err(|_| "Codex service stop task panicked".to_owned())?
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+pub struct Session<'a> {
+    pub root: &'a Path,
+    pub path: &'a Path,
+    pub cwd: &'a str,
+    pub model: Option<&'a str>,
+    pub model_provider: Option<&'a str>,
+    pub bearer_token: Option<&'a str>,
+    pub shared: bool,
+    pub goal: &'a str,
+}
 
 async fn connect(
     root: &Path,
@@ -138,17 +297,6 @@ fn turn_failure(turn: &Value) -> &'static str {
     }
 }
 
-pub struct Session<'a> {
-    pub root: &'a Path,
-    pub path: &'a Path,
-    pub cwd: &'a str,
-    pub model: Option<&'a str>,
-    pub model_provider: Option<&'a str>,
-    pub bearer_token: Option<&'a str>,
-    pub shared: bool,
-    pub goal: &'a str,
-}
-
 fn thread_start_params(
     cwd: &str,
     model: Option<&str>,
@@ -217,7 +365,7 @@ pub async fn execute(
     model_provider: Option<&str>,
     goal: &str,
 ) -> Result<String> {
-    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let (_tx, rx) = watch::channel(false);
     execute_session(
         Session {
             root,
@@ -234,10 +382,7 @@ pub async fn execute(
     .await
 }
 
-pub async fn execute_session(
-    session: Session<'_>,
-    abort: tokio::sync::watch::Receiver<bool>,
-) -> Result<String> {
+pub async fn execute_session(session: Session<'_>, abort: watch::Receiver<bool>) -> Result<String> {
     if *abort.borrow() {
         return Err("Codex turn interrupted");
     }
@@ -250,7 +395,7 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut ws: WebSocketStream<S>,
     session: Session<'_>,
     deadline: Instant,
-    mut abort: tokio::sync::watch::Receiver<bool>,
+    mut abort: watch::Receiver<bool>,
 ) -> Result<String> {
     timeout_at(deadline, async {
         request(
@@ -362,6 +507,8 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use axum::{Router, http::HeaderMap, routing::post};
     use tokio::time::timeout;
 
     #[test]
@@ -422,7 +569,6 @@ mod tests {
     async fn shared_session_unsubscribes_on_completion_and_interrupts_on_abort() {
         use tokio_tungstenite::accept_async;
 
-        // 1. Normal completion on shared daemon unsubscribes thread cleanly.
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let mut ws = accept_async(server_io).await.unwrap();
@@ -463,7 +609,6 @@ mod tests {
                         ))
                         .await
                         .unwrap();
-                        // Emit noise for another threadId (must be ignored) then our result.
                         ws.send(Message::Text(
                             json!({"method":"item/completed","params":{"threadId":"thr_other","turnId":"trn_9","item":{"type":"agentMessage","text":"wrong"}}})
                                 .to_string()
@@ -504,7 +649,7 @@ mod tests {
         });
 
         let (ws_client, _) = client_async("ws://localhost/", client_io).await.unwrap();
-        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let (_tx, rx) = watch::channel(false);
         let out = run_session(
             ws_client,
             Session {
@@ -534,9 +679,8 @@ mod tests {
             ]
         );
 
-        // 2. Aborting an in-flight turn sends turn/interrupt + thread/unsubscribe without killing daemon.
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        let (abort_tx, abort_rx) = watch::channel(false);
         let server = tokio::spawn(async move {
             let mut ws = accept_async(server_io).await.unwrap();
             let mut methods = Vec::new();
@@ -637,23 +781,27 @@ mod tests {
         );
     }
 
-    use super::*;
-    use axum::{Router, http::HeaderMap, routing::post};
     #[tokio::test]
     #[ignore = "requires a local codex executable and loopback"]
     async fn real_app_server_with_mock_responses() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            let app=Router::new().route("/v1/responses",post(|h:HeaderMap|async move {
-                assert_eq!(h["authorization"],"Bearer local-test");
-                let data=[
-                    json!({"type":"response.created","response":{"id":"resp_1"}}),
-                    json!({"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"agentcluster-ok"}]}}),
-                    json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}})
-                ].iter().map(|v|format!("event: {}\ndata: {v}\n\n",v["type"].as_str().unwrap())).collect::<String>();
-                ([("content-type","text/event-stream")],data)
-            }));
+            let app = Router::new().route(
+                "/v1/responses",
+                post(|h: HeaderMap| async move {
+                    assert_eq!(h["authorization"], "Bearer local-test");
+                    let data = [
+                        json!({"type":"response.created","response":{"id":"resp_1"}}),
+                        json!({"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"agentcluster-ok"}]}}),
+                        json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}),
+                    ]
+                    .iter()
+                    .map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap()))
+                    .collect::<String>();
+                    ([("content-type", "text/event-stream")], data)
+                }),
+            );
             axum::serve(listener, app).await.unwrap()
         });
         let home = std::env::temp_dir().join(format!("ac-test-{}", std::process::id()));

@@ -4,6 +4,7 @@ mod turns;
 
 use crate::{
     blueprint::{LlmMode, Package, Preview},
+    engine::{EngineRegistry, TurnHandle},
     ids,
     instance_runtime::{self, Provision, RuntimeDriver},
     migrations, network,
@@ -35,6 +36,7 @@ use std::{
 
 struct NodeApp {
     driver: Arc<dyn RuntimeDriver>,
+    engines: EngineRegistry,
     signer: Arc<NodeSigner>,
     db: Mutex<Connection>,
     cleanup: Arc<tokio::sync::Notify>,
@@ -170,6 +172,29 @@ pub fn router_with_driver(
     ip_pool: Option<String>,
     instance_root: Option<PathBuf>,
 ) -> Result<Router, Box<dyn Error>> {
+    router_with_driver_and_engines(
+        db_path,
+        signer,
+        driver,
+        EngineRegistry::with_defaults(),
+        token,
+        no_auth,
+        ip_pool,
+        instance_root,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_driver_and_engines(
+    db_path: &Path,
+    signer: NodeSigner,
+    driver: Arc<dyn RuntimeDriver>,
+    engines: EngineRegistry,
+    token: String,
+    no_auth: bool,
+    ip_pool: Option<String>,
+    instance_root: Option<PathBuf>,
+) -> Result<Router, Box<dyn Error>> {
     if !no_auth && token.is_empty() {
         return Err("AGENTCLUSTER_NODE_TOKEN must not be empty (or pass --no-auth)".into());
     }
@@ -182,6 +207,7 @@ pub fn router_with_driver(
     }
     let state = Arc::new(NodeApp {
         driver,
+        engines,
         signer: Arc::new(signer),
         db: Mutex::new(db),
         cleanup: Default::default(),
@@ -787,12 +813,18 @@ async fn create_execution(
 
     if let Some(limits) = prepared.initial_limits {
         let driver = state.driver.clone();
+        let service_module = state
+            .engines
+            .get(&prepared.engine_type)
+            .and_then(|e| e.nixos_service_module())
+            .map(str::to_owned);
         let req = Provision {
             id: prepared.instance_id.clone(),
             name: prepared.container_name.clone(),
             package: prepared.package,
             settings: prepared.settings.clone(),
             llm_credential: prepared.llm_credential.clone(),
+            service_module,
             limits,
             network: prepared.network.clone(),
             workspace_key: prepared.storage_key.clone(),
@@ -965,14 +997,19 @@ async fn cancel_execution(
         scheduler::cancel_execution(&mut db, &run_id).map_err(Problem::from_failure)?
     };
     state.cleanup.notify_one();
-    if let Some((container_name, shared_codex)) = stopping {
-        if !shared_codex {
-            let driver = state.driver.clone();
-            let rid = run_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                driver.stop_codex(&container_name, &rid, false)
-            })
-            .await;
+    if let Some(cancelled) = stopping {
+        if !cancelled.shared_instance
+            && let Ok(engine) = state
+                .engines
+                .resolve(&cancelled.engine_type, &cancelled.engine_executable)
+        {
+            let handle = TurnHandle {
+                run_id,
+                container_name: cancelled.container_name,
+                executable: cancelled.engine_executable,
+                shared_instance: false,
+            };
+            let _ = engine.cleanup_turn(&state.driver, &handle).await;
         }
         return Ok(StatusCode::ACCEPTED);
     }

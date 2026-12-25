@@ -421,7 +421,7 @@ fn submit_turn() {}
     info(
         title = "Agentcluster NixOS Node Agent API",
         version = "0.2.0",
-        description = "Internal HTTP contract executed on each NixOS runtime host for workspace binding, container pooling, Ed25519 Run JWT issuance, and Codex turn execution."
+        description = "Internal HTTP contract executed on each NixOS runtime host for workspace binding, container pooling, Ed25519 Run JWT issuance, and pluggable agent turn execution."
     ),
     modifiers(&SecurityAddon),
     paths(
