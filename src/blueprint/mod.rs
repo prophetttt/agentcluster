@@ -130,12 +130,30 @@ pub struct Database {
     pub access: String,
     env: String,
 }
+fn default_listener_restart_sec() -> u32 {
+    10
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListenerSpec {
+    pub package: String,
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub events: Vec<String>,
+    #[serde(default = "default_listener_restart_sec")]
+    pub restart_sec: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Build {
     schema_version: u32,
     pub metadata: Metadata,
     pub engine: Engine,
+    #[serde(default)]
+    pub listeners: BTreeMap<String, ListenerSpec>,
     #[serde(default)]
     skills: Vec<Skill>,
     #[serde(default)]
@@ -495,6 +513,35 @@ impl Package {
             }
             if hook.starts_with("./") {
                 check(hook)?
+            }
+        }
+        for (key, listener) in &build.listeners {
+            if !valid_id(key) || key.starts_with('.') {
+                return Err(format!("Listener 键名无效：{key}"));
+            }
+            if !valid_id(&listener.package)
+                || listener.package.starts_with('.')
+                || !valid_id(&listener.executable)
+                || listener.executable.starts_with('.')
+            {
+                return Err(format!("Listener {key} 包名或可执行文件名无效"));
+            }
+            if listener.args.iter().any(|a| a.contains('\0')) {
+                return Err(format!("Listener {key} 参数包含无效字符"));
+            }
+            if !(1..=3600).contains(&listener.restart_sec) {
+                return Err(format!("Listener {key} restartSec 必须在 1..=3600 秒之间"));
+            }
+            let mut seen_events = HashSet::new();
+            if listener.events.is_empty()
+                || listener
+                    .events
+                    .iter()
+                    .any(|ev| !valid_id(ev) || ev.starts_with('.') || !seen_events.insert(ev))
+            {
+                return Err(format!(
+                    "Listener {key} events 必须为非空且不重复的事件类型列表"
+                ));
             }
         }
         Ok(Preview { build, settings })

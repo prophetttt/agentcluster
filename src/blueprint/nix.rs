@@ -22,6 +22,49 @@ pub fn parse(source: &str) -> Result<Value> {
     read(module.body().ok_or("缺少 Agent 定义")?, "", 0)
 }
 
+fn is_package_field(field: &str) -> bool {
+    matches!(field, "engine.package" | "software")
+        || field
+            .strip_prefix("listeners.")
+            .and_then(|s| s.strip_suffix(".package"))
+            .is_some_and(|k| !k.is_empty() && !k.contains('.'))
+}
+
+fn insert_nested(
+    map: &mut Map<String, Value>,
+    segments: &[String],
+    val: Value,
+    full_path: &str,
+) -> Result<()> {
+    let [first, rest @ ..] = segments else {
+        return Err("缺少字段名".into());
+    };
+    if rest.is_empty() {
+        match (map.get_mut(first), val) {
+            (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                for (k, v) in incoming {
+                    let child = format!("{full_path}.{k}");
+                    insert_nested(existing, &[k], v, &child)?;
+                }
+                Ok(())
+            }
+            (Some(_), _) => Err(format!("字段重复：{full_path}")),
+            (None, v) => {
+                map.insert(first.clone(), v);
+                Ok(())
+            }
+        }
+    } else {
+        let entry = map
+            .entry(first.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(sub) = entry else {
+            return Err(format!("字段重复：{full_path}"));
+        };
+        insert_nested(sub, rest, val, full_path)
+    }
+}
+
 fn read(expr: Expr, field: &str, depth: usize) -> Result<Value> {
     if depth > 24 {
         return Err("声明嵌套过深".into());
@@ -32,23 +75,28 @@ fn read(expr: Expr, field: &str, depth: usize) -> Result<Value> {
             let mut map = Map::new();
             for item in set.attrpath_values() {
                 let path = item.attrpath().ok_or("缺少字段名")?;
-                let mut attrs = path.attrs();
-                let Some(ast::Attr::Ident(name)) = attrs.next() else {
-                    return Err("请使用固定字段名".into());
-                };
-                if attrs.next().is_some() {
+                let mut segments = Vec::new();
+                for attr in path.attrs() {
+                    let ast::Attr::Ident(name) = attr else {
+                        return Err("请使用固定字段名".into());
+                    };
+                    segments.push(name.to_string());
+                }
+                if segments.is_empty() || segments.len() > 4 {
                     return Err(format!("请把 {path} 写成嵌套属性集"));
                 }
-                let key = name.to_string();
+                let joined = segments.join(".");
                 let child = if field.is_empty() {
-                    key.clone()
+                    joined
                 } else {
-                    format!("{field}.{key}")
+                    format!("{field}.{joined}")
                 };
-                let val = read(item.value().ok_or("缺少字段值")?, &child, depth + 1)?;
-                if map.insert(key, val).is_some() {
-                    return Err(format!("字段重复：{child}"));
-                }
+                let val = read(
+                    item.value().ok_or("缺少字段值")?,
+                    &child,
+                    depth + segments.len(),
+                )?;
+                insert_nested(&mut map, &segments, val, &child)?;
             }
             Ok(Value::Object(map))
         }
@@ -58,10 +106,8 @@ fn read(expr: Expr, field: &str, depth: usize) -> Result<Value> {
             .collect::<Result<_>>()
             .map(Value::Array),
         Expr::Str(_)
-            if matches!(
-                field,
-                "engine.package" | "software" | "engine.instructions" | "skills.source"
-            ) =>
+            if is_package_field(field)
+                || matches!(field, "engine.instructions" | "skills.source") =>
         {
             Err(format!(
                 "{field} 需要 pkgs 软件包或包内相对路径，不能使用字符串"
@@ -94,7 +140,7 @@ fn read(expr: Expr, field: &str, depth: usize) -> Result<Value> {
             Ok(Value::String(path))
         }
         Expr::Select(sel)
-            if matches!(field, "engine.package" | "software")
+            if is_package_field(field)
                 && sel.default_expr().is_none()
                 && sel.expr().is_some_and(|e| e.to_string() == "pkgs") =>
         {

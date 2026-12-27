@@ -7,7 +7,15 @@ use crate::{
     engine::{EngineRegistry, TurnHandle},
     ids,
     instance_runtime::{self, Provision, RuntimeDriver},
+    listeners::{
+        self, DeleteListenerQuery, ListenerLeaseView, ListenerListQuery, ListenerListView,
+        ListenerRegistry, ListenerStatusView, PutListenerInput, RenewLeaseOutcome,
+        RenewListenerLeaseInput, StopListenerOutcome, UpsertListenerOutcome,
+    },
     migrations, network,
+    outbox::{
+        self, DefaultOutboxTransport, OutboxEventView, OutboxListView, OutboxQueue, OutboxTransport,
+    },
     problem::Problem,
     resources::{self, Limits, Quota, TenantResourcesView},
     run_token::{GATEWAY_AUDIENCE, NodeSigner, RunClaims},
@@ -23,27 +31,57 @@ use axum::{
     Json, Router,
     extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode, header},
-    routing::{get, post, put},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     error::Error,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 struct NodeApp {
     driver: Arc<dyn RuntimeDriver>,
     engines: EngineRegistry,
+    listeners: Arc<ListenerRegistry>,
     signer: Arc<NodeSigner>,
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
     cleanup: Arc<tokio::sync::Notify>,
+    outbox_notify: Arc<tokio::sync::Notify>,
+    outbox_transport: Arc<dyn OutboxTransport>,
+    scheduler_url: Option<String>,
+    trigger_url: Option<String>,
     token: String,
     no_auth: bool,
     instance_root: Option<PathBuf>,
     ip_pool: Option<String>,
+}
+
+pub struct NodeRuntimeOptions {
+    pub ip_pool: Option<String>,
+    pub instance_root: Option<PathBuf>,
+    pub scheduler_url: Option<String>,
+    pub trigger_url: Option<String>,
+    pub outbox_transport: Arc<dyn OutboxTransport>,
+    pub listeners: Arc<ListenerRegistry>,
+}
+
+impl Default for NodeRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            ip_pool: None,
+            instance_root: None,
+            scheduler_url: None,
+            trigger_url: None,
+            outbox_transport: Arc::new(DefaultOutboxTransport::default()),
+            listeners: Arc::new(ListenerRegistry::default()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -131,6 +169,14 @@ pub struct ExecutionListQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxListQuery {
+    pub queue: Option<OutboxQueue>,
+    pub state: Option<String>,
+    pub limit: Option<usize>,
+}
+
 pub fn router_with_options(
     db_path: &Path,
     token: String,
@@ -145,21 +191,28 @@ pub fn router_with_options(
             PathBuf::from(p)
         });
     let signer = NodeSigner::load_or_generate(node_id, &key_path)?;
-    let ip_pool = std::env::var("AGENTCLUSTER_IP_POOL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let instance_root = std::env::var("AGENTCLUSTER_INSTANCE_ROOT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    router_with_driver(
+    let non_empty = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let opts = NodeRuntimeOptions {
+        ip_pool: non_empty("AGENTCLUSTER_IP_POOL"),
+        instance_root: non_empty("AGENTCLUSTER_INSTANCE_ROOT").map(PathBuf::from),
+        scheduler_url: non_empty("AGENTCLUSTER_SCHEDULER_URL"),
+        trigger_url: non_empty("AGENTCLUSTER_TRIGGER_URL"),
+        outbox_transport: Arc::new(DefaultOutboxTransport::from_env()),
+        ..Default::default()
+    };
+    router_with_runtime_options(
         db_path,
         signer,
         Arc::new(instance_runtime::LocalNixos),
+        EngineRegistry::with_defaults(),
         token,
         no_auth,
-        ip_pool,
-        instance_root,
+        opts,
     )
 }
 
@@ -195,6 +248,30 @@ pub fn router_with_driver_and_engines(
     ip_pool: Option<String>,
     instance_root: Option<PathBuf>,
 ) -> Result<Router, Box<dyn Error>> {
+    router_with_runtime_options(
+        db_path,
+        signer,
+        driver,
+        engines,
+        token,
+        no_auth,
+        NodeRuntimeOptions {
+            ip_pool,
+            instance_root,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn router_with_runtime_options(
+    db_path: &Path,
+    signer: NodeSigner,
+    driver: Arc<dyn RuntimeDriver>,
+    engines: EngineRegistry,
+    token: String,
+    no_auth: bool,
+    opts: NodeRuntimeOptions,
+) -> Result<Router, Box<dyn Error>> {
     if !no_auth && token.is_empty() {
         return Err("AGENTCLUSTER_NODE_TOKEN must not be empty (or pass --no-auth)".into());
     }
@@ -208,21 +285,30 @@ pub fn router_with_driver_and_engines(
     let state = Arc::new(NodeApp {
         driver,
         engines,
+        listeners: opts.listeners,
         signer: Arc::new(signer),
-        db: Mutex::new(db),
+        db: Arc::new(Mutex::new(db)),
         cleanup: Default::default(),
+        outbox_notify: Default::default(),
+        outbox_transport: opts.outbox_transport,
+        scheduler_url: opts.scheduler_url,
+        trigger_url: opts.trigger_url,
         token,
         no_auth,
-        instance_root,
-        ip_pool,
+        instance_root: opts.instance_root,
+        ip_pool: opts.ip_pool,
     });
 
     let stale = {
         let db = state.db.lock().map_err(|_| "node database lock poisoned")?;
-        turns::recover(&db)?;
-        scheduler::recover_on_startup(&db)?
+        scheduler::set_node_id(&db, state.signer.node_id())?;
+        turns::recover(&db, state.instance_root.as_deref())?;
+        let mut stale = scheduler::recover_on_startup(&db)?;
+        stale.extend(listeners::recover_on_startup(&db)?);
+        stale
     };
     spawn_maintenance(state.clone(), stale);
+    spawn_outbox_worker(state.clone());
 
     Ok(Router::new()
         .route("/healthz", get(healthz))
@@ -281,7 +367,59 @@ pub fn router_with_driver_and_engines(
             get(get_execution).delete(cancel_execution),
         )
         .route("/internal/v1/executions/{run_id}/turn", post(turns::submit))
+        .route("/internal/v1/listeners", get(list_listeners))
+        .route(
+            "/internal/v1/listeners/{listener_id}",
+            get(get_listener).put(put_listener).delete(delete_listener),
+        )
+        .route(
+            "/internal/v1/listeners/{listener_id}/lease",
+            put(renew_listener_lease),
+        )
+        .route("/internal/v1/outbox", get(list_outbox))
+        .route(
+            "/internal/v1/outbox/{event_id}/replay",
+            post(replay_outbox_event),
+        )
+        .route(
+            "/internal/v1/outbox/{event_id}",
+            delete(dispose_outbox_event),
+        )
         .with_state(state))
+}
+
+fn spawn_outbox_worker(state: Arc<NodeApp>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    if state.scheduler_url.is_none() && state.trigger_url.is_none() {
+        return;
+    }
+    let notify = state.outbox_notify.clone();
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        // Kick once immediately on startup to recover persisted outbox records.
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let Some(app) = weak.upgrade() else { break };
+            if let Some(ref url) = app.scheduler_url {
+                outbox::flush_run_events(&app.db, &app.outbox_transport, url).await;
+            }
+            if let Some(ref url) = app.trigger_url {
+                let (_, halted) =
+                    outbox::flush_listener_events(&app.db, &app.outbox_transport, url).await;
+                for (lid, generation) in halted {
+                    let _ = app.listeners.signal_stale_generation(&lid, generation);
+                }
+            }
+            drop(app);
+            tokio::select! {
+                _ = timer.tick() => {}
+                _ = notify.notified() => {}
+            }
+        }
+    });
 }
 
 fn spawn_maintenance(state: Arc<NodeApp>, stale_containers: Vec<String>) {
@@ -294,6 +432,8 @@ fn spawn_maintenance(state: Arc<NodeApp>, stale_containers: Vec<String>) {
         if let Some(app) = weak.upgrade() {
             for name in stale_containers {
                 let driver = app.driver.clone();
+                let ipc = listeners::listener_ipc_dir(app.instance_root.as_deref(), &name);
+                let _ = fs::remove_dir_all(ipc);
                 let _ = tokio::task::spawn_blocking(move || driver.destroy(&name)).await;
             }
         }
@@ -330,6 +470,7 @@ fn spawn_maintenance(state: Arc<NodeApp>, stale_containers: Vec<String>) {
                     scheduler::retired_containers(&db).ok()
                 })
                 .unwrap_or_default();
+            app.outbox_notify.notify_one();
             for (instance_id, name) in retired {
                 let driver = app.driver.clone();
                 let res = tokio::task::spawn_blocking(move || driver.destroy(&name)).await;
@@ -461,6 +602,14 @@ async fn delete_workspace(
     authorize(&headers, &state)?;
     let storage_key = {
         let mut db = lock_db(&state)?;
+        if state.scheduler_url.is_some()
+            && outbox::has_unconfirmed_run_events(&db, &workspace_id)
+                .map_err(|_| Problem::internal())?
+        {
+            return Err(Problem::conflict(
+                "仍有未确认的 Run 终态事件，请先完成投递或显式处置",
+            ));
+        }
         scheduler::delete_workspace(&mut db, &workspace_id).map_err(Problem::from_failure)?
     };
     if let Some(root) = state.instance_root.clone() {
@@ -825,6 +974,7 @@ async fn create_execution(
             settings: prepared.settings.clone(),
             llm_credential: prepared.llm_credential.clone(),
             service_module,
+            listener: None,
             limits,
             network: prepared.network.clone(),
             workspace_key: prepared.storage_key.clone(),
@@ -846,6 +996,7 @@ async fn create_execution(
                 let _ =
                     scheduler::mark_instance_failed(&db, &prepared.instance_id, &err.to_string());
                 let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                state.outbox_notify.notify_one();
                 return Err(Problem::unavailable(format!("容器构建或启动失败：{err}")));
             }
             Err(_) => {
@@ -856,6 +1007,7 @@ async fn create_execution(
                     "runtime task panicked",
                 );
                 let _ = scheduler::abort_execution_reservation(&db, &prepared.run_id, "failed");
+                state.outbox_notify.notify_one();
                 return Err(Problem::unavailable("容器构建任务异常中止"));
             }
         }
@@ -996,6 +1148,7 @@ async fn cancel_execution(
         let mut db = lock_db(&state)?;
         scheduler::cancel_execution(&mut db, &run_id).map_err(Problem::from_failure)?
     };
+    state.outbox_notify.notify_one();
     state.cleanup.notify_one();
     if let Some(cancelled) = stopping {
         if !cancelled.shared_instance
@@ -1013,6 +1166,236 @@ async fn cancel_execution(
         }
         return Ok(StatusCode::ACCEPTED);
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_listeners(
+    State(state): State<Arc<NodeApp>>,
+    Query(query): Query<ListenerListQuery>,
+    headers: HeaderMap,
+) -> Result<Json<ListenerListView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let listeners = listeners::list_listeners(
+        &db,
+        state.signer.node_id(),
+        query.tenant_id.as_deref().filter(|s| !s.trim().is_empty()),
+    )
+    .map_err(Problem::from_failure)?;
+    Ok(Json(ListenerListView { listeners }))
+}
+
+async fn get_listener(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(listener_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<ListenerStatusView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    listeners::get_listener(&db, state.signer.node_id(), &listener_id)
+        .map(Json)
+        .map_err(Problem::from_failure)
+}
+
+async fn put_listener(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(listener_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(input): Json<PutListenerInput>,
+) -> Result<Response, Problem> {
+    authorize(&headers, &state)?;
+    let outcome = {
+        let mut db = lock_db(&state)?;
+        let _ = scheduler::reap(&db);
+        listeners::prepare_upsert_listener(
+            &mut db,
+            state.signer.node_id(),
+            &listener_id,
+            &input,
+            state.ip_pool.as_deref(),
+        )
+        .map_err(Problem::from_failure)?
+    };
+    state.outbox_notify.notify_one();
+
+    let view = match outcome {
+        UpsertListenerOutcome::Existing {
+            view,
+            remaining_lease,
+        } => {
+            state
+                .listeners
+                .extend_lease(&listener_id, view.generation, remaining_lease);
+            view
+        }
+        UpsertListenerOutcome::Spawn { view, plan } => {
+            state
+                .listeners
+                .spawn_supervisor(
+                    *plan,
+                    state.db.clone(),
+                    state.driver.clone(),
+                    state.instance_root.clone(),
+                    state.outbox_notify.clone(),
+                )
+                .await;
+            view
+        }
+    };
+
+    let location = format!("/internal/v1/listeners/{listener_id}");
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, location)],
+        Json(view),
+    )
+        .into_response())
+}
+
+async fn renew_listener_lease(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(listener_id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(input): Json<RenewListenerLeaseInput>,
+) -> Result<Json<ListenerLeaseView>, Problem> {
+    authorize(&headers, &state)?;
+    let RenewLeaseOutcome::Extended {
+        view,
+        remaining_lease,
+        respawn,
+    } = {
+        let mut db = lock_db(&state)?;
+        listeners::renew_listener_lease(
+            &mut db,
+            state.signer.node_id(),
+            &listener_id,
+            &input,
+            state.ip_pool.as_deref(),
+        )
+        .map_err(Problem::from_failure)?
+    };
+    if let Some(plan) = respawn {
+        state
+            .listeners
+            .spawn_supervisor(
+                *plan,
+                state.db.clone(),
+                state.driver.clone(),
+                state.instance_root.clone(),
+                state.outbox_notify.clone(),
+            )
+            .await;
+    } else {
+        state
+            .listeners
+            .extend_lease(&listener_id, view.generation, remaining_lease);
+    }
+    Ok(Json(view))
+}
+
+async fn delete_listener(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(listener_id): RoutePath<String>,
+    Query(query): Query<DeleteListenerQuery>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    authorize(&headers, &state)?;
+    let outcome = {
+        let mut db = lock_db(&state)?;
+        listeners::request_stop_listener(
+            &mut db,
+            state.signer.node_id(),
+            &listener_id,
+            query.generation,
+        )
+        .map_err(Problem::from_failure)?
+    };
+
+    match outcome {
+        StopListenerOutcome::AlreadyStopped => Ok(StatusCode::NO_CONTENT.into_response()),
+        StopListenerOutcome::Stopping {
+            view,
+            generation,
+            orphan_container,
+        } => {
+            if state
+                .listeners
+                .signal_stop(&listener_id, generation)
+                .is_none()
+            {
+                // No live supervisor task (e.g., pending/unspawned); tear down directly.
+                if let Some((inst_id, cname)) = orphan_container {
+                    let driver = state.driver.clone();
+                    let ipc = listeners::listener_ipc_dir(state.instance_root.as_deref(), &cname);
+                    let _ = fs::remove_dir_all(ipc);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = driver.stop_service(&cname, listeners::LISTENER_UNIT);
+                        let _ = driver.destroy(&cname);
+                    })
+                    .await;
+                    if let Ok(db) = state.db.lock() {
+                        let _ = scheduler::mark_instance_stopped(&db, &inst_id);
+                    }
+                }
+                if let Ok(db) = state.db.lock() {
+                    let _ = db.execute(
+                        "UPDATE listeners
+                         SET state = 'stopped', instance_id = NULL, updated_at = unixepoch()
+                         WHERE listener_id = ?1 AND generation = ?2",
+                        rusqlite::params![listener_id, generation],
+                    );
+                }
+            }
+            let location = format!("/internal/v1/listeners/{listener_id}");
+            Ok((
+                StatusCode::ACCEPTED,
+                [(header::LOCATION, location)],
+                Json(*view),
+            )
+                .into_response())
+        }
+    }
+}
+
+async fn list_outbox(
+    State(state): State<Arc<NodeApp>>,
+    Query(query): Query<OutboxListQuery>,
+    headers: HeaderMap,
+) -> Result<Json<OutboxListView>, Problem> {
+    authorize(&headers, &state)?;
+    let db = lock_db(&state)?;
+    let events = outbox::list_events(
+        &db,
+        query.queue,
+        query.state.as_deref().filter(|s| !s.trim().is_empty()),
+        query.limit.unwrap_or(50),
+    )
+    .map_err(Problem::from_failure)?;
+    Ok(Json(OutboxListView { events }))
+}
+
+async fn replay_outbox_event(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(event_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<Json<OutboxEventView>, Problem> {
+    authorize(&headers, &state)?;
+    let view = {
+        let mut db = lock_db(&state)?;
+        outbox::replay_event(&mut db, &event_id).map_err(Problem::from_failure)?
+    };
+    state.outbox_notify.notify_one();
+    Ok(Json(view))
+}
+
+async fn dispose_outbox_event(
+    State(state): State<Arc<NodeApp>>,
+    RoutePath(event_id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Problem> {
+    authorize(&headers, &state)?;
+    let mut db = lock_db(&state)?;
+    outbox::dispose_event(&mut db, &event_id).map_err(Problem::from_failure)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -27,6 +27,8 @@ let
     skills
     software
     ;
+  listenerNames = builtins.attrNames spec.listeners;
+  listenerDefs = builtins.attrValues spec.listeners;
   portNames = map (p: p.name) (builtins.filter (p: p.name != null) spec.network.ports);
   listeners = map (p: "${p.protocol}/${toString p.container}") spec.network.ports;
   skillNames = map (s: s.name) skills;
@@ -50,6 +52,14 @@ let
           package = lib.getName engine.package;
           version = lib.getVersion engine.package;
         };
+        listeners = lib.mapAttrs (
+          _: l:
+          l
+          // {
+            package = lib.getName l.package;
+            version = lib.getVersion l.package;
+          }
+        ) spec.listeners;
         software = map lib.getName software;
         softwareVersions = builtins.listToAttrs (
           map (pkg: {
@@ -84,6 +94,12 @@ assert lib.assertMsg (
   lib.unique skillNames == skillNames
   && lib.all (s: builtins.pathExists (s.source + "/SKILL.md")) skills
 ) "Each skill needs a unique name and SKILL.md";
+assert lib.assertMsg (
+  lib.all (k: builtins.match "[a-zA-Z0-9_-][a-zA-Z0-9._-]*" k != null) listenerNames
+  && lib.all (
+    l: l.events != [ ] && lib.unique l.events == l.events && l.restartSec >= 1 && l.restartSec <= 3600
+  ) listenerDefs
+) "Each listener needs a valid key, unique non-empty events, and restartSec in 1..3600";
 pkgs.symlinkJoin {
   name = "${metadata.name}-${metadata.version}";
   paths = [
@@ -91,6 +107,7 @@ pkgs.symlinkJoin {
     files
     engine.package
   ]
+  ++ map (l: l.package) listenerDefs
   ++ software;
   passthru = {
     inherit manifest;

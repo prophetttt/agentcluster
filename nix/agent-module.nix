@@ -28,6 +28,13 @@ in
       args = option (types.listOf types.str) [ ];
       instructions = option (types.nullOr types.path) null;
     };
+    listeners = option (types.attrsOf (record {
+      package = required types.package;
+      executable = required id;
+      args = option (types.listOf types.str) [ ];
+      events = required (types.nonEmptyListOf id);
+      restartSec = option types.ints.positive 10;
+    })) { };
     skills = option (types.listOf (record {
       name = required id;
       source = required types.path;

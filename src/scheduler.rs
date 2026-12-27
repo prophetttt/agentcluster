@@ -169,6 +169,7 @@ pub struct UserNetwork {
 #[serde(rename_all = "camelCase")]
 pub struct NodeStats {
     pub active_executions: u32,
+    pub active_listeners: u32,
     pub running_instances: u32,
     pub preparing_instances: u32,
 }
@@ -418,9 +419,22 @@ pub fn set_draining(db: &Connection, draining: bool) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub fn set_node_id(db: &Connection, node_id: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE node_meta SET node_id = ?1, updated_at = unixepoch() WHERE id = 1",
+        [node_id],
+    )?;
+    Ok(())
+}
+
 pub fn node_stats(db: &Connection) -> rusqlite::Result<NodeStats> {
     let active_executions: u32 = db.query_row(
         "SELECT COUNT(*) FROM executions WHERE ended_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let active_listeners: u32 = db.query_row(
+        "SELECT COUNT(*) FROM listeners WHERE state NOT IN ('stopped', 'expired', 'failed')",
         [],
         |r| r.get(0),
     )?;
@@ -436,6 +450,7 @@ pub fn node_stats(db: &Connection) -> rusqlite::Result<NodeStats> {
     )?;
     Ok(NodeStats {
         active_executions,
+        active_listeners,
         running_instances,
         preparing_instances,
     })
@@ -510,7 +525,8 @@ pub fn upsert_workspace(
         }
         if input.epoch > existing_epoch {
             let busy: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM executions WHERE workspace_id = ?1 AND ended_at IS NULL)",
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE workspace_id = ?1 AND ended_at IS NULL)
+                     OR EXISTS(SELECT 1 FROM listeners WHERE workspace_id = ?1 AND state NOT IN ('stopped', 'expired', 'failed'))",
                 [workspace_id],
                 |r| r.get(0),
             )?;
@@ -577,7 +593,8 @@ pub fn delete_workspace(db: &mut Connection, workspace_id: &str) -> Result<Strin
         return Ok(storage_key);
     }
     let busy: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM instances WHERE workspace_id = ?1 AND state IN ('preparing', 'running'))",
+        "SELECT EXISTS(SELECT 1 FROM instances WHERE workspace_id = ?1 AND state IN ('preparing', 'running'))
+             OR EXISTS(SELECT 1 FROM listeners WHERE workspace_id = ?1 AND state NOT IN ('stopped', 'expired', 'failed'))",
         [workspace_id],
         |r| r.get(0),
     )?;
@@ -857,6 +874,19 @@ pub fn delete_revision(
         return Err((
             Failure::Conflict,
             Some("仍有个人 Blueprint 引用该角色包，无法删除".into()),
+        ));
+    }
+    let lst_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM listeners WHERE revision_id = ?1",
+            [revision_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| (Failure::from(e), None))?;
+    if lst_count > 0 {
+        return Err((
+            Failure::Conflict,
+            Some("仍有常驻 Listener 记录引用该角色包，无法删除".into()),
         ));
     }
     tx.execute(
@@ -1667,7 +1697,8 @@ pub fn prepare_execution(
     tx.execute(
         "UPDATE instances
          SET retired_at = unixepoch()
-         WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?7
+         WHERE kind = 'run'
+           AND tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?7
            AND state = 'running' AND retired_at IS NULL
            AND (revision_id <> ?4 OR config_hash <> ?5 OR assigned_cidr <> ?6)
            AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = instances.instance_id AND ended_at IS NULL)
@@ -1688,7 +1719,8 @@ pub fn prepare_execution(
         .query_row(
             "SELECT i.instance_id, i.container_name
              FROM instances i
-             WHERE i.tenant_id = ?1 AND i.workspace_id = ?2 AND i.pool_key = ?3 AND i.user_id IS ?8
+             WHERE i.kind = 'run'
+               AND i.tenant_id = ?1 AND i.workspace_id = ?2 AND i.pool_key = ?3 AND i.user_id IS ?8
                AND i.revision_id = ?4 AND i.config_hash = ?5 AND i.assigned_cidr = ?6
                AND i.state = 'running' AND i.retired_at IS NULL AND i.changing = 0
                AND (
@@ -1720,7 +1752,8 @@ pub fn prepare_execution(
     } else {
         let pool_total: u32 = tx.query_row(
             "SELECT COUNT(*) FROM instances
-             WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?4
+             WHERE kind = 'run'
+               AND tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?4
                AND state IN ('preparing', 'running') AND retired_at IS NULL",
             params![req.tenant_id, req.workspace_id, pool_key, req.user_id],
             |r| r.get(0),
@@ -2015,7 +2048,8 @@ pub fn retire_idle_instances(
     let mut stmt = tx.prepare(
         "SELECT i.instance_id, i.container_name
          FROM instances i
-         WHERE i.tenant_id = ?1
+         WHERE i.kind = 'run'
+           AND i.tenant_id = ?1
            AND (?2 IS NULL OR i.pool_key = ?2)
            AND (?3 IS NULL OR i.instance_id = ?3)
            AND i.state = 'running' AND i.retired_at IS NULL
@@ -2070,7 +2104,8 @@ pub fn reap(db: &Connection) -> rusqlite::Result<usize> {
     db.execute(
         "UPDATE instances
          SET retired_at = unixepoch()
-         WHERE state = 'running' AND retired_at IS NULL AND changing IN (0, 2)
+         WHERE kind = 'run'
+           AND state = 'running' AND retired_at IS NULL AND changing IN (0, 2)
            AND idle_seconds IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = instances.instance_id AND ended_at IS NULL)
            AND COALESCE((SELECT MAX(ended_at) FROM executions WHERE instance_id = instances.instance_id), started_at) + idle_seconds <= unixepoch()",

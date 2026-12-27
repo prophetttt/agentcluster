@@ -308,6 +308,338 @@
         }
       }
     },
+    "/internal/v1/listeners": {
+      "get": {
+        "tags": [
+          "listeners"
+        ],
+        "operationId": "list_listeners",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenerListView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/listeners/{listenerId}": {
+      "get": {
+        "tags": [
+          "listeners"
+        ],
+        "operationId": "get_listener",
+        "parameters": [
+          {
+            "name": "listenerId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenerStatusView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "listeners"
+        ],
+        "operationId": "put_listener",
+        "parameters": [
+          {
+            "name": "listenerId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutListenerInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Status poll URL"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenerStatusView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "listeners"
+        ],
+        "operationId": "delete_listener",
+        "parameters": [
+          {
+            "name": "listenerId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "generation",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Status poll URL"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenerStatusView"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Listener already stopped"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/listeners/{listenerId}/lease": {
+      "put": {
+        "tags": [
+          "listeners"
+        ],
+        "operationId": "renew_listener_lease",
+        "parameters": [
+          {
+            "name": "listenerId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenewListenerLeaseInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenerLeaseView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
     "/internal/v1/llm-credentials": {
       "get": {
         "tags": [
@@ -548,6 +880,164 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NodeStatusView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/outbox": {
+      "get": {
+        "tags": [
+          "outbox"
+        ],
+        "operationId": "list_outbox",
+        "parameters": [
+          {
+            "name": "queue",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/components/schemas/OutboxQueue"
+                }
+              ]
+            }
+          },
+          {
+            "name": "state",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboxListView"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/outbox/{eventId}": {
+      "delete": {
+        "tags": [
+          "outbox"
+        ],
+        "operationId": "dispose_outbox_event",
+        "parameters": [
+          {
+            "name": "eventId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Outbox event explicitly disposed"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/outbox/{eventId}/replay": {
+      "post": {
+        "tags": [
+          "outbox"
+        ],
+        "operationId": "replay_outbox_event",
+        "parameters": [
+          {
+            "name": "eventId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboxEventView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -1409,6 +1899,15 @@
               "type": "string"
             }
           },
+          "listeners": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ListenerSpec"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "metadata": {
             "$ref": "#/components/schemas/Metadata"
           },
@@ -1922,6 +2421,124 @@
         },
         "additionalProperties": false
       },
+      "ListenerLeaseView": {
+        "type": "object",
+        "required": [
+          "listenerId",
+          "generation",
+          "leaseExpiresAt"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "leaseExpiresAt": {
+            "type": "string"
+          },
+          "listenerId": {
+            "type": "string"
+          }
+        }
+      },
+      "ListenerListView": {
+        "type": "object",
+        "required": [
+          "listeners"
+        ],
+        "properties": {
+          "listeners": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListenerStatusView"
+            }
+          }
+        }
+      },
+      "ListenerSpec": {
+        "type": "object",
+        "required": [
+          "package",
+          "executable",
+          "events"
+        ],
+        "properties": {
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "executable": {
+            "type": "string"
+          },
+          "package": {
+            "type": "string"
+          },
+          "restartSec": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ListenerStatusView": {
+        "type": "object",
+        "required": [
+          "listenerId",
+          "nodeId",
+          "generation",
+          "desiredState",
+          "state",
+          "leaseExpiresAt"
+        ],
+        "properties": {
+          "desiredState": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "instanceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastErrorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastHeartbeatAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "leaseExpiresAt": {
+            "type": "string"
+          },
+          "listenerId": {
+            "type": "string"
+          },
+          "nodeId": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
       "Llm": {
         "type": "object",
         "required": [
@@ -2123,11 +2740,17 @@
         "type": "object",
         "required": [
           "activeExecutions",
+          "activeListeners",
           "runningInstances",
           "preparingInstances"
         ],
         "properties": {
           "activeExecutions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "activeListeners": {
             "type": "integer",
             "format": "int32",
             "minimum": 0
@@ -2162,6 +2785,87 @@
             "$ref": "#/components/schemas/NodeStats"
           }
         }
+      },
+      "OutboxEventView": {
+        "type": "object",
+        "required": [
+          "queue",
+          "eventId",
+          "eventType",
+          "tenantId",
+          "targetId",
+          "deliveryState",
+          "attempts",
+          "nextAttemptAt",
+          "createdAt"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "deliveredAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "deliveryState": {
+            "type": "string"
+          },
+          "eventId": {
+            "type": "string"
+          },
+          "eventType": {
+            "type": "string"
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nextAttemptAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "queue": {
+            "$ref": "#/components/schemas/OutboxQueue"
+          },
+          "targetId": {
+            "type": "string"
+          },
+          "tenantId": {
+            "type": "string"
+          }
+        }
+      },
+      "OutboxListView": {
+        "type": "object",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutboxEventView"
+            }
+          }
+        }
+      },
+      "OutboxQueue": {
+        "type": "string",
+        "enum": [
+          "run",
+          "listener"
+        ]
       },
       "Package": {
         "type": "object",
@@ -2391,6 +3095,77 @@
           }
         }
       },
+      "PutListenerInput": {
+        "type": "object",
+        "required": [
+          "listenerId",
+          "generation",
+          "tenantId",
+          "triggerId",
+          "revision",
+          "workspaceId",
+          "workspaceEpoch",
+          "revisionId",
+          "listenerKey",
+          "credentialRef",
+          "leaseExpiresAt",
+          "limits"
+        ],
+        "properties": {
+          "credentialRef": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "leaseExpiresAt": {
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          },
+          "listenerId": {
+            "type": "string"
+          },
+          "listenerKey": {
+            "type": "string"
+          },
+          "resumeCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "revisionId": {
+            "type": "string"
+          },
+          "sourceCredential": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "triggerId": {
+            "type": "string"
+          },
+          "workspaceEpoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "workspaceId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "PutLlmCredentialInput": {
         "type": "object",
         "required": [
@@ -2507,6 +3282,28 @@
             "minimum": 0
           },
           "maxMemoryBytes": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RenewListenerLeaseInput": {
+        "type": "object",
+        "required": [
+          "generation",
+          "workspaceEpoch",
+          "leaseExpiresAt"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "leaseExpiresAt": {
+            "type": "string"
+          },
+          "workspaceEpoch": {
             "type": "integer",
             "format": "int64"
           }

@@ -23,6 +23,10 @@ const SCRIPTS: &[(&str, &str)] = &[
         "0005_run_artifacts",
         include_str!("../migrations/0005_run_artifacts.sql"),
     ),
+    (
+        "0006_listeners_and_outbox",
+        include_str!("../migrations/0006_listeners_and_outbox.sql"),
+    ),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

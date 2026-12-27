@@ -55,6 +55,134 @@ pub fn random_hex(byte_len: usize) -> Result<String, &'static str> {
     Ok(out)
 }
 
+/// Formats Unix epoch seconds as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Formats Unix epoch milliseconds as an RFC 3339 UTC timestamp.
+pub fn format_rfc3339_millis(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let sub = ms.rem_euclid(1000);
+    let base = format_rfc3339_secs(secs);
+    if sub == 0 {
+        base
+    } else {
+        format!("{}.{sub:03}Z", &base[..base.len() - 1])
+    }
+}
+
+/// Parses an RFC 3339 timestamp into Unix epoch milliseconds and canonical UTC string.
+pub fn parse_rfc3339_millis(input: &str) -> Option<(i64, String)> {
+    let b = input.as_bytes();
+    if b.len() < 20 || b.len() > 64 {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = input.get(0..4)?.parse().ok()?;
+    let month: u32 = input.get(5..7)?.parse().ok()?;
+    let day: u32 = input.get(8..10)?.parse().ok()?;
+    let hour: u32 = input.get(11..13)?.parse().ok()?;
+    let minute: u32 = input.get(14..16)?.parse().ok()?;
+    let second: u32 = input.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let mut idx = 19;
+    let mut millis: i64 = 0;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let digits = idx - start;
+        if digits == 0 || digits > 9 {
+            return None;
+        }
+        let mut acc = 0i64;
+        for i in 0..3 {
+            let d = if start + i < idx {
+                (b[start + i] - b'0') as i64
+            } else {
+                0
+            };
+            acc = acc * 10 + d;
+        }
+        millis = acc;
+    }
+    let offset_secs: i64 = match b.get(idx)? {
+        b'Z' | b'z' => {
+            if idx + 1 != b.len() {
+                return None;
+            }
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            if idx + 6 != b.len() || b[idx + 3] != b':' {
+                return None;
+            }
+            let oh: i64 = input.get(idx + 1..idx + 3)?.parse().ok()?;
+            let om: i64 = input.get(idx + 4..idx + 6)?.parse().ok()?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let total = oh * 3600 + om * 60;
+            if *sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let utc_secs =
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+            - offset_secs;
+    let total_ms = utc_secs.checked_mul(1000)?.checked_add(millis)?;
+    Some((total_ms, format_rfc3339_millis(total_ms)))
+}
+
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128

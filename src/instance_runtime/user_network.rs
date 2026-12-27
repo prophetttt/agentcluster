@@ -146,12 +146,14 @@ fn environment_file(
 fn marker(name: &str) -> PathBuf {
     PathBuf::from(format!("/run/agentcluster-links/{name}"))
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach(
     name: &str,
     network: &super::UserNetwork,
     bridge: &str,
     workspace: &std::path::Path,
     output: Option<&std::path::Path>,
+    listener_ipc: Option<&std::path::Path>,
     settings: &super::Settings,
     llm_credential: Option<&ResolvedLlmCredential>,
 ) -> Result<(), RuntimeError> {
@@ -181,7 +183,7 @@ pub(super) fn attach(
     // Last assignment wins in systemd EnvironmentFile. Never start the guest
     // through the host namespace if the native launcher lacks this feature.
     let workspace = workspace.display();
-    let (binds, output_env) = if let Some(output) = output {
+    let (mut binds, output_env) = if let Some(output) = output {
         let target = format!("/workspace/out/{name}");
         let options = if std::env::var("AGENTCLUSTER_WORKSPACE_IDMAP").as_deref() == Ok("1") {
             "norbind,idmap"
@@ -198,6 +200,18 @@ pub(super) fn attach(
     } else {
         (format!("--bind={workspace}:/workspace"), String::new())
     };
+    if let Some(ipc) = listener_ipc {
+        if !ipc.to_str().is_some_and(|s| {
+            s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/_.-".contains(&c))
+        }) {
+            return Err("unsupported listener IPC directory path".into());
+        }
+        binds.push_str(&format!(
+            " --bind={}:/run/agentcluster:norbind",
+            ipc.display()
+        ));
+    }
     let links_dir = "/run/agentcluster-links";
     let env_file = format!("{links_dir}/{name}.env");
     fs::create_dir_all(links_dir)?;

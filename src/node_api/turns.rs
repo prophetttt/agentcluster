@@ -171,14 +171,42 @@ pub(super) async fn submit(
     Ok(StatusCode::ACCEPTED)
 }
 
-pub(super) fn recover(db: &Connection) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE executions
-         SET state = 'ended', outcome = 'interrupted', turn_status = 'interrupted',
-             error = 'node agent restarted during execution', ended_at = unixepoch()
-         WHERE state IN ('executing', 'stopping')",
-        [],
+pub(super) fn recover(db: &Connection, instance_root: Option<&Path>) -> rusqlite::Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT e.run_id, i.storage_key
+         FROM executions e
+         JOIN instances i ON i.instance_id = e.instance_id
+         WHERE e.state IN ('executing', 'stopping')",
     )?;
+    let inflight = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    for (run_id, storage_key) in inflight {
+        let orphan_published = instance_root.is_some_and(|root| {
+            root.join("workspaces")
+                .join(&storage_key)
+                .join("published")
+                .join(&run_id)
+                .exists()
+        });
+        let err_msg = if orphan_published {
+            eprintln!(
+                "WARN: reconcile run {run_id}: published directory existed before SQLite commit; marking interrupted"
+            );
+            "node agent restarted after artifact directory publication before commit; reconcile run directory"
+        } else {
+            "node agent restarted during execution"
+        };
+        db.execute(
+            "UPDATE executions
+             SET state = 'ended', outcome = 'interrupted', turn_status = 'interrupted',
+                 error = ?1, artifacts_json = '[]', ended_at = unixepoch()
+             WHERE run_id = ?2 AND state IN ('executing', 'stopping')",
+            params![err_msg, run_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -331,5 +359,6 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), St
             );
         }
     }
+    state.outbox_notify.notify_one();
     state.cleanup.notify_one();
 }

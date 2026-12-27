@@ -2,13 +2,18 @@
 #![allow(dead_code)]
 
 use super::{
-    DrainInput, ExecutionListQuery, LlmCredentialListQuery, NodeStatusView,
+    DrainInput, ExecutionListQuery, LlmCredentialListQuery, NodeStatusView, OutboxListQuery,
     PersonalBlueprintListQuery, PutRevisionInput, RetireInput, RetireResultView, SetNetworkInput,
     TenantNetworkView, TurnInput, WorkspaceListQuery,
 };
 use crate::{
     artifact_publish::PublishedArtifact,
-    blueprint::{Build, Engine, Llm, LlmMode, Metadata, Package, Preview},
+    blueprint::{Build, Engine, ListenerSpec, Llm, LlmMode, Metadata, Package, Preview},
+    listeners::{
+        DeleteListenerQuery, ListenerLeaseView, ListenerListQuery, ListenerListView,
+        ListenerStatusView, PutListenerInput, RenewListenerLeaseInput,
+    },
+    outbox::{OutboxEventView, OutboxListView, OutboxQueue},
     problem::Problem,
     resources::{Limits, Quota, TenantResourcesView},
     run_token::{Jwk, Jwks},
@@ -417,6 +422,115 @@ fn cancel_execution() {}
 )]
 fn submit_turn() {}
 
+#[utoipa::path(
+    get,
+    path = "/internal/v1/listeners",
+    tag = "listeners",
+    security(("node_bearer" = [])),
+    params(ListenerListQuery),
+    responses((status = 200, body = ListenerListView))
+)]
+fn list_listeners() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/listeners/{listenerId}",
+    tag = "listeners",
+    security(("node_bearer" = [])),
+    params(("listenerId" = String, Path)),
+    responses(
+        (status = 200, body = ListenerStatusView),
+        (status = 404, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn get_listener() {}
+
+#[utoipa::path(
+    put,
+    path = "/internal/v1/listeners/{listenerId}",
+    tag = "listeners",
+    security(("node_bearer" = [])),
+    params(("listenerId" = String, Path)),
+    request_body = PutListenerInput,
+    responses(
+        (status = 202, body = ListenerStatusView, headers(("Location" = String, description = "Status poll URL"))),
+        (status = 403, body = Problem, content_type = "application/problem+json"),
+        (status = 404, body = Problem, content_type = "application/problem+json"),
+        (status = 409, body = Problem, content_type = "application/problem+json"),
+        (status = 422, body = Problem, content_type = "application/problem+json"),
+        (status = 503, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn put_listener() {}
+
+#[utoipa::path(
+    put,
+    path = "/internal/v1/listeners/{listenerId}/lease",
+    tag = "listeners",
+    security(("node_bearer" = [])),
+    params(("listenerId" = String, Path)),
+    request_body = RenewListenerLeaseInput,
+    responses(
+        (status = 200, body = ListenerLeaseView),
+        (status = 404, body = Problem, content_type = "application/problem+json"),
+        (status = 409, body = Problem, content_type = "application/problem+json"),
+        (status = 422, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn renew_listener_lease() {}
+
+#[utoipa::path(
+    delete,
+    path = "/internal/v1/listeners/{listenerId}",
+    tag = "listeners",
+    security(("node_bearer" = [])),
+    params(("listenerId" = String, Path), DeleteListenerQuery),
+    responses(
+        (status = 202, body = ListenerStatusView, headers(("Location" = String, description = "Status poll URL"))),
+        (status = 204, description = "Listener already stopped"),
+        (status = 404, body = Problem, content_type = "application/problem+json"),
+        (status = 409, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn delete_listener() {}
+
+#[utoipa::path(
+    get,
+    path = "/internal/v1/outbox",
+    tag = "outbox",
+    security(("node_bearer" = [])),
+    params(OutboxListQuery),
+    responses((status = 200, body = OutboxListView))
+)]
+fn list_outbox() {}
+
+#[utoipa::path(
+    post,
+    path = "/internal/v1/outbox/{eventId}/replay",
+    tag = "outbox",
+    security(("node_bearer" = [])),
+    params(("eventId" = String, Path)),
+    responses(
+        (status = 200, body = OutboxEventView),
+        (status = 404, body = Problem, content_type = "application/problem+json"),
+        (status = 409, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn replay_outbox_event() {}
+
+#[utoipa::path(
+    delete,
+    path = "/internal/v1/outbox/{eventId}",
+    tag = "outbox",
+    security(("node_bearer" = [])),
+    params(("eventId" = String, Path)),
+    responses(
+        (status = 204, description = "Outbox event explicitly disposed"),
+        (status = 404, body = Problem, content_type = "application/problem+json")
+    )
+)]
+fn dispose_outbox_event() {}
+
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -458,7 +572,15 @@ fn submit_turn() {}
         create_execution,
         get_execution,
         cancel_execution,
-        submit_turn
+        submit_turn,
+        list_listeners,
+        get_listener,
+        put_listener,
+        renew_listener_lease,
+        delete_listener,
+        list_outbox,
+        replay_outbox_event,
+        dispose_outbox_event
     ),
     components(schemas(
         Problem,
@@ -477,6 +599,7 @@ fn submit_turn() {}
         TenantResourcesView,
         Metadata,
         Engine,
+        ListenerSpec,
         Build,
         Package,
         Preview,
@@ -501,7 +624,15 @@ fn submit_turn() {}
         ExecutionStatusView,
         PublishedArtifact,
         ExecutionListView,
-        TurnInput
+        TurnInput,
+        PutListenerInput,
+        ListenerStatusView,
+        ListenerListView,
+        RenewListenerLeaseInput,
+        ListenerLeaseView,
+        OutboxQueue,
+        OutboxEventView,
+        OutboxListView
     ))
 )]
 struct ApiDoc;
