@@ -731,4 +731,61 @@ mod runtime_tests {
         assert_ne!(rt.config_hash(), rt_cred.config_hash());
         assert_ne!(rt.config_hash(), bi.config_hash());
     }
+
+    #[test]
+    fn listeners_schema_supports_dotted_and_nested_declarations_and_validates() {
+        let valid = Package {
+            files: [(
+                "agent.nix".into(),
+                r#"{ pkgs, ... }: {
+  schemaVersion = 1;
+  metadata = { name = "mail-agent"; version = "1.0.0"; };
+  engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
+  listeners.inbox = {
+    package = pkgs.mailListener;
+    executable = "mail-listener";
+    events = [ "mail.received.v1" ];
+    restartSec = 10;
+  };
+}"#
+                .into(),
+            )]
+            .into(),
+        };
+        let preview = valid.preview().unwrap();
+        let inbox = &preview.build.listeners["inbox"];
+        assert_eq!(inbox.package, "mailListener");
+        assert_eq!(inbox.executable, "mail-listener");
+        assert_eq!(inbox.events, vec!["mail.received.v1"]);
+        assert_eq!(inbox.restart_sec, 10);
+
+        for bad in [
+            // String package instead of pkgs.*
+            r#"listeners.inbox = { package = "mail"; executable = "mail-listener"; events = [ "mail.received.v1" ]; };"#,
+            // Empty events
+            r#"listeners.inbox = { package = pkgs.mailListener; executable = "mail-listener"; events = [ ]; };"#,
+            // Duplicate events
+            r#"listeners.inbox = { package = pkgs.mailListener; executable = "mail-listener"; events = [ "a.v1" "a.v1" ]; };"#,
+            // Out-of-range restartSec
+            r#"listeners.inbox = { package = pkgs.mailListener; executable = "mail-listener"; events = [ "a.v1" ]; restartSec = 0; };"#,
+            // Path traversal executable
+            r#"listeners.inbox = { package = pkgs.mailListener; executable = "../bad"; events = [ "a.v1" ]; };"#,
+        ] {
+            let pkg = Package {
+                files: [(
+                    "agent.nix".into(),
+                    format!(
+                        r#"{{ pkgs, ... }}: {{
+  schemaVersion = 1;
+  metadata = {{ name = "mail-agent"; version = "1.0.0"; }};
+  engine = {{ type = "codex"; package = pkgs.codex; executable = "codex"; }};
+  {bad}
+}}"#
+                    ),
+                )]
+                .into(),
+            };
+            assert!(pkg.preview().is_err(), "{bad}");
+        }
+    }
 }

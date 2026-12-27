@@ -304,4 +304,21 @@ mod tests {
             assert_eq!(base64url_decode(&encoded).as_deref(), Some(data));
         }
     }
+
+    #[test]
+    fn rfc3339_parse_and_format_roundtrip() {
+        assert_eq!(format_rfc3339_secs(0), "1970-01-01T00:00:00Z");
+        let (ms, norm) = parse_rfc3339_millis("2026-12-27T08:01:30Z").unwrap();
+        assert_eq!(norm, "2026-12-27T08:01:30Z");
+        assert_eq!(format_rfc3339_secs(ms / 1000), "2026-12-27T08:01:30Z");
+
+        let (ms_off, norm_off) = parse_rfc3339_millis("2026-12-27T16:01:30.250+08:00").unwrap();
+        assert_eq!(ms_off, ms + 250);
+        assert_eq!(norm_off, "2026-12-27T08:01:30.250Z");
+
+        // Leap day check
+        assert!(parse_rfc3339_millis("2024-02-29T23:59:59Z").is_some());
+        assert!(parse_rfc3339_millis("2026-02-29T00:00:00Z").is_none());
+        assert!(parse_rfc3339_millis("not-a-timestamp").is_none());
+    }
 }

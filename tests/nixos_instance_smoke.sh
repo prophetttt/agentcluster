@@ -9,17 +9,88 @@ tenant="smoke-tenant-$suffix"
 ws="ws-smoke-$suffix"
 rev_a="rev-smoke-a-$suffix"
 rev_b="rev-smoke-b-$suffix"
+callbacks=false
+case "${1:-}" in
+  --callbacks) callbacks=true ;;
+  "") ;;
+  *) echo "Usage: $0 [--callbacks]" >&2; exit 2 ;;
+esac
 
 request() {
-  curl --fail-with-body -sS \
+  curl --fail-with-body -sS --connect-timeout 5 --max-time 900 \
     -H "Authorization: Bearer $token" \
     -H 'Content-Type: application/json' "$@"
 }
 
-cleanup() {
-  request -X DELETE "$base/internal/v1/workspaces/$ws" >/dev/null 2>&1 || true
+confirm_delivery() {
+  local queue="$1" target="$2" event_id attempt
+  event_id="$(jq -ser --arg target "$target" \
+    'map(select((.runId // .listenerId) == $target))[0].eventId' "$scratch/events")"
+  for ((attempt=0; attempt<15; attempt++)); do
+    if request "$base/internal/v1/outbox?queue=$queue&state=delivered" |
+      jq -e --arg id "$event_id" --arg target "$target" --arg tenant "$tenant" '
+        any(.events[]; .eventId == $id and .targetId == $target and .tenantId == $tenant
+          and .attempts >= 2 and .deliveryState == "delivered")' >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Node did not confirm delivery for $queue event $event_id" >&2
+  return 1
 }
+
+cleanup() {
+  local id
+  if [[ -n "$listener_url" ]]; then
+    request -X DELETE "$listener_url?generation=1" >/dev/null 2>&1 || true
+  fi
+  for id in "${peer_run:-}" "${run_id:-}" "${rep_run:-}"; do
+    if [[ -n "$id" ]]; then
+      request -X DELETE "$base/internal/v1/executions/$id" >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ -n "${registered:-}" ]]; then
+    request -X POST -d "$(jq -n --arg t "$tenant" '{tenantId:$t}')" \
+      "$base/internal/v1/instances/retire" >/dev/null 2>&1 || true
+    for ((i=0; i<30; i++)); do
+      if request -X DELETE "$base/internal/v1/workspaces/$ws" >/dev/null 2>&1; then
+        registered=""
+        break
+      fi
+      sleep 1
+    done
+  fi
+  if [[ -n "${receiver:-}" ]]; then
+    kill "$receiver" 2>/dev/null || true
+    wait "$receiver" 2>/dev/null || true
+  fi
+  if [[ -n "${scratch:-}" ]]; then
+    rm -f "$scratch/events" "$scratch/ready"
+    rmdir "$scratch"
+  fi
+  if [[ -n "${registered:-}" ]]; then
+    echo "Failed to clean up workspace $ws for tenant $tenant" >&2
+    exit 1
+  fi
+}
+scratch=""
+receiver=""
+registered=""
+listener_url=""
+run_id="" peer_run="" rep_run=""
 trap cleanup EXIT
+
+if $callbacks; then
+  scratch="$(mktemp -d)"
+  python3 tests/callback_receiver.py "$tenant" "$scratch" &
+  receiver=$!
+  for ((i=0; i<100; i++)); do
+    [[ -e "$scratch/ready" ]] && break
+    kill -0 "$receiver"
+    sleep 0.1
+  done
+  [[ -e "$scratch/ready" ]] || { echo "Callback receiver failed to start" >&2; exit 1; }
+fi
 
 # 1. Verify JWKS endpoint is publicly readable and serves an Ed25519 key.
 curl --fail-with-body -sS "$base/internal/v1/jwks.json" |
@@ -28,6 +99,7 @@ curl --fail-with-body -sS "$base/internal/v1/jwks.json" |
 # 2. Register workspace and optionally pin an explicit /32 IP.
 request -X PUT -d "$(jq -n --arg t "$tenant" '{tenantId:$t,epoch:1}')" \
   "$base/internal/v1/workspaces/$ws" >/dev/null
+registered=yes
 
 network_url="$base/internal/v1/tenants/$tenant/network"
 if [[ -n "${AGENTCLUSTER_SMOKE_CIDR:-}" ]]; then
@@ -124,9 +196,31 @@ first_ns="$(netns "$container_name")"
 peer_ns="$(netns "$peer_name")"
 [[ -n "$first_ns" && "$first_ns" == "$peer_ns" && "$first_ns" != "$(readlink /proc/self/ns/net)" ]]
 
-# 9. Workspace persistence across instance retirement and replacement.
+# 9. Both guests must see the configured workspace policy as the agent user.
+agent_command() {
+  local machine="$1" tool="$2"
+  shift 2
+  sudo systemd-run --machine="$machine" --uid=agent --quiet --wait --collect --pipe -- \
+    "/run/current-system/sw/bin/$tool" "$@"
+}
+check_shared() {
+  agent_command "$1" test -r /workspace/shared
+  agent_command "$1" test ! -w /workspace/shared
+  agent_command "$1" test -w "/workspace/out/$1"
+  agent_command "$1" test ! -e "/workspace/out/$2"
+}
 marker="/workspace/.smoke-$run_id"
-guest touch "$marker"
+if [[ "${AGENTCLUSTER_WORKSPACE_MODE:-}" == append-only ]]; then
+  check_shared "$container_name" "$peer_name"
+  check_shared "$peer_name" "$container_name"
+  for machine in "$container_name" "$peer_name"; do
+    output="/workspace/out/$machine/.smoke-$run_id"
+    agent_command "$machine" touch "$output"
+    agent_command "$machine" unlink "$output"
+  done
+else
+  guest touch "$marker"
+fi
 guest grep -Fx 'PORT="8080"' /opt/agentcluster.env
 
 request -X DELETE "$base/internal/v1/executions/$peer_run" >/dev/null
@@ -138,9 +232,86 @@ replacement="$(request -X POST -d "$exec_body" "$base/internal/v1/executions")"
 [[ "$(jq -er '.instanceId' <<<"$replacement")" != "$instance_id" ]]
 container_name="$(jq -er '.containerName' <<<"$replacement")"
 rep_run="$(jq -er '.runId' <<<"$replacement")"
-guest test -f "$marker"
-guest unlink "$marker"
+if [[ "${AGENTCLUSTER_WORKSPACE_MODE:-}" == append-only ]]; then
+  check_shared "$container_name" "$peer_name"
+else
+  guest test -f "$marker"
+  guest unlink "$marker"
+fi
 request -X DELETE "$base/internal/v1/executions/$rep_run" >/dev/null
 request -X POST -d "$(jq -n --arg t "$tenant" '{tenantId:$t}')" \
   "$base/internal/v1/instances/retire" >/dev/null
-echo "Verified JWKS, Ed25519 Run JWT, shared netns, listener conflict, cgroup resize, retire and persistent workspace."
+if $callbacks; then
+  for id in "$run_id" "$peer_run" "$rep_run"; do
+    for ((i=0; i<45; i++)); do
+      kill -0 "$receiver"
+      if jq -se --arg id "$id" --arg ws "$ws" '
+        map(select(.runId == $id)) |
+        .[0] as $first | length >= 2 and all(. == $first) and
+        $first.type == "run.ended.v1" and $first.workspaceId == $ws and
+        $first.workspaceEpoch == 1 and $first.outcome == "cancelled"' "$scratch/events" >/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+    ((i < 45)) || { echo "Missing stable Run callback retry for $id" >&2; exit 1; }
+    confirm_delivery run "$id"
+  done
+
+  listener="lst-$suffix"
+  listener_url="$base/internal/v1/listeners/$listener"
+  revision="rev-listener-$suffix"
+  package="$(cargo run --quiet --locked -- pack tests/nix/listener)"
+  request -X PUT -d "$(jq -n --argjson p "$package" '{package:$p}')" \
+    "$base/internal/v1/revisions/$revision" >/dev/null
+  expires="$(date -u -d '+15 minutes' +%FT%TZ)"
+  body="$(jq -n --arg id "$listener" --arg t "$tenant" --arg w "$ws" \
+    --arg rev "$revision" --arg expires "$expires" '{
+      listenerId:$id, generation:1, tenantId:$t, triggerId:$id, revision:1,
+      workspaceId:$w, workspaceEpoch:1, revisionId:$rev, listenerKey:"inbox",
+      credentialRef:"smoke", sourceCredential:"fixture-secret", resumeCursor:"msg_41",
+      leaseExpiresAt:$expires, limits:{cpuPercent:25,memoryBytes:268435456,tasksMax:64}
+    }')"
+  request -X PUT -d "$body" "$listener_url" | jq -e '.generation == 1' >/dev/null
+  for ((i=0; i<840; i++)); do
+    view="$(request "$listener_url")"
+    jq -e 'has("sourceCredential") | not' <<<"$view" >/dev/null
+    case "$(jq -er .state <<<"$view")" in
+      running) break ;;
+      failed|expired|stopped)
+        jq '{state,lastErrorCode}' <<<"$view" >&2
+        exit 1 ;;
+    esac
+    sleep 1
+  done
+  ((i < 840)) || { echo "Listener did not start" >&2; exit 1; }
+  renewed="$(date -u -d '+20 minutes' +%FT%TZ)"
+  request -X PUT -d "$(jq -n --arg exp "$renewed" \
+    '{generation:1,workspaceEpoch:1,leaseExpiresAt:$exp}')" "$listener_url/lease" |
+    jq -e --arg exp "$renewed" '.generation == 1 and .leaseExpiresAt == $exp' >/dev/null
+  for ((i=0; i<60; i++)); do
+    kill -0 "$receiver"
+    if jq -se --arg id "$listener" '
+      map(select(.listenerId == $id)) | .[0] as $first |
+      length >= 2 and all(. == $first) and $first.generation == 1 and
+      $first.type == "mail.received.v1" and $first.sourceEventId == "msg_42" and
+      $first.payload == {"previous":"msg_41"} and $first.cursor == "msg_42" and
+      ($first | tostring | contains("fixture-secret") | not)' "$scratch/events" >/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  ((i < 60)) || { echo "Missing stable Listener callback retry for $listener" >&2; exit 1; }
+  confirm_delivery listener "$listener"
+  request -X DELETE "$listener_url?generation=1" >/dev/null
+  for ((i=0; i<60; i++)); do
+    if request "$listener_url" | jq -e '.state == "stopped"' >/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  ((i < 60)) || { echo "Listener did not stop" >&2; exit 1; }
+  listener_url=""
+  echo "Verified Run and Listener callback retries, guest socket delivery, lease renewal and shutdown."
+fi
+echo "Verified JWKS, Run JWT, shared netns, port conflict, cgroup resize, retirement and workspace mounts."

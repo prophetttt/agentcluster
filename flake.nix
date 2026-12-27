@@ -34,9 +34,13 @@
       agentcluster = runtime;
     });
     formatter = eachSystem (system: (import nixpkgs { inherit system; }).nixfmt-rfc-style);
-    devShells = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in {
+    devShells = eachSystem (system: let pkgs = import nixpkgs { inherit system; }; in rec {
       default = pkgs.mkShell {
         packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.curl pkgs.git pkgs.python3 pkgs.sqlite ];
+      };
+      tests = pkgs.mkShell {
+        inputsFrom = [ default ];
+        packages = [ pkgs.clippy pkgs.codex pkgs.jq pkgs.iproute2 ];
       };
     });
     checks = eachSystem (system: let

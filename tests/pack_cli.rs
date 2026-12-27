@@ -94,6 +94,37 @@ fn pack_accepts_instance_policy_max_concurrent_tasks() {
 }
 
 #[test]
+fn pack_accepts_resident_listeners_declaration() {
+    let fixture = Fixture::new();
+    let agent = r#"{ pkgs, ... }: {
+  schemaVersion = 1;
+  metadata = { name = "mail-connector"; version = "1.0.0"; };
+  engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
+  listeners.inbox = {
+    package = pkgs.mailListener;
+    executable = "mail-listener";
+    events = [ "mail.received.v1" ];
+    restartSec = 10;
+  };
+}"#;
+    fixture.write("agent.nix", agent);
+
+    let output = fixture.pack(&fixture.0.join("agent.nix"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let package: agentcluster::blueprint::Package = serde_json::from_slice(&output.stdout).unwrap();
+    let preview = package.preview().unwrap();
+    assert_eq!(
+        preview.build.listeners["inbox"].events,
+        vec!["mail.received.v1"]
+    );
+    assert_eq!(preview.build.listeners["inbox"].restart_sec, 10);
+}
+
+#[test]
 fn pack_preserves_a_complete_agent_directory() {
     let fixture = Fixture::new();
     let agent = MINIMAL_AGENT.replace(

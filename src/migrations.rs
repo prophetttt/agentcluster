@@ -167,6 +167,25 @@ mod tests {
         assert_eq!(state2, "ended");
         assert_eq!(outcome2, "lost");
 
+        // Cascading close_lost_executions also populates run_event_outbox in the same transaction.
+        let outbox_rows: Vec<(String, String, String, String)> = db
+            .prepare(
+                "SELECT run_id, outcome, event_id, json_extract(payload_json, '$.eventId')
+                 FROM run_event_outbox ORDER BY run_id ASC",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(outbox_rows.len(), 2);
+        assert_eq!(outbox_rows[0].0, "run_1");
+        assert_eq!(outbox_rows[0].1, "lost");
+        assert_eq!(outbox_rows[0].2, outbox_rows[0].3);
+        assert_eq!(outbox_rows[1].0, "run_2");
+        assert_eq!(outbox_rows[1].1, "lost");
+        assert_eq!(outbox_rows[1].2, outbox_rows[1].3);
+
         // llm_credentials accepts valid wire_api and rejects unknown values.
         db.execute(
             "INSERT INTO llm_credentials(credential_id, tenant_id, name, api_url, api_key, wire_api, default_model)

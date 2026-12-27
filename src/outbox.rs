@@ -862,3 +862,29 @@ fn record_listener_retry(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_http_responses_and_retry_after() {
+        let raw = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Type: application/problem+json\r\n\r\n{\"code\":\"rate_limited\"}";
+        let parsed = parse_raw_http_response(raw).unwrap();
+        assert_eq!(parsed.status, 429);
+        assert_eq!(parsed.retry_after_secs, Some(42));
+        assert_eq!(
+            extract_error_code(parsed.status, &parsed.body),
+            "rate_limited"
+        );
+        assert!(compute_backoff_secs(1, parsed.retry_after_secs) >= 42);
+    }
+
+    #[test]
+    fn backoff_is_bounded_at_five_minutes() {
+        for attempt in 1..=20 {
+            let secs = compute_backoff_secs(attempt, None);
+            assert!((1..=300).contains(&secs), "attempt {attempt}: {secs}");
+        }
+    }
+}

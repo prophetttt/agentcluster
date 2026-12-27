@@ -85,9 +85,32 @@ cargo run --locked -- openapi > docs/api/openapi.json
 3. 执行宿主机重启、内核或 NixOS 升级；本地 SQLite 与 `/var/lib/agentcluster/workspaces/` 保留在原盘。
 4. 节点恢复后重启 `agentcluster serve`，调 `PUT /internal/v1/node/drain` 传 `{"draining": false}` 恢复接单。
 
-## NixOS 实机验收脚本
+## NixOS 测试
 
-在已启动节点服务的 NixOS 宿主机上：
+在启用 Flakes 的 x86_64 或 ARM64 NixOS 测试机上，从仓库根目录运行。Git Flake 只包含已跟踪的文件，新增源码和迁移文件应先加入 Git。
+
+```sh
+nix develop .#tests -c bash tests/nixos.sh
+```
+
+默认运行格式检查、Clippy、全部 Rust 测试（包括使用本地模拟响应的 Codex app-server）和当前架构的所有 Flake 检查。需要允许本机回环连接，无需启动节点或提供模型密钥。
+
+加上 `--host` 会创建真实容器。请使用独立的测试数据库和网桥，按上面的节点配置启动本分支版本的 Runtime，确保 `AGENTCLUSTER_FLAKE_REF` 指向本分支的 Nix store 快照。只在测试节点的 **服务进程** 中设置以下两个回调地址，保留本机 18787 端口给测试脚本，不要使用生产回调凭证。
+
+```sh
+export AGENTCLUSTER_SCHEDULER_URL=http://127.0.0.1:18787
+export AGENTCLUSTER_TRIGGER_URL=http://127.0.0.1:18787
+```
+
+在同一宿主机的测试终端导出匹配的 `AGENTCLUSTER_NODE_TOKEN`，确认 sudo 可用。节点默认地址为 `http://127.0.0.1:8080`，可用 `AGENTCLUSTER_NODE_URL` 修改。若节点启用了 append-only，请在测试终端也导出 `AGENTCLUSTER_WORKSPACE_MODE=append-only`。
+
+```sh
+nix develop .#tests -c bash tests/nixos.sh --host
+```
+
+默认模式验证 Workspace 跨容器替换的持久性，append-only 模式验证两个容器的共享只读目录和独立输出目录。接收器对每个测试事件先返回 503，再返回 202，脚本核对重投内容、事件 ID 及节点发件箱状态，并验证常驻 Listener 的套接字上报、续租与停止。脚本结束时尝试取消 Run、停止 Listener、回收容器并删除工作区。节点仍可保留缓存和事件历史。上述命令均不会调用真实 LLM Gateway。
+
+单独重跑实机验收脚本：
 
 ```sh
 # 验收 JWKS、Ed25519 Run JWT、共享 netns、端口冲突、cgroup 扩容、容器回收与 Workspace 持久化

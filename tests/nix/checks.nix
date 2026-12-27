@@ -53,6 +53,30 @@ let
     environment = { };
     llmMode = "builtin";
   };
+  listenerAgent = import ./listener/agent.nix { inherit pkgs; };
+  listenerBundle = mkAgent { inherit pkgs; } listenerAgent;
+  listenerSystem = nixpkgs.lib.nixosSystem {
+    inherit system;
+    modules = [
+      {
+        boot.isContainer = true;
+        system.stateVersion = "25.11";
+        users.groups.agent = { };
+        users.users.agent = { isNormalUser = true; group = "agent"; };
+      }
+      (import ../../src/listener-service.nix {
+        inherit pkgs;
+        bundle = listenerBundle;
+        settings = {
+          environment = { };
+          listener = {
+            key = "inbox";
+            inherit (listenerAgent.listeners.inbox) executable args restartSec;
+          };
+        };
+      })
+    ];
+  };
   singleContainer = mkAgentContainer {
     bundle = single;
     stateVersion = "25.11";
@@ -112,6 +136,21 @@ in
     ! grep -q 'model_provider=' "$exec_script"
     ! grep -q 'AGENTCLUSTER_GATEWAY_URL' "$exec_script"
     ! grep -q '\.token' "$exec_script"
+    touch "$out"
+  '';
+  listener-unit = pkgs.runCommand "listener-unit-check" {
+    nativeBuildInputs = [ pkgs.jq ];
+    unit = pkgs.writeText "agentcluster-listener.service" listenerSystem.config.systemd.units."agentcluster-listener.service".text;
+  } ''
+    test -x ${listenerBundle}/bin/python3
+    jq -e '.listeners.inbox.executable == "python3" and .listeners.inbox.events == ["mail.received.v1"] and .listeners.inbox.restartSec == 10' \
+      ${listenerBundle}/share/agentcluster/manifest.json
+    grep -q '^User=agent$' "$unit"
+    grep -q '^Restart=always$' "$unit"
+    grep -q '^RestartSec=10$' "$unit"
+    grep -q 'AGENTCLUSTER_LISTENER_SOCKET=/run/agentcluster/listener.sock' "$unit"
+    grep -q 'AGENTCLUSTER_SOURCE_CREDENTIAL_FILE=/run/agentcluster/credential' "$unit"
+    ! grep -q 'AGENTCLUSTER_GATEWAY_URL' "$unit"
     touch "$out"
   '';
   bundle = pkgs.runCommand "agent-bundle-smoke" {
