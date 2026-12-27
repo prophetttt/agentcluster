@@ -15,3 +15,7 @@ pub mod problem;
 pub mod resources;
 pub mod run_token;
 pub mod scheduler;
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;

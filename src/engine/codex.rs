@@ -806,12 +806,16 @@ mod tests {
             );
             axum::serve(listener, app).await.unwrap()
         });
-        let home = std::env::temp_dir().join(format!("ac-test-{}", std::process::id()));
+        let sandbox = crate::support::SocketDir::create();
+        let home = sandbox.0.join("home");
+        let tmp = sandbox.0.join("tmp");
         std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
         let path = home.join("rpc.sock");
         let mut child = std::process::Command::new("codex")
             .current_dir(&home)
             .env("CODEX_HOME", &home)
+            .env("TMPDIR", &tmp)
             .env("HOME", &home)
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
@@ -847,7 +851,6 @@ mod tests {
         .await;
         let _ = child.kill();
         child.wait().unwrap();
-        std::fs::remove_dir_all(home).unwrap();
         assert_eq!(response, Ok(Ok("agentcluster-ok".into())));
     }
 }

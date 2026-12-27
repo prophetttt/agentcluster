@@ -49,14 +49,12 @@ pub async fn connect(root: &Path, path: &Path) -> io::Result<UnixStream> {
 #[tokio::test]
 async fn absolute_daemon_link_connects_only_inside_guest() {
     use std::{fs, os::unix::fs::symlink};
-    let root = std::env::temp_dir().join(format!("guest-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let guest = crate::support::SocketDir::create();
+    let root = &guest.0;
     fs::create_dir(root.join("tmp")).unwrap();
     let target = format!("/tmp/codex-test-{}", std::process::id());
     let listener = tokio::net::UnixListener::bind(root.join(&target[1..])).unwrap();
     symlink(&target, root.join("rpc.sock")).unwrap();
-    let client = connect(&root, Path::new("rpc.sock")).await;
-    fs::remove_dir_all(&root).unwrap();
-    client.unwrap();
+    connect(root, Path::new("rpc.sock")).await.unwrap();
     drop(listener);
 }

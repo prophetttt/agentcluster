@@ -23,6 +23,8 @@ use std::{
 };
 use tower_service::Service;
 
+mod support;
+
 type RuntimeError = Box<dyn Error + Send + Sync>;
 
 #[derive(Default)]
@@ -2364,9 +2366,8 @@ async fn adr_0014_resident_listener_lifecycle_unix_socket_ordering_and_stale_gen
     );
     let trigger_transport = Arc::new(RouterOutboxTransport::new(trigger_app));
 
-    let dir = std::env::temp_dir().join(format!("ac-l14-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let sandbox = support::SocketDir::create();
+    let dir = sandbox.0.clone();
     let db_path = dir.join("node.sqlite3");
     let key_path = dir.join("node.key");
     let token = "node-lst-token";
@@ -3007,6 +3008,4 @@ async fn adr_0014_resident_listener_lifecycle_unix_socket_ordering_and_stale_gen
         serde_json::from_slice::<Value>(&body).unwrap()["code"],
         "node_draining"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }

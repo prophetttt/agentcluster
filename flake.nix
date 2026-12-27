@@ -40,7 +40,7 @@
       };
       tests = pkgs.mkShell {
         inputsFrom = [ default ];
-        packages = [ pkgs.clippy pkgs.codex pkgs.jq pkgs.iproute2 ];
+        packages = [ pkgs.clippy pkgs.codex pkgs.bubblewrap pkgs.jq pkgs.iproute2 ];
       };
     });
     checks = eachSystem (system: let
