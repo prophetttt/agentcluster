@@ -52,7 +52,11 @@ impl StartupLog {
 impl Drop for StartupLog {
     fn drop(&mut self) {
         if !self.finished {
-            self.emit("failed_or_aborted");
+            if self.stage == "provision" && !std::thread::panicking() {
+                self.emit("provision_wait_dropped");
+            } else {
+                self.emit("failed_or_aborted");
+            }
         }
     }
 }

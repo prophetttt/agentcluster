@@ -988,6 +988,19 @@ async fn create_execution(
         prepared.deadline
     );
 
+    // Once reserved, the node owns startup through activation or failure.
+    // Dropping the HTTP waiter must not detach only the blocking container
+    // creation and skip the database and credential steps that follow it.
+    tokio::spawn(finish_execution_startup(state, prepared, log))
+        .await
+        .map_err(|_| Problem::internal())?
+}
+
+async fn finish_execution_startup(
+    state: Arc<NodeApp>,
+    prepared: scheduler::PreparedExecution,
+    mut log: crate::instance_runtime::StartupLog,
+) -> Result<(StatusCode, Json<ExecutionLeaseView>), Problem> {
     if let Some(limits) = prepared.initial_limits {
         let driver = state.driver.clone();
         let service_module = state
@@ -1022,6 +1035,7 @@ async fn create_execution(
                 );
             }
             Ok(Err(err)) => {
+                log.finish(false);
                 let db = lock_db(&state)?;
                 let _ =
                     scheduler::mark_instance_failed(&db, &prepared.instance_id, &err.to_string());
@@ -1030,6 +1044,7 @@ async fn create_execution(
                 return Err(Problem::unavailable(format!("容器构建或启动失败：{err}")));
             }
             Err(_) => {
+                log.finish(false);
                 let db = lock_db(&state)?;
                 let _ = scheduler::mark_instance_failed(
                     &db,

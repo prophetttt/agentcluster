@@ -29,6 +29,10 @@ type RuntimeError = Box<dyn Error + Send + Sync>;
 
 #[derive(Default)]
 struct MockState {
+    provision_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     provisioned: Vec<String>,
     provisioned_credentials: HashMap<String, Option<ResolvedLlmCredential>>,
     provisioned_services: HashMap<String, Option<String>>,
@@ -51,6 +55,14 @@ struct MockDriver {
 impl RuntimeDriver for MockDriver {
     fn provision(&self, request: Provision) -> Result<Running, RuntimeError> {
         let mut st = self.state.lock().unwrap();
+        if let Some((entered, resume)) = st.provision_gate.take() {
+            drop(st);
+            entered.send(()).unwrap();
+            resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            st = self.state.lock().unwrap();
+        }
         st.provisioned.push(request.name.clone());
         st.provisioned_credentials
             .insert(request.name.clone(), request.llm_credential);
@@ -3008,4 +3020,73 @@ async fn adr_0014_resident_listener_lifecycle_unix_socket_ordering_and_stale_gen
         serde_json::from_slice::<Value>(&body).unwrap()["code"],
         "node_draining"
     );
+}
+
+#[tokio::test]
+async fn disconnect_during_provision_still_activates_reserved_run() {
+    let dir = std::env::temp_dir().join(agentcluster::ids::ulid("ac-disconnect-"));
+    fs::create_dir_all(&dir).unwrap();
+    let signer = NodeSigner::load_or_generate("nixos-01".into(), &dir.join("node.key")).unwrap();
+    let driver = MockDriver::default();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    driver.state.lock().unwrap().provision_gate = Some((entered, gate));
+    let secret = "node-secret-token";
+    let token = Some(secret);
+    let mut app = node_api::router_with_driver(
+        &dir.join("node.sqlite3"),
+        signer,
+        Arc::new(driver),
+        secret.into(),
+        false,
+        Some("10.247.0.16/28".into()),
+        Some(dir.clone()),
+    )
+    .unwrap();
+    for (uri, body) in [
+        (
+            "/internal/v1/workspaces/ws_alice",
+            json!({"tenantId":"ten_alice","epoch":2}),
+        ),
+        (
+            "/internal/v1/revisions/rev_dev_1",
+            json!({"package": sample_package(8080)}),
+        ),
+    ] {
+        assert_eq!(
+            send(&mut app, Method::PUT, uri, token, Some(body)).await.0,
+            StatusCode::OK
+        );
+    }
+    // Drop just the HTTP future while the blocking driver is inside provision().
+    tokio::select! {
+        result = send(&mut app, Method::POST, "/internal/v1/executions", token, Some(json!({
+            "runId":"run_disconnect","tenantId":"ten_alice","workspaceId":"ws_alice",
+            "workspaceEpoch":2,"revisionId":"rev_dev_1","poolKey":"dev","ttlSeconds":600
+        }))) => panic!("request finished before provision: {result:?}"),
+        ready = started => ready.unwrap(),
+    }
+    resume.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let (status, _, body) = send(
+                &mut app,
+                Method::GET,
+                "/internal/v1/executions/run_disconnect",
+                token,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let view: Value = serde_json::from_slice(&body).unwrap();
+            if view["state"] == "leased" {
+                break;
+            }
+            assert_eq!(view["state"], "reserved");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("run stuck after HTTP disconnect");
+    fs::remove_dir_all(dir).unwrap();
 }

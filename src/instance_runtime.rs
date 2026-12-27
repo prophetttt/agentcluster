@@ -31,11 +31,66 @@ fn command(program: &str, args: &[&str]) -> Result<String, RuntimeError> {
         .args(args)
         .env_remove("AGENTCLUSTER_ADMIN_TOKEN")
         .output()?;
+    command_result(program, output)
+}
+
+fn command_result(program: &str, output: std::process::Output) -> Result<String, RuntimeError> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("{program} failed: {}", stderr_tail(&stderr)).into());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+// The HTTP request can disappear while spawn_blocking is still waiting for Nix.
+// Keep progress reporting with the child, without forwarding untrusted build logs.
+fn build_output(name: &str, cmd: &mut Command) -> Result<String, RuntimeError> {
+    use std::{
+        process::Stdio,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let started = Instant::now();
+    let child = cmd
+        .env_remove("AGENTCLUSTER_ADMIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .inspect_err(|e| {
+            eprintln!(
+                "instance_startup container={name} stage=nix_build event=spawn_failed kind={:?}",
+                e.kind()
+            )
+        })?;
+    let pid = child.id();
+    let context =
+        format!("instance_startup container={name} scope=provision stage=nix_build pid={pid}");
+    eprintln!("{context} event=spawned");
+    let output = std::thread::scope(|scope| {
+        let (done, rx) = mpsc::channel::<()>();
+        let progress = &context;
+        let _reporter = std::thread::Builder::new().spawn_scoped(scope, move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                rx.recv_timeout(Duration::from_secs(10))
+            {
+                eprintln!(
+                    "{progress} event=waiting elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            }
+        });
+        let result = child.wait_with_output();
+        drop(done);
+        result
+    })
+    .inspect_err(|e| eprintln!("{context} event=wait_failed kind={:?}", e.kind()))?;
+    eprintln!(
+        "{context} event=exited status={:?} elapsed_ms={}",
+        output.status.to_string(),
+        started.elapsed().as_millis()
+    );
+    command_result("nix", output)
 }
 
 // nixos-container run starts a PAM login via su. Service management and
@@ -495,7 +550,22 @@ impl RuntimeDriver for LocalNixos {
         let artifact_dir = root.join("artifacts");
         fs::create_dir_all(&artifact_dir)?;
         let artifact = artifact_dir.join(&revision);
-        let system_path = if artifact.exists() {
+        let cache = match artifact.try_exists() {
+            Ok(true) => "hit",
+            Ok(false) if artifact.is_symlink() => "broken_link",
+            Ok(false) => "miss",
+            Err(err) => {
+                eprintln!(
+                    "instance_startup container={name} stage=cache_lookup revision={revision} event=lookup_error kind={:?}",
+                    err.kind()
+                );
+                return Err(err.into());
+            }
+        };
+        eprintln!(
+            "instance_startup container={name} scope=provision stage=cache_lookup revision={revision} event={cache}"
+        );
+        let system_path = if cache == "hit" {
             log.next("cache_hit");
             artifact.canonicalize()?.to_string_lossy().into_owned()
         } else {
@@ -516,15 +586,15 @@ impl RuntimeDriver for LocalNixos {
                 fs::write(build_dir.join("engine-service.nix"), service)?;
             }
             log.next("nix_build");
-            let built = command(
-                "nix",
-                &[
+            let built = build_output(
+                name,
+                Command::new("nix").args([
                     "build",
                     "--out-link",
                     artifact.to_str().ok_or("invalid artifact path")?,
                     "--print-out-paths",
                     &format!("path:{}#system", build_dir.display()),
-                ],
+                ]),
             );
             let _ = fs::remove_dir_all(&build_dir);
             built?
@@ -948,4 +1018,20 @@ fn generated_system_and_codex_unit_parse_as_nix() {
         let parsed = rnix::Root::parse(&source);
         assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
     }
+}
+
+#[test]
+fn build_monitor_preserves_output_and_failure() {
+    let ok = build_output(
+        "ac-test",
+        Command::new("sh").args(["-c", "echo /nix/store/test; echo diagnostic >&2"]),
+    )
+    .unwrap();
+    assert_eq!(ok, "/nix/store/test");
+    let err = build_output(
+        "ac-test",
+        Command::new("sh").args(["-c", "echo diagnostic >&2; exit 7"]),
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string().trim(), "nix failed: diagnostic");
 }
