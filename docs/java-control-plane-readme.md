@@ -4,6 +4,8 @@ Agentcluster 多机集群的中心控制面与调度服务。负责用户与租�
 
 > 本文档可直接复制到 Java 控制面仓库作为 `README.md` 使用。其中 Rust 节点接口与本仓库的 `docs/api/openapi.json` 严格对齐。
 
+Scheduler 组接入外部事件、管理常驻监听和处理 Run 完成回调的目标契约见 [ADR 0014](adr/0014-event-triggers-and-resident-listeners.md)。
+
 ## 整体架构与职责边界
 
 ```mermaid

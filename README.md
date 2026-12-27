@@ -97,6 +97,14 @@ AGENTCLUSTER_NODE_TOKEN=your-node-token bash tests/nixos_instance_smoke.sh
 AGENTCLUSTER_NODE_TOKEN=your-node-token CODEX_MODEL=gpt-5.2 bash tests/nixos_codex_smoke.sh
 ```
 
+## 事件触发与常驻监听
+
+Trigger、Scheduler 和 Runtime 的开发分工、接口样例与联调顺序见 [ADR 0014](docs/adr/0014-event-triggers-and-resident-listeners.md)。
+
+## Append-only Workspace
+
+共享只读 Workspace、容器输出目录和原子发布的配置见 [Append-only Workspaces](docs/append-only-workspaces.md)。
+
 ## 验证命令
 
 ```sh
