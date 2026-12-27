@@ -8,6 +8,8 @@ use ring::digest::{SHA256, digest};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{error::Error, fs, io::Write, path::PathBuf, process::Command};
 
+mod startup;
+pub(crate) use startup::StartupLog;
 mod user_network;
 type RuntimeError = Box<dyn Error + Send + Sync>;
 
@@ -288,7 +290,9 @@ fn prepare_guest_run_env(name: &str, assigned_cidr: &str) -> Result<(), RuntimeE
     if !cfg!(target_os = "linux") {
         return Err("run preparation requires Linux".into());
     }
+    let mut log = StartupLog::new(format!("container={name} scope=guest"), "verify_network");
     user_network::verify(name, assigned_cidr)?;
+    log.next("guest_run_directory");
     let mut last_err = None;
     for attempt in 0..10 {
         match guest_command(
@@ -310,6 +314,10 @@ fn prepare_guest_run_env(name: &str, assigned_cidr: &str) -> Result<(), RuntimeE
                 break;
             }
             Err(err) => {
+                eprintln!(
+                    "instance_startup container={name} stage=guest_run_directory event=attempt_failed attempt={}/10",
+                    attempt + 1
+                );
                 last_err = Some(err);
                 if attempt < 9 {
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -321,8 +329,10 @@ fn prepare_guest_run_env(name: &str, assigned_cidr: &str) -> Result<(), RuntimeE
         return Err(err);
     }
     if append_only_workspace() {
+        log.next("verify_workspace_access");
         verify_append_only_access(name)?;
     }
+    log.next("publish_cidr");
     // Keep the control DB on the host. Publish only this instance's
     // non-secret allocation, including after a guest /run reset.
     guest_command(
@@ -338,6 +348,7 @@ echo "$1" > "/run/agentcluster/assigned-cidr.$$.tmp"
             assigned_cidr,
         ],
     )?;
+    log.finish(true);
     Ok(())
 }
 
@@ -365,7 +376,10 @@ impl RuntimeDriver for LocalNixos {
         {
             return Err("invalid container name".into());
         }
+        let context = format!("container={name} scope=provision");
+        let mut log = StartupLog::new(context.clone(), "package_preview");
         let preview = package.preview()?;
+        log.next("validate_settings");
         if !settings.matches_declaration(&preview.settings) {
             return Err("listener declarations must match agent.nix".into());
         }
@@ -413,6 +427,7 @@ impl RuntimeDriver for LocalNixos {
         if !root.is_absolute() {
             return Err("AGENTCLUSTER_INSTANCE_ROOT must be absolute".into());
         }
+        log.next("prepare_workspace");
         let workspace = workspace_path(&root, workspace_key)?;
         let output = if append_only_workspace() {
             if !crate::ids::valid_id(&id) {
@@ -438,6 +453,7 @@ impl RuntimeDriver for LocalNixos {
         } else {
             None
         };
+        log.next("build_inputs");
         let flake = system_flake(&flake_ref, system);
         let mut build_inputs = settings.build_inputs();
         if let Some(lst) = listener {
@@ -480,8 +496,10 @@ impl RuntimeDriver for LocalNixos {
         fs::create_dir_all(&artifact_dir)?;
         let artifact = artifact_dir.join(&revision);
         let system_path = if artifact.exists() {
+            log.next("cache_hit");
             artifact.canonicalize()?.to_string_lossy().into_owned()
         } else {
+            log.next("stage_build");
             let build_dir = root.join("staging").join(format!("{revision}-{id}"));
             fs::create_dir_all(&build_dir)?;
             for (name, content) in &package.files {
@@ -497,6 +515,7 @@ impl RuntimeDriver for LocalNixos {
             if let Some(service) = service_module {
                 fs::write(build_dir.join("engine-service.nix"), service)?;
             }
+            log.next("nix_build");
             let built = command(
                 "nix",
                 &[
@@ -513,6 +532,7 @@ impl RuntimeDriver for LocalNixos {
         if !system_path.starts_with("/nix/store/") || system_path.lines().count() != 1 {
             return Err("nix returned an invalid system path".into());
         }
+        log.next("container_create");
         command(
             "nixos-container",
             &[
@@ -524,6 +544,7 @@ impl RuntimeDriver for LocalNixos {
                 &bridge,
             ],
         )?;
+        log.next("prepare_ipc");
         let listener_ipc = listener.as_ref().map(|l| l.ipc_host_dir.as_path());
         if let Some(ipc) = listener_ipc {
             fs::create_dir_all(ipc)?;
@@ -531,28 +552,38 @@ impl RuntimeDriver for LocalNixos {
             fs::set_permissions(ipc, fs::Permissions::from_mode(0o755))?;
         }
         let unit = format!("container@{name}.service");
+        log.next("network_lock");
         let guard = user_network::lock(&network.cidr)?;
-        if let Err(err) = user_network::attach(
-            name,
-            network,
-            &bridge,
-            &workspace,
-            output.as_deref(),
-            listener_ipc,
-            settings,
-            if listener.is_some() {
-                None
-            } else {
-                llm_credential.as_ref()
-            },
-        )
-        .and_then(|_| self.set_limits(name, limits))
-        .and_then(|_| command("nixos-container", &["start", name]))
-        .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
-        .and_then(|_| verify_mounts(name, &workspace, output.as_deref(), listener_ipc))
-        {
+        let startup = (|| -> Result<(), RuntimeError> {
+            log.next("network_attach");
+            user_network::attach(
+                name,
+                network,
+                &bridge,
+                &workspace,
+                output.as_deref(),
+                listener_ipc,
+                settings,
+                if listener.is_some() {
+                    None
+                } else {
+                    llm_credential.as_ref()
+                },
+            )?;
+            log.next("set_limits");
+            self.set_limits(name, limits)?;
+            log.next("container_start");
+            command("nixos-container", &["start", name])?;
+            log.next("check_active");
+            command("systemctl", &["is-active", "--quiet", &unit])?;
+            log.next("verify_mounts");
+            verify_mounts(name, &workspace, output.as_deref(), listener_ipc)
+        })();
+        log.finish(startup.is_ok());
+        if let Err(err) = startup {
             drop(guard);
-            let _ = self.destroy(name);
+            let cleanup = StartupLog::new(context, "rollback_destroy");
+            cleanup.finish(self.destroy(name).is_ok());
             return Err(err);
         }
         Ok(Running {

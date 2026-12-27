@@ -953,12 +953,40 @@ async fn create_execution(
     Json(input): Json<CreateExecutionInput>,
 ) -> Result<(StatusCode, Json<ExecutionLeaseView>), Problem> {
     authorize(&headers, &state)?;
+    let mut input = input;
+    let run_id = input.run_id.get_or_insert_with(|| ids::ulid("run_"));
+    let mut log = crate::instance_runtime::StartupLog::new(
+        format!(
+            "run={} scope=execution",
+            if ids::valid_id(run_id) {
+                run_id.as_str()
+            } else {
+                "invalid"
+            }
+        ),
+        "db_lock",
+    );
     let prepared = {
         let mut db = lock_db(&state)?;
+        log.next("reap");
         let _ = scheduler::reap(&db);
+        log.next("reserve");
         scheduler::prepare_execution(&mut db, &input, state.ip_pool.as_deref())
             .map_err(Problem::from_failure)?
     };
+
+    eprintln!(
+        "instance_startup run={} instance={} container={} event=reserved mode={} deadline_unix={}",
+        prepared.run_id,
+        prepared.instance_id,
+        prepared.container_name,
+        if prepared.initial_limits.is_some() {
+            "new"
+        } else {
+            "reuse"
+        },
+        prepared.deadline
+    );
 
     if let Some(limits) = prepared.initial_limits {
         let driver = state.driver.clone();
@@ -979,9 +1007,11 @@ async fn create_execution(
             network: prepared.network.clone(),
             workspace_key: prepared.storage_key.clone(),
         };
+        log.next("provision");
         let provisioned = tokio::task::spawn_blocking(move || driver.provision(req)).await;
         match provisioned {
             Ok(Ok(running)) => {
+                log.next("mark_ready");
                 let db = lock_db(&state)?;
                 scheduler::mark_instance_ready(&db, &prepared.instance_id, &running.system_path)
                     .map_err(|_| Problem::internal())?;
@@ -1015,6 +1045,7 @@ async fn create_execution(
 
     let lease = match prepared.settings.llm.mode {
         LlmMode::Gateway => {
+            log.next("sign_token");
             let jti = ids::ulid("jti_");
             let claims = RunClaims {
                 iss: format!("agentcluster-node:{}", state.signer.node_id()),
@@ -1050,6 +1081,7 @@ async fn create_execution(
             let cname = prepared.container_name.clone();
             let rid = prepared.run_id.clone();
             let cidr = prepared.network.cidr.clone();
+            log.next("deliver_token");
             let delivered = tokio::task::spawn_blocking(move || {
                 driver.deliver_run_token(&cname, &rid, &jwt, &cidr)
             })
@@ -1076,6 +1108,7 @@ async fn create_execution(
                 }
             }
 
+            log.next("activate");
             let activated = {
                 let db = lock_db(&state)?;
                 scheduler::activate_execution(&db, &prepared.run_id, Some(&jti))
@@ -1097,6 +1130,7 @@ async fn create_execution(
             let driver = state.driver.clone();
             let cname = prepared.container_name.clone();
             let cidr = prepared.network.cidr.clone();
+            log.next("prepare_run");
             let ready =
                 tokio::task::spawn_blocking(move || driver.prepare_run(&cname, &cidr)).await;
             match ready {
@@ -1118,11 +1152,13 @@ async fn create_execution(
                     return Err(Problem::unavailable("准备容器运行环境任务异常中止"));
                 }
             }
+            log.next("activate");
             let db = lock_db(&state)?;
             scheduler::activate_execution(&db, &prepared.run_id, None)
                 .map_err(Problem::from_failure)?
         }
     };
+    log.finish(true);
     Ok((StatusCode::CREATED, Json(lease)))
 }
 
