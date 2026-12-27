@@ -151,6 +151,7 @@ pub(super) fn attach(
     network: &super::UserNetwork,
     bridge: &str,
     workspace: &std::path::Path,
+    output: Option<&std::path::Path>,
     settings: &super::Settings,
     llm_credential: Option<&ResolvedLlmCredential>,
 ) -> Result<(), RuntimeError> {
@@ -180,13 +181,33 @@ pub(super) fn attach(
     // Last assignment wins in systemd EnvironmentFile. Never start the guest
     // through the host namespace if the native launcher lacks this feature.
     let workspace = workspace.display();
+    let (binds, output_env) = if let Some(output) = output {
+        let target = format!("/workspace/out/{name}");
+        let options = if std::env::var("AGENTCLUSTER_WORKSPACE_IDMAP").as_deref() == Ok("1") {
+            "norbind,idmap"
+        } else {
+            "norbind"
+        };
+        (
+            format!(
+                "--bind-ro={workspace}:/workspace/shared:{options} --bind={}:{target}:{options}",
+                output.display()
+            ),
+            format!("AGENTCLUSTER_OUTPUT_DIR=\"{target}\"\n"),
+        )
+    } else {
+        (format!("--bind={workspace}:/workspace"), String::new())
+    };
     let links_dir = "/run/agentcluster-links";
     let env_file = format!("{links_dir}/{name}.env");
     fs::create_dir_all(links_dir)?;
     #[cfg(unix)]
     fs::set_permissions(links_dir, fs::Permissions::from_mode(0o700))?;
-    fs::write(&env_file, environment_file(settings, llm_credential))?;
-    body.push_str(&format!("\nPRIVATE_NETWORK=0\nHOST_BRIDGE=\nHOST_ADDRESS=\nLOCAL_ADDRESS=\nNETWORK_NAMESPACE_PATH=/run/netns/{ns}\nEXTRA_NSPAWN_FLAGS=\"--drop-capability=CAP_NET_ADMIN,CAP_NET_RAW --bind={workspace}:/workspace --bind-ro={env_file}:/opt/agentcluster.env\"\n"));
+    fs::write(
+        &env_file,
+        environment_file(settings, llm_credential) + &output_env,
+    )?;
+    body.push_str(&format!("\nPRIVATE_NETWORK=0\nHOST_BRIDGE=\nHOST_ADDRESS=\nLOCAL_ADDRESS=\nNETWORK_NAMESPACE_PATH=/run/netns/{ns}\nEXTRA_NSPAWN_FLAGS=\"--drop-capability=CAP_NET_ADMIN,CAP_NET_RAW {binds} --bind-ro={env_file}:/opt/agentcluster.env\"\n"));
     fs::write(config, body)?;
     ensure(ip, bridge, &network.tenant_id)?;
     fs::write(marker(name), cidr)?;

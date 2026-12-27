@@ -393,6 +393,10 @@ pub struct ExecutionStatusView {
     pub turn_goal: Option<String>,
     pub turn_model: Option<String>,
     pub output: Option<String>,
+    /// Published files, empty for runs without a recorded publication.
+    #[serde(default)]
+    #[schema(required = true)]
+    pub artifacts: Vec<crate::artifact_publish::PublishedArtifact>,
     pub error: Option<String>,
     pub created_at: i64,
     pub started_at: Option<i64>,
@@ -1464,6 +1468,13 @@ fn map_execution_status_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Execution
         created_at: r.get(19)?,
         started_at: r.get(20)?,
         ended_at: r.get(21)?,
+        artifacts: serde_json::from_str(&r.get::<_, String>(22)?).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                22,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?,
     })
 }
 
@@ -1496,7 +1507,7 @@ pub fn list_executions(
                 e.state, e.outcome, e.deadline,
                 e.token_delivered_at IS NOT NULL, e.token_removed_at IS NOT NULL,
                 e.turn_status, e.turn_goal, e.turn_model, e.output, e.error,
-                e.created_at, e.started_at, e.ended_at
+                e.created_at, e.started_at, e.ended_at, e.artifacts_json
          FROM executions e
          JOIN instances i ON i.instance_id = e.instance_id
          WHERE (?1 IS NULL OR e.tenant_id = ?1)
@@ -1924,7 +1935,7 @@ pub fn get_execution(db: &Connection, run_id: &str) -> Result<ExecutionStatusVie
                 e.state, e.outcome, e.deadline,
                 e.token_delivered_at IS NOT NULL, e.token_removed_at IS NOT NULL,
                 e.turn_status, e.turn_goal, e.turn_model, e.output, e.error,
-                e.created_at, e.started_at, e.ended_at
+                e.created_at, e.started_at, e.ended_at, e.artifacts_json
          FROM executions e
          JOIN instances i ON i.instance_id = e.instance_id
          WHERE e.run_id = ?1",

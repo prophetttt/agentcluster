@@ -678,6 +678,7 @@ async fn debug_console_revisions_personal_blueprints_and_lists() {
     let exec_list: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(exec_list["executions"].as_array().unwrap().len(), 1);
     assert_eq!(exec_list["executions"][0]["runId"], "run_bp_1");
+    assert_eq!(exec_list["executions"][0]["artifacts"], json!([]));
     assert_eq!(exec_list["executions"][0]["revisionId"], "rev_global_1");
     assert_eq!(exec_list["executions"][0]["blueprintKey"], "pb_custom_1");
     assert_eq!(
@@ -1678,6 +1679,7 @@ async fn pluggable_custom_agent_engine_executes_and_cancels_turns() {
         let exec: Value = serde_json::from_slice(&body).unwrap();
         if exec["state"] == "ended" {
             assert_eq!(exec["outcome"], "succeeded");
+            assert_eq!(exec["artifacts"], json!([]));
             assert_eq!(
                 exec["output"],
                 "claude[claude-sonnet-4-6@/workspace/runs/run_cl_1]: scrape https://a.test"
@@ -1688,6 +1690,48 @@ async fn pluggable_custom_agent_engine_executes_and_cancels_turns() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(succeeded, "custom engine turn 1 should succeed");
+
+    // Persisted manifests survive container cleanup and need no filesystem access on reads.
+    let manifest = json!([{
+        "originalName": "captions.srt",
+        "path": "/workspace/shared/published/run_cl_1/ac-example-123-unique.srt",
+        "sizeBytes": 512
+    }]);
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE executions SET artifacts_json = ?1 WHERE run_id = 'run_cl_1'",
+            [manifest.to_string()],
+        )
+        .unwrap();
+    let (_, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/internal/v1/executions/run_cl_1",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["artifacts"],
+        manifest
+    );
+    let (_, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/internal/v1/executions?tenantId=ten_eng",
+        Some(token),
+        None,
+    )
+    .await;
+    let list: Value = serde_json::from_slice(&body).unwrap();
+    let item = list["executions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["runId"] == "run_cl_1")
+        .unwrap();
+    assert_eq!(item["artifacts"], manifest);
 
     // Cancel run_cl_2 while it is executing and verify cooperative cancellation completes.
     let (status, _, _) = send(
@@ -1713,6 +1757,7 @@ async fn pluggable_custom_agent_engine_executes_and_cancels_turns() {
         let exec: Value = serde_json::from_slice(&body).unwrap();
         if exec["state"] == "ended" {
             assert_eq!(exec["outcome"], "cancelled");
+            assert_eq!(exec["artifacts"], json!([]));
             cancelled = true;
             break;
         }

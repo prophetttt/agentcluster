@@ -1,3 +1,4 @@
+pub mod artifact_publish;
 pub mod blueprint;
 pub mod engine;
 pub use engine::codex;

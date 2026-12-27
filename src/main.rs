@@ -1,4 +1,4 @@
-use agentcluster::{blueprint, node_api, ownership};
+use agentcluster::{artifact_publish, blueprint, node_api, ownership};
 use std::{env, error::Error, path::Path};
 
 #[tokio::main]
@@ -6,7 +6,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let command = args
         .next()
-        .ok_or("usage: agentcluster serve|control|pack|openapi [options]")?;
+        .ok_or("usage: agentcluster serve|control|pack|openapi|publish [options]")?;
+
+    if command == "publish" {
+        const USAGE: &str = "usage: agentcluster publish DIRECTORY CONTAINER_ID EXTENSION < input";
+        let directory = args.next().ok_or(USAGE)?;
+        let container_id = args.next().ok_or(USAGE)?;
+        let extension = args.next().ok_or(USAGE)?;
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let path = artifact_publish::publish_readonly(
+            Path::new(&directory),
+            &container_id,
+            &extension,
+            std::io::stdin().lock(),
+        )?;
+        println!("{}", path.display());
+        return Ok(());
+    }
 
     if command == "openapi" {
         if args.next().is_some() {
@@ -25,7 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if !matches!(command.as_str(), "serve" | "control") {
-        return Err("usage: agentcluster serve|control|pack|openapi [options]".into());
+        return Err("usage: agentcluster serve|control|pack|openapi|publish [options]".into());
     }
 
     let mut host = "0.0.0.0".to_owned();

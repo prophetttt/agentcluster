@@ -7,6 +7,7 @@ use super::{
     TenantNetworkView, TurnInput, WorkspaceListQuery,
 };
 use crate::{
+    artifact_publish::PublishedArtifact,
     blueprint::{Build, Engine, Llm, LlmMode, Metadata, Package, Preview},
     problem::Problem,
     resources::{Limits, Quota, TenantResourcesView},
@@ -498,6 +499,7 @@ fn submit_turn() {}
         CreateExecutionInput,
         ExecutionLeaseView,
         ExecutionStatusView,
+        PublishedArtifact,
         ExecutionListView,
         TurnInput
     ))

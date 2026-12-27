@@ -39,6 +39,15 @@ fn command(program: &str, args: &[&str]) -> Result<String, RuntimeError> {
 // nixos-container run starts a PAM login via su. Service management and
 // credential maintenance need no login session or shell environment.
 fn guest_command(name: &str, tool: &str, args: &[&str]) -> Result<String, RuntimeError> {
+    guest_command_as(name, None, tool, args)
+}
+
+fn guest_command_as(
+    name: &str,
+    uid: Option<&str>,
+    tool: &str,
+    args: &[&str],
+) -> Result<String, RuntimeError> {
     let machine = format!("--machine={name}");
     let executable = format!("/run/current-system/sw/bin/{tool}");
     let mut flags = vec![
@@ -48,9 +57,9 @@ fn guest_command(name: &str, tool: &str, args: &[&str]) -> Result<String, Runtim
         "--collect",
         "--pipe",
         "--setenv=PATH=/run/current-system/sw/bin",
-        "--",
-        &executable,
     ];
+    flags.extend(uid);
+    flags.extend(["--", &executable]);
     flags.extend_from_slice(args);
     command("systemd-run", &flags).map_err(|err| format!("container {name}: {tool}: {err}").into())
 }
@@ -160,6 +169,13 @@ pub trait RuntimeDriver: Send + Sync {
     fn start_service(&self, name: &str, unit: &str) -> Result<PathBuf, RuntimeError>;
     fn service_exit(&self, name: &str, unit: &str) -> Option<&'static str>;
     fn stop_service(&self, name: &str, unit: &str) -> Result<(), RuntimeError>;
+    fn prepare_artifact_output(
+        &self,
+        _name: &str,
+        _run_id: &str,
+    ) -> Result<Option<String>, RuntimeError> {
+        Ok(None)
+    }
 }
 
 fn workspace_path(root: &std::path::Path, key: &str) -> Result<PathBuf, RuntimeError> {
@@ -191,7 +207,11 @@ fn workspace_path(root: &std::path::Path, key: &str) -> Result<PathBuf, RuntimeE
     Ok(path)
 }
 // Check the actual mount sources before the scheduler can issue a Run.
-fn verify_mounts(name: &str, workspace: &std::path::Path) -> Result<(), RuntimeError> {
+fn verify_mounts(
+    name: &str,
+    workspace: &std::path::Path,
+    output: Option<&std::path::Path>,
+) -> Result<(), RuntimeError> {
     use std::os::unix::fs::MetadataExt;
     let pid = command(
         "machinectl",
@@ -200,16 +220,56 @@ fn verify_mounts(name: &str, workspace: &std::path::Path) -> Result<(), RuntimeE
     .parse::<u32>()?;
     let root = PathBuf::from(format!("/proc/{pid}/root"));
     let env = PathBuf::from(format!("/run/agentcluster-links/{name}.env"));
-    for (host, guest) in [
-        (workspace, "workspace"),
-        (env.as_path(), "opt/agentcluster.env"),
-    ] {
+    let shared = if output.is_some() {
+        "workspace/shared"
+    } else {
+        "workspace"
+    };
+    let output_target = format!("workspace/out/{name}");
+    let mounts = [(workspace, shared), (env.as_path(), "opt/agentcluster.env")];
+    for (host, guest) in mounts
+        .into_iter()
+        .chain(output.map(|dir| (dir, output_target.as_str())))
+    {
         let a = fs::metadata(host)?;
         let b = fs::metadata(root.join(guest))?;
         if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
             return Err(format!("incorrect guest mount: /{guest}").into());
         }
     }
+    Ok(())
+}
+
+pub(crate) fn append_only_workspace() -> bool {
+    std::env::var("AGENTCLUSTER_WORKSPACE_MODE").as_deref() == Ok("append-only")
+}
+
+fn verify_append_only_access(name: &str) -> Result<(), RuntimeError> {
+    let pid = command(
+        "machinectl",
+        &["show", name, "--property=Leader", "--value"],
+    )?
+    .parse::<u32>()?;
+    let mounts = fs::read_to_string(format!("/proc/{pid}/mountinfo"))?;
+    let output = format!("/workspace/out/{name}");
+    for (target, mode) in [("/workspace/shared", "ro"), (output.as_str(), "rw")] {
+        let modes: Vec<_> = mounts
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace().skip(4);
+                let mount_point = fields.next()?;
+                (mount_point == target).then(|| fields.next()).flatten()
+            })
+            .collect();
+        if modes.len() != 1 || !modes[0].split(',').any(|option| option == mode) {
+            return Err(format!("expected {mode} guest mount at {target}").into());
+        }
+    }
+    let agent = Some("--uid=agent");
+    guest_command_as(name, agent, "test", &["-r", "/workspace/shared"])?;
+    guest_command_as(name, agent, "test", &["-x", "/workspace/shared"])?;
+    guest_command_as(name, agent, "test", &["-w", &output])?;
+    guest_command_as(name, agent, "test", &["-x", &output])?;
     Ok(())
 }
 fn prepare_guest_run_env(name: &str, assigned_cidr: &str) -> Result<(), RuntimeError> {
@@ -247,6 +307,9 @@ fn prepare_guest_run_env(name: &str, assigned_cidr: &str) -> Result<(), RuntimeE
     }
     if let Some(err) = last_err {
         return Err(err);
+    }
+    if append_only_workspace() {
+        verify_append_only_access(name)?;
     }
     // Keep the control DB on the host. Publish only this instance's
     // non-secret allocation, including after a guest /run reset.
@@ -338,6 +401,30 @@ impl RuntimeDriver for LocalNixos {
             return Err("AGENTCLUSTER_INSTANCE_ROOT must be absolute".into());
         }
         let workspace = workspace_path(&root, workspace_key)?;
+        let output = if append_only_workspace() {
+            if !crate::ids::valid_id(&id) {
+                return Err("invalid instance ID".into());
+            }
+            let permissions = fs::metadata(&workspace)?.permissions();
+            fs::set_permissions(
+                &workspace,
+                fs::Permissions::from_mode(permissions.mode() | 0o1000),
+            )?;
+            let base = root.canonicalize()?.join("workspace-outputs");
+            if base.is_symlink() {
+                return Err("invalid workspace output root".into());
+            }
+            fs::create_dir_all(&base)?;
+            let output = base.join(&id);
+            fs::create_dir(&output)?;
+            command(
+                "install",
+                &["-d", "-m", "0700", "-o", "1000", output.to_str().unwrap()],
+            )?;
+            Some(output)
+        } else {
+            None
+        };
         let flake = system_flake(&flake_ref, system);
         let mut build_inputs = settings.build_inputs();
         if service_module.is_some() {
@@ -424,13 +511,14 @@ impl RuntimeDriver for LocalNixos {
             network,
             &bridge,
             &workspace,
+            output.as_deref(),
             settings,
             llm_credential.as_ref(),
         )
         .and_then(|_| self.set_limits(name, limits))
         .and_then(|_| command("nixos-container", &["start", name]))
         .and_then(|_| command("systemctl", &["is-active", "--quiet", &unit]))
-        .and_then(|_| verify_mounts(name, &workspace))
+        .and_then(|_| verify_mounts(name, &workspace, output.as_deref()))
         {
             drop(guard);
             let _ = self.destroy(name);
@@ -566,6 +654,16 @@ impl RuntimeDriver for LocalNixos {
 
     fn ensure_run_workdir(&self, name: &str, run_id: &str) -> Result<String, RuntimeError> {
         run_token_path(run_id)?;
+        if append_only_workspace() {
+            let run_dir = format!("/workspace/out/{name}/runs/{run_id}");
+            guest_command_as(
+                name,
+                Some("--uid=agent"),
+                "install",
+                &["-d", "-m", "0700", &run_dir],
+            )?;
+            return Ok(run_dir);
+        }
         let run_dir = format!("/workspace/runs/{run_id}");
         guest_command(
             name,
@@ -583,6 +681,24 @@ impl RuntimeDriver for LocalNixos {
             ],
         )?;
         Ok(run_dir)
+    }
+
+    fn prepare_artifact_output(
+        &self,
+        name: &str,
+        run_id: &str,
+    ) -> Result<Option<String>, RuntimeError> {
+        if !append_only_workspace() {
+            return Ok(None);
+        }
+        let path = format!("{}/artifacts", self.ensure_run_workdir(name, run_id)?);
+        guest_command_as(
+            name,
+            Some("--uid=agent"),
+            "install",
+            &["-d", "-m", "0700", &path],
+        )?;
+        Ok(Some(path))
     }
 
     fn start_service(&self, name: &str, unit: &str) -> Result<PathBuf, RuntimeError> {

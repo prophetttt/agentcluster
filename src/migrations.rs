@@ -19,6 +19,10 @@ const SCRIPTS: &[(&str, &str)] = &[
         "0004_concurrent_executions",
         include_str!("../migrations/0004_concurrent_executions.sql"),
     ),
+    (
+        "0005_run_artifacts",
+        include_str!("../migrations/0005_run_artifacts.sql"),
+    ),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

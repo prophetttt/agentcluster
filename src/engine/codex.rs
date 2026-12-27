@@ -306,7 +306,7 @@ fn thread_start_params(
     let mut params = json!({
         "cwd": cwd,
         "approvalPolicy": "never",
-        "sandbox": "workspace-write",
+        "sandbox": "danger-full-access",
         "ephemeral": true
     });
     if let Some(m) = model {
@@ -589,6 +589,8 @@ mod tests {
                     }
                     "thread/start" => {
                         assert_eq!(msg["params"]["cwd"], "/workspace/runs/run_1");
+                        assert_eq!(msg["params"]["sandbox"], "danger-full-access");
+                        assert_eq!(msg["params"]["approvalPolicy"], "never");
                         assert_eq!(
                             msg["params"]["config"]["model_providers.cluster.experimental_bearer_token"],
                             "jwt-1"

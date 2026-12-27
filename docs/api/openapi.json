@@ -1666,9 +1666,17 @@
           "deadline",
           "tokenDelivered",
           "tokenRemoved",
+          "artifacts",
           "createdAt"
         ],
         "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublishedArtifact"
+            },
+            "description": "Published files, empty for runs without a recorded publication."
+          },
           "assignedCidr": {
             "type": "string"
           },
@@ -2356,6 +2364,30 @@
           },
           "type": {
             "type": "string"
+          }
+        }
+      },
+      "PublishedArtifact": {
+        "type": "object",
+        "required": [
+          "originalName",
+          "path",
+          "sizeBytes"
+        ],
+        "properties": {
+          "originalName": {
+            "type": "string",
+            "description": "Original producer filename, for display only."
+          },
+          "path": {
+            "type": "string",
+            "description": "Read-only absolute path inside containers sharing this workspace."
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "File length at publication.",
+            "minimum": 0
           }
         }
       },

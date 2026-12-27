@@ -18,6 +18,8 @@ struct TurnRow {
     deadline: i64,
     inst_state: String,
     token_delivered: bool,
+    instance_id: String,
+    storage_key: String,
 }
 
 #[derive(Clone)]
@@ -25,6 +27,8 @@ struct Job {
     engine: Arc<dyn AgentEngine>,
     request: TurnRequest,
     has_run_token: bool,
+    instance_id: String,
+    storage_key: String,
 }
 
 pub(super) async fn submit(
@@ -50,7 +54,7 @@ pub(super) async fn submit(
             .query_row(
                 "SELECT i.container_name, i.tenant_id, r.engine_type, r.engine_executable,
                         i.runtime_settings, e.state, e.deadline, i.state,
-                        e.token_delivered_at IS NOT NULL
+                        e.token_delivered_at IS NOT NULL, i.instance_id, i.storage_key
                  FROM executions e
                  JOIN instances i ON i.instance_id = e.instance_id
                  JOIN revision_cache r ON r.revision_id = i.revision_id
@@ -67,6 +71,8 @@ pub(super) async fn submit(
                         deadline: r.get(6)?,
                         inst_state: r.get(7)?,
                         token_delivered: r.get(8)?,
+                        instance_id: r.get(9)?,
+                        storage_key: r.get(10)?,
                     })
                 },
             )
@@ -82,6 +88,8 @@ pub(super) async fn submit(
             deadline,
             inst_state,
             token_delivered,
+            instance_id,
+            storage_key,
         }) = row
         else {
             return Err(Problem::not_found("执行不存在或凭证尚未投递"));
@@ -151,6 +159,8 @@ pub(super) async fn submit(
                 shared_instance,
             },
             has_run_token,
+            instance_id,
+            storage_key,
         }
     };
 
@@ -190,17 +200,31 @@ fn check_active(state: &NodeApp, run_id: &str) -> Result<(), &'static str> {
     }
 }
 
-async fn execute(state: &NodeApp, job: &Job) -> Result<String, String> {
+async fn execute(state: &NodeApp, job: &Job) -> Result<(String, bool), String> {
     check_active(state, &job.request.run_id).map_err(str::to_owned)?;
+    let driver = state.driver.clone();
+    let mut request = job.request.clone();
+    let name = request.container_name.clone();
+    let run_id = request.run_id.clone();
+    let artifact_output =
+        tokio::task::spawn_blocking(move || driver.prepare_artifact_output(&name, &run_id))
+            .await
+            .map_err(|_| "artifact directory preparation interrupted".to_owned())?
+            .map_err(|err| format!("artifact directory preparation failed: {err}"))?;
+    if let Some(path) = &artifact_output {
+        request.goal = format!(
+            "Workspace input files are under /workspace/shared. Place completed deliverables as regular files directly in {path}. The runtime publishes files from that directory automatically after a successful turn. Keep intermediate files elsewhere.\n\n{}",
+            request.goal
+        );
+    }
+    check_active(state, &request.run_id).map_err(str::to_owned)?;
     let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
-    let work = job
-        .engine
-        .execute_turn(&state.driver, &job.request, abort_rx);
+    let work = job.engine.execute_turn(&state.driver, &request, abort_rx);
     tokio::pin!(work);
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
-            res = &mut work => return res,
+            res = &mut work => return res.map(|output| (output, artifact_output.is_some())),
             _ = poll.tick() => {
                 if let Err(reason) = check_active(state, &job.request.run_id) {
                     let _ = abort_tx.send(true);
@@ -212,7 +236,7 @@ async fn execute(state: &NodeApp, job: &Job) -> Result<String, String> {
     }
 }
 
-async fn finish(state: Arc<NodeApp>, job: Job, result: Result<String, String>) {
+async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), String>) {
     let handle = job.request.handle();
     if let Err(err) = job.engine.cleanup_turn(&state.driver, &handle).await {
         eprintln!(
@@ -233,6 +257,33 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<String, String>) {
         false
     };
 
+    let staged = if matches!(&result, Ok((_, true))) {
+        let root = state.instance_root.clone();
+        let name = handle.container_name.clone();
+        let run_id = handle.run_id.clone();
+        let instance_id = job.instance_id;
+        let storage_key = job.storage_key;
+        if let Err(reason) = check_active(&state, &handle.run_id) {
+            Err(reason.to_owned())
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let root = root.ok_or_else(|| std::io::Error::other("missing instance root"))?;
+                crate::artifact_publish::stage_run(
+                    &root,
+                    &instance_id,
+                    &storage_key,
+                    &name,
+                    &run_id,
+                )
+            })
+            .await
+            .map_err(|_| "artifact collection interrupted".to_owned())
+            .and_then(|result| result.map_err(|err| format!("artifact collection failed: {err}")))
+        }
+    } else {
+        Ok(None)
+    };
+
     if let Ok(db) = state.db.lock() {
         if removed {
             let _ = scheduler::mark_token_removed(&db, &handle.run_id);
@@ -244,6 +295,20 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<String, String>) {
                 |r| r.get(0),
             )
             .ok();
+        let mut artifacts_json = String::from("[]");
+        let mut result = result.map(|(text, _)| text);
+        if current.as_deref() == Some("executing") {
+            result = result.and_then(|text| {
+                if let Some(staged) = staged? {
+                    let artifacts = staged
+                        .commit()
+                        .map_err(|err| format!("artifact publication failed: {err}"))?;
+                    artifacts_json = serde_json::to_string(&artifacts)
+                        .map_err(|err| format!("artifact manifest failed: {err}"))?;
+                }
+                Ok(text)
+            });
+        }
         let (status, output, error) = match (current.as_deref(), result) {
             (Some("stopping"), _) => ("cancelled", None, None),
             (_, Err(ref err)) if err == "cancelled" => ("cancelled", None, None),
@@ -253,13 +318,18 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<String, String>) {
             (_, Ok(text)) => ("succeeded", Some(text), None),
             (_, Err(err)) => ("failed", None, Some(err)),
         };
-        let _ = db.execute(
+        if let Err(err) = db.execute(
             "UPDATE executions
              SET state = 'ended', outcome = ?1, turn_status = ?1,
-                 output = ?2, error = ?3, ended_at = unixepoch()
+                 output = ?2, error = ?3, ended_at = unixepoch(), artifacts_json = ?5
              WHERE run_id = ?4 AND ended_at IS NULL",
-            params![status, output, error, handle.run_id],
-        );
+            params![status, output, error, handle.run_id, artifacts_json],
+        ) {
+            eprintln!(
+                "failed to record terminal state for {}: {err}",
+                handle.run_id
+            );
+        }
     }
     state.cleanup.notify_one();
 }
