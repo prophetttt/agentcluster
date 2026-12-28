@@ -5,8 +5,7 @@
     systems = [ "x86_64-linux" "aarch64-linux" ];
     eachSystem = nixpkgs.lib.genAttrs systems;
   in {
-    lib.mkAgentContainer = import ./nix/mk-agent-container.nix;
-    lib.mkAgent = import ./nix/mk-agent.nix;
+    lib.mkEnvironment = import ./nix/mk-environment.nix;
     packages = eachSystem (system: let
       pkgs = import nixpkgs { inherit system; };
       runtime = pkgs.rustPlatform.buildRustPackage {
@@ -40,7 +39,7 @@
       };
       tests = pkgs.mkShell {
         inputsFrom = [ default ];
-        packages = [ pkgs.clippy pkgs.codex pkgs.bubblewrap pkgs.jq pkgs.iproute2 ];
+        packages = [ pkgs.clippy pkgs.jq pkgs.iproute2 ];
       };
     });
     checks = eachSystem (system: let
@@ -48,9 +47,8 @@
     in {
       runtime = self.packages.${system}.agentcluster;
     } // (import ./tests/nix/checks.nix {
-      inherit pkgs nixpkgs system;
-      mkAgent = self.lib.mkAgent;
-      mkAgentContainer = self.lib.mkAgentContainer;
+      inherit pkgs;
+      mkEnvironment = self.lib.mkEnvironment;
     }));
   };
 }

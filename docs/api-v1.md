@@ -1,5 +1,7 @@
 # API v1 清单
 
+> 历史规划清单。当前 Rust 节点仅实现 [环境 OpenAPI](api/openapi.json) 中列出的接口，接入流程见 [ADR 0017](adr/0017-stateless-execution-environments.md)。
+
 本文是 [ADR 0012](adr/0012-api-contract.md) 的接口清单，用作实现 OpenAPI 的任务表。实现完成后，以生成的 `docs/api/openapi.json` 为准，本文只保留路径、状态和语义说明。
 
 状态标记：**保留**（形状不变，只迁移前缀）、**修改**（已有，需要改形状或语义）、**新增**、**废弃**。

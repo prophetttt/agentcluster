@@ -16,20 +16,8 @@ Nix modules, or container runtime), and potential impact.
 - Current container isolation uses NixOS shared-kernel containers
   (`nixos-container`). It is not designed to provide VM-level isolation against
   untrusted kernel exploits.
-- Files packaged into an Agent Nix bundle enter `/nix/store` and must be treated
-  as public. Secrets must only be declared by reference and stored in SQLite or
-  runtime environment variables.
-- Bind the control plane (`--host 127.0.0.1`) and restrict `MODEL_GATEWAY_HOST`
-  to the container bridge or firewall it appropriately in production.
-- In `runtime` LLM mode, the container connects directly to the user-supplied
-  `apiUrl`, so host firewall rules on `br-agent` must block egress to host
-  management ports, link-local metadata (`169.254.169.254`), and private
-  internal subnets. `/opt/agentcluster.env` is currently readable by UID 1000
-  inside the container (even though Codex excludes the key from tool sub-shells),
-  and `api_key` values are stored in the node-local SQLite `llm_credentials`
-  table.
-- In `builtin` LLM mode, personal account sessions (such as ChatGPT or AGY
-  OAuth credentials) live inside `/home/agent`. Only attach sensitive workspaces
-  and personal accounts to audited, trusted blueprints. See
-  [ADR 0013](docs/adr/0013-llm-modes-and-security-boundaries.md) for the full
-  comparison and hardening roadmap.
+- Treat Nix inputs, tool arguments, package manifests and visible workspace data as public to the Run. Do not include raw credentials.
+- Keep the management port on loopback behind an authenticated tunnel. A node token controls all tenants. A stdio token grants Shell access to one Run. Protect both from models and logs.
+- Containers of the same tenant share a network namespace. Restrict egress to management endpoints, private services and cloud metadata. Keep authenticated browsers and debug ports outside the guest network.
+- The external credential broker enforces grant scope, origin and one-time use. Never mount browser profiles or key files into a tool container.
+- Back up old databases and restrict access to retired deployment directories. Upgrading does not erase credentials in previous databases, backups or signing-key files.

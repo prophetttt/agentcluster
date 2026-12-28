@@ -23,7 +23,7 @@ pub fn parse(source: &str) -> Result<Value> {
 }
 
 fn is_package_field(field: &str) -> bool {
-    matches!(field, "engine.package" | "software")
+    matches!(field, "software" | "stdioMcp.package")
 }
 
 fn insert_nested(
@@ -101,14 +101,7 @@ fn read(expr: Expr, field: &str, depth: usize) -> Result<Value> {
             .map(nested)
             .collect::<Result<_>>()
             .map(Value::Array),
-        Expr::Str(_)
-            if is_package_field(field)
-                || matches!(field, "engine.instructions" | "skills.source") =>
-        {
-            Err(format!(
-                "{field} 需要 pkgs 软件包或包内相对路径，不能使用字符串"
-            ))
-        }
+        Expr::Str(_) if is_package_field(field) => Err(format!("{field} 需要 pkgs 软件包")),
         Expr::Str(s) => {
             let mut value = String::new();
             for part in s.normalized_parts() {
@@ -124,16 +117,6 @@ fn read(expr: Expr, field: &str, depth: usize) -> Result<Value> {
         }
         Expr::Ident(i) if matches!(i.to_string().as_str(), "true" | "false" | "null") => {
             serde_json::from_str(&i.to_string()).map_err(|e| e.to_string())
-        }
-        Expr::Path(p)
-            if matches!(field, "engine.instructions" | "skills.source")
-                || field.starts_with("lifecycle.") =>
-        {
-            let path = p.to_string();
-            if !path.starts_with("./") || path.contains('$') {
-                return Err(format!("{field} 需要包内相对路径"));
-            }
-            Ok(Value::String(path))
         }
         Expr::Select(sel)
             if is_package_field(field)

@@ -1,5 +1,7 @@
 # 0013 LLM 模式分层与安全边界
 
+> 本文记录已移除的节点模型接入方案。当前边界见 [ADR 0017](0017-stateless-execution-environments.md)。
+
 2026-12-24 确定。Agentcluster 在节点运行时支持三种 LLM 接入模式：`gateway`、`runtime`、`builtin`，定义在 `src/blueprint/mod.rs` 的 `LlmMode` 枚举与 `nix/agent-module.nix` 的 `llm.mode` 选项中。
 
 ## 设计思想

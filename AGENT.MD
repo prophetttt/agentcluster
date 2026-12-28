@@ -1,35 +1,17 @@
 # Agentcluster 项目约定
 
-## 当前定位
+本仓库只提供 [ADR 0017](docs/adr/0017-stateless-execution-environments.md) 定义的无状态执行环境。每个 Run 独占一份临时容器。模型、对话、会话恢复、Skills、HTTP MCP 和任务编排归外部 Harness。个人凭证由独立服务托管，节点只转发授权引用。
 
-本仓库已精简为面向多台 NixOS 宿主机的 **NixOS Runtime Node Agent**（单机运行时节点服务），只负责：
+## 模块
 
-- 管理本机 `local_workspaces` 目录绑定与 `epoch` 防脑裂校验；
-- 维护本机 `br-agent` 上的租户私网 `/32` IPv4、共享 netns 和端口预留；
-- 构建并缓存 NixOS `agent.nix` 角色包镜像，按需启停、复用与回收 `nixos-container` 容器；
-- 通过本机 Ed25519 私钥签发短期 Run JWT 并投递到容器内 `/run/agentcluster/runs/<runId>.token`，同时对外暴露 `/internal/v1/jwks.json` 供远端 LLM Stream 网关验签；
-- 通过 systemd 与 Unix Socket 驱动容器内的 `codex-agent@<runId>.service` 执行单回合指令。
+- `src/blueprint/` 静态解析单文件 v2 声明，`nix/mk-environment.nix` 构建软件与 stdio MCP。
+- `src/node_api.rs`、`src/node_api/environments.rs` 和 `src/stdio_client.rs` 实现管理接口和租约级 stdio。更新契约时执行 `cargo run --locked -- openapi > docs/api/openapi.json`。
+- `src/scheduler.rs`、`src/resources.rs`、`src/network.rs` 管理代次、租约、实例和租户配额。节点状态由 `src/migrations.rs` 和 `migrations/` 维护。
+- `src/instance_runtime.rs` 驱动 NixOS 容器，`src/artifact_publish.rs` 发布产物，`src/outbox.rs` 可靠投递终态事件。
 
-用户认证（Auth）、全局项目/任务编排（Central Control Plane / Router）、上游 API 密钥与流式转发（LLM Stream Gateway）以及管理前端均拆到独立微服务和各自数据库中，本仓库不再包含这些模块。
+## 安全边界
 
-## 模块结构
-
-- `src/main.rs`：CLI 入口，支持 `serve`（保留 `control` 别名）、`pack`、`openapi`、`publish`。
-- `src/node_api.rs`、`src/node_api/turns.rs`、`src/node_api/openapi.rs`：节点内部 HTTP API（`/healthz`、`/internal/v1/**`）与 OpenAPI 3.1 文档生成。
-- `src/outbox.rs`：`run.ended.v1` 持久化发件箱与退避重投（[ADR 0014](docs/adr/0014-event-triggers-and-resident-listeners.md)）。
-- `src/run_token.rs`：节点级 Ed25519 密钥持久化、RFC 8037 JWKS 与 Run JWT 签发/验签。
-- `src/migrations.rs`、`migrations/0001_node_runtime.sql`..`0007_retire_listeners.sql`：统一使用 `rusqlite` 管理的本机 SQLite `STRICT` 表（含 `node_meta`、Run 完成事件发件箱。外部订阅由 Java Trigger Service 管理）。
-- `src/scheduler.rs`、`src/network.rs`、`src/resources.rs`：工作区 `epoch` 校验、角色包缓存、容器池复用、租户私网 IP/端口互斥、cgroup 配额与运行时扩容。
-- `src/instance_runtime.rs`、`src/instance_runtime/user_network.rs`、`src/codex-service.nix`、`src/engine/`：NixOS 容器驱动、网络命名空间挂载、凭证投递与可插拔 Agent Engine 客户端。
-
-## 安全与约束
-
-- 平台 LLM Gateway 的上游供应商 API 凭证永不进入本节点、SQLite 或 Nix store。
-- `runtime` 模式的用户自带 LLM API 凭证仅存于本机 SQLite `llm_credentials` 表（按租户隔离），永不进入 `agent.nix` 或 Nix store。
-- 节点 HTTP 响应永不返回原始 Run JWT 或明文 `apiKey`（凭证接口仅返回脱敏 `apiKeyHint`）。
-- 三种 LLM 模式（`gateway`、`runtime`、`builtin`）的设计思想与攻击面边界见 [ADR 0013](docs/adr/0013-llm-modes-and-security-boundaries.md)。
-- `AGENTCLUSTER_NODE_KEY_FILE` 保存 Ed25519 PKCS#8 私钥（`0600`），`/internal/v1/jwks.json` 只暴露公钥。
-- 停机维护前调用 `PUT /internal/v1/node/drain` 设为 `draining: true`，拒绝接新执行并等本地 `activeExecutions` 归零。
+共享工作区必须只读。租约令牌不得写入容器、日志或模型上下文。环境包、Nix store、工作区和 Shell 不得接收用户原始凭据。管理请求必须认证。维护前排空节点。
 
 ## 验证
 

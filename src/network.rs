@@ -1,5 +1,5 @@
-//! Node-local tenant IPv4 (/32) assignments and per-instance listener reservations.
-use crate::{blueprint::Settings, ids::valid_id, problem::Failure};
+//! Node-local tenant IPv4 (/32) assignments.
+use crate::{ids::valid_id, problem::Failure};
 use ipnet::Ipv4Net;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::net::Ipv4Addr;
@@ -111,29 +111,6 @@ pub(crate) fn allocate(
         params![next, tenant_id],
     )?;
     assigned(tx, tenant_id)?.ok_or(Failure::Storage)
-}
-
-pub(crate) fn reserve_ports(
-    tx: &Connection,
-    tenant_id: &str,
-    instance_id: &str,
-    settings: &Settings,
-) -> Result<(), Failure> {
-    for p in &settings.network.ports {
-        if !matches!(p.protocol.as_str(), "tcp" | "udp") || p.container == 0 {
-            return Err(Failure::Invalid);
-        }
-        let inserted = tx.execute(
-            "INSERT INTO instance_ports(tenant_id, protocol, port, instance_id)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(tenant_id, protocol, port) DO NOTHING",
-            params![tenant_id, p.protocol, p.container, instance_id],
-        )?;
-        if inserted == 0 {
-            return Err(Failure::Conflict);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

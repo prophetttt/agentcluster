@@ -1,24 +1,19 @@
 //! OpenAPI 3.1 contract for the NixOS runtime node agent (`/internal/v1/...`).
 #![allow(dead_code)]
-
+use super::environments::{Action, CredentialAction, EnvironmentLease};
 use super::{
-    DrainInput, ExecutionListQuery, LlmCredentialListQuery, NodeStatusView, OutboxListQuery,
-    PersonalBlueprintListQuery, PutRevisionInput, RetireInput, RetireResultView, SetNetworkInput,
-    TenantNetworkView, TurnInput, WorkspaceListQuery,
+    DrainInput, NodeStatusView, OutboxListQuery, RetireInput, RetireResultView, SetNetworkInput,
+    TenantNetworkView, WorkspaceListQuery,
 };
 use crate::{
     artifact_publish::PublishedArtifact,
-    blueprint::{Build, Engine, Llm, LlmMode, Metadata, Package, Preview},
+    blueprint::Package,
     outbox::{OutboxEventView, OutboxListView, OutboxQueue},
     problem::Problem,
     resources::{Limits, Quota, TenantResourcesView},
-    run_token::{Jwk, Jwks},
     scheduler::{
-        CreateExecutionInput, ExecutionLeaseView, ExecutionListView, ExecutionStatusView,
-        LlmCredentialListView, LlmCredentialView, LlmWireApi, NodeStats, PersonalBlueprintListView,
-        PersonalBlueprintView, PutLlmCredentialInput, PutPersonalBlueprintInput,
-        RevisionDetailView, RevisionListView, RevisionSummaryView, RevisionView,
-        UpsertWorkspaceInput, WorkspaceListView, WorkspaceView,
+        EnvironmentInput, EnvironmentStatus, NodeStats, UpsertWorkspaceInput, WorkspaceListView,
+        WorkspaceView,
     },
 };
 use utoipa::{
@@ -45,14 +40,6 @@ impl Modify for SecurityAddon {
 
 #[utoipa::path(get, path = "/healthz", tag = "node", responses((status = 200, description = "Node agent liveness")))]
 fn healthz() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/jwks.json",
-    tag = "node",
-    responses((status = 200, description = "Ed25519 JWKS for verifying Run JWTs at the LLM Gateway", body = Jwks))
-)]
-fn jwks() {}
 
 #[utoipa::path(
     get,
@@ -187,173 +174,6 @@ fn put_quota() {}
 fn resize_instance() {}
 
 #[utoipa::path(
-    get,
-    path = "/internal/v1/revisions",
-    tag = "revisions",
-    security(("node_bearer" = [])),
-    responses((status = 200, body = RevisionListView))
-)]
-fn list_revisions() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/revisions/{revisionId}",
-    tag = "revisions",
-    security(("node_bearer" = [])),
-    params(("revisionId" = String, Path)),
-    responses(
-        (status = 200, body = RevisionDetailView),
-        (status = 404, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn get_revision() {}
-
-#[utoipa::path(
-    post,
-    path = "/internal/v1/revisions/preview",
-    tag = "revisions",
-    security(("node_bearer" = [])),
-    request_body = Package,
-    responses(
-        (status = 200, body = Preview),
-        (status = 422, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn preview_revision() {}
-
-#[utoipa::path(
-    put,
-    path = "/internal/v1/revisions/{revisionId}",
-    tag = "revisions",
-    security(("node_bearer" = [])),
-    params(("revisionId" = String, Path)),
-    request_body = PutRevisionInput,
-    responses(
-        (status = 200, body = RevisionView),
-        (status = 409, body = Problem, content_type = "application/problem+json"),
-        (status = 422, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn put_revision() {}
-
-#[utoipa::path(
-    delete,
-    path = "/internal/v1/revisions/{revisionId}",
-    tag = "revisions",
-    security(("node_bearer" = [])),
-    params(("revisionId" = String, Path)),
-    responses(
-        (status = 204, description = "Revision removed from node cache"),
-        (status = 404, body = Problem, content_type = "application/problem+json"),
-        (status = 409, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn delete_revision() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/personal-blueprints",
-    tag = "personal-blueprints",
-    security(("node_bearer" = [])),
-    params(PersonalBlueprintListQuery),
-    responses((status = 200, body = PersonalBlueprintListView))
-)]
-fn list_personal_blueprints() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/personal-blueprints/{blueprintId}",
-    tag = "personal-blueprints",
-    security(("node_bearer" = [])),
-    params(("blueprintId" = String, Path)),
-    responses(
-        (status = 200, body = PersonalBlueprintView),
-        (status = 404, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn get_personal_blueprint() {}
-
-#[utoipa::path(
-    put,
-    path = "/internal/v1/personal-blueprints/{blueprintId}",
-    tag = "personal-blueprints",
-    security(("node_bearer" = [])),
-    params(("blueprintId" = String, Path)),
-    request_body = PutPersonalBlueprintInput,
-    responses(
-        (status = 200, body = PersonalBlueprintView),
-        (status = 404, body = Problem, content_type = "application/problem+json"),
-        (status = 422, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn put_personal_blueprint() {}
-
-#[utoipa::path(
-    delete,
-    path = "/internal/v1/personal-blueprints/{blueprintId}",
-    tag = "personal-blueprints",
-    security(("node_bearer" = [])),
-    params(("blueprintId" = String, Path)),
-    responses(
-        (status = 204, description = "Personal blueprint deleted"),
-        (status = 404, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn delete_personal_blueprint() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/llm-credentials",
-    tag = "llm-credentials",
-    security(("node_bearer" = [])),
-    params(LlmCredentialListQuery),
-    responses((status = 200, body = LlmCredentialListView))
-)]
-fn list_llm_credentials() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/llm-credentials/{credentialId}",
-    tag = "llm-credentials",
-    security(("node_bearer" = [])),
-    params(("credentialId" = String, Path)),
-    responses(
-        (status = 200, body = LlmCredentialView),
-        (status = 404, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn get_llm_credential() {}
-
-#[utoipa::path(
-    put,
-    path = "/internal/v1/llm-credentials/{credentialId}",
-    tag = "llm-credentials",
-    security(("node_bearer" = [])),
-    params(("credentialId" = String, Path)),
-    request_body = PutLlmCredentialInput,
-    responses(
-        (status = 200, body = LlmCredentialView),
-        (status = 409, body = Problem, content_type = "application/problem+json"),
-        (status = 422, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn put_llm_credential() {}
-
-#[utoipa::path(
-    delete,
-    path = "/internal/v1/llm-credentials/{credentialId}",
-    tag = "llm-credentials",
-    security(("node_bearer" = [])),
-    params(("credentialId" = String, Path)),
-    responses(
-        (status = 204, description = "LLM credential deleted"),
-        (status = 404, body = Problem, content_type = "application/problem+json"),
-        (status = 409, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn delete_llm_credential() {}
-
-#[utoipa::path(
     post,
     path = "/internal/v1/instances/retire",
     tag = "instances",
@@ -362,61 +182,6 @@ fn delete_llm_credential() {}
     responses((status = 200, body = RetireResultView))
 )]
 fn retire_instances() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/executions",
-    tag = "executions",
-    security(("node_bearer" = [])),
-    params(ExecutionListQuery),
-    responses((status = 200, body = ExecutionListView))
-)]
-fn list_executions() {}
-
-#[utoipa::path(
-    post,
-    path = "/internal/v1/executions",
-    tag = "executions",
-    security(("node_bearer" = [])),
-    request_body = CreateExecutionInput,
-    responses(
-        (status = 201, body = ExecutionLeaseView),
-        (status = 409, body = Problem, content_type = "application/problem+json"),
-        (status = 503, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn create_execution() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/executions/{runId}",
-    tag = "executions",
-    security(("node_bearer" = [])),
-    params(("runId" = String, Path)),
-    responses((status = 200, body = ExecutionStatusView))
-)]
-fn get_execution() {}
-
-#[utoipa::path(
-    delete,
-    path = "/internal/v1/executions/{runId}",
-    tag = "executions",
-    security(("node_bearer" = [])),
-    params(("runId" = String, Path)),
-    responses((status = 202), (status = 204))
-)]
-fn cancel_execution() {}
-
-#[utoipa::path(
-    post,
-    path = "/internal/v1/executions/{runId}/turn",
-    tag = "executions",
-    security(("node_bearer" = [])),
-    params(("runId" = String, Path)),
-    request_body = TurnInput,
-    responses((status = 202))
-)]
-fn submit_turn() {}
 
 #[utoipa::path(
     get,
@@ -454,104 +219,55 @@ fn replay_outbox_event() {}
     )
 )]
 fn dispose_outbox_event() {}
+#[utoipa::path(post,path="/internal/v1/environments",tag="environment",security(("node_bearer"=[])),request_body=EnvironmentInput,
+    responses((status=201,body=EnvironmentLease),(status=409,body=Problem),(status=422,body=Problem)))]
+fn create_environment() {}
+
+#[utoipa::path(get,path="/internal/v1/environments/{runId}",tag="environment",security(("node_bearer"=[])),params(("runId"=String,Path)),
+    responses((status=200,body=EnvironmentStatus)))]
+fn environment_status() {}
+
+#[utoipa::path(delete,path="/internal/v1/environments/{runId}",tag="environment",security(("node_bearer"=[])),params(("runId"=String,Path)),
+    responses((status=204,description="Cancel lease and schedule destruction")))]
+fn cancel_environment() {}
+
+#[utoipa::path(post,path="/internal/v1/environments/{runId}/complete",tag="environment",security(("node_bearer"=[])),params(("runId"=String,Path)),
+    responses((status=204,description="Publish artifacts and close lease"),(status=409,body=Problem)))]
+fn complete_environment() {}
+
+#[utoipa::path(post,path="/internal/v1/environments/{runId}/credential-actions",tag="environment",security(("node_bearer"=[])),params(("runId"=String,Path)),request_body=CredentialAction,
+    responses((status=204,description="Isolated broker acknowledged"),(status=403,body=Problem),(status=503,body=Problem)))]
+fn credential_action() {}
+
+#[utoipa::path(get,path="/internal/v1/environments/{runId}/stdio/{tool}",tag="environment",security(("stdio_bearer"=[])),params(("runId"=String,Path),("tool"=String,Path)),
+    responses((status=101,description="WebSocket: binary stdin, text eof. Output binary tagged 1=stdout or 2=stderr. Final text JSON exitCode."),(status=401,body=Problem)))]
+fn environment_stdio() {}
 
 #[derive(OpenApi)]
 #[openapi(
-    info(
-        title = "Agentcluster NixOS Node Agent API",
-        version = "0.2.0",
-        description = "Internal HTTP contract executed on each NixOS runtime host for workspace binding, container pooling, Ed25519 Run JWT issuance, and pluggable agent turn execution."
-    ),
+    info(title="Agentcluster Environment Node API",version="0.2.0"),
     modifiers(&SecurityAddon),
-    paths(
-        healthz,
-        jwks,
-        get_node,
-        set_drain,
-        list_workspaces,
-        get_workspace,
-        upsert_workspace,
-        delete_workspace,
-        get_network,
-        put_network,
-        delete_network,
-        get_resources,
-        put_quota,
-        resize_instance,
-        list_revisions,
-        get_revision,
-        preview_revision,
-        put_revision,
-        delete_revision,
-        list_personal_blueprints,
-        get_personal_blueprint,
-        put_personal_blueprint,
-        delete_personal_blueprint,
-        list_llm_credentials,
-        get_llm_credential,
-        put_llm_credential,
-        delete_llm_credential,
-        retire_instances,
-        list_executions,
-        create_execution,
-        get_execution,
-        cancel_execution,
-        submit_turn,
-        list_outbox,
-        replay_outbox_event,
-        dispose_outbox_event
-    ),
-    components(schemas(
-        Problem,
-        Jwk,
-        Jwks,
-        NodeStats,
-        NodeStatusView,
-        DrainInput,
-        UpsertWorkspaceInput,
-        WorkspaceView,
-        WorkspaceListView,
-        TenantNetworkView,
-        SetNetworkInput,
-        Limits,
-        Quota,
-        TenantResourcesView,
-        Metadata,
-        Engine,
-        Build,
-        Package,
-        Preview,
-        PutRevisionInput,
-        RevisionView,
-        RevisionSummaryView,
-        RevisionDetailView,
-        RevisionListView,
-        PutPersonalBlueprintInput,
-        PersonalBlueprintView,
-        PersonalBlueprintListView,
-        LlmMode,
-        Llm,
-        LlmWireApi,
-        PutLlmCredentialInput,
-        LlmCredentialView,
-        LlmCredentialListView,
-        RetireInput,
-        RetireResultView,
-        CreateExecutionInput,
-        ExecutionLeaseView,
-        ExecutionStatusView,
-        PublishedArtifact,
-        ExecutionListView,
-        TurnInput,
-        OutboxQueue,
-        OutboxEventView,
-        OutboxListView
-    ))
+    paths(healthz,get_node,set_drain,list_workspaces,get_workspace,upsert_workspace,delete_workspace,
+        get_network,put_network,delete_network,get_resources,put_quota,resize_instance,retire_instances,
+        list_outbox,replay_outbox_event,dispose_outbox_event,create_environment,environment_status,cancel_environment,
+        complete_environment,credential_action,environment_stdio),
+    components(schemas(Problem,NodeStats,NodeStatusView,DrainInput,UpsertWorkspaceInput,WorkspaceView,
+        WorkspaceListView,SetNetworkInput,TenantNetworkView,Limits,Quota,TenantResourcesView,Package,
+        RetireInput,RetireResultView,PublishedArtifact,OutboxQueue,OutboxEventView,OutboxListView,
+        EnvironmentInput,EnvironmentLease,EnvironmentStatus,CredentialAction,Action))
 )]
-struct ApiDoc;
-
+struct EnvironmentDoc;
 pub fn json() -> String {
-    ApiDoc::openapi()
-        .to_pretty_json()
-        .expect("OpenAPI JSON serialization")
+    let mut doc = EnvironmentDoc::openapi();
+    doc.components.as_mut().unwrap().add_security_scheme(
+        "stdio_bearer",
+        SecurityScheme::Http(
+            Http::builder()
+                .scheme(HttpAuthScheme::Bearer)
+                .description(Some("Run-scoped stdioToken"))
+                .build(),
+        ),
+    );
+    doc.to_pretty_json()
+        .expect("environment OpenAPI serialization")
 }

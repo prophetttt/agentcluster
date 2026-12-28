@@ -1,6 +1,6 @@
 # 0016 持久化 Agent Session、双向通信与容器回收后恢复
 
-**状态**　Rust 已实现同节点独占 Codex 会话恢复，Java 编排与在线通信待实现。P0 复用现有节点的单回合 API。P1 的在线工具通道和 P2 的引擎原生恢复均为可选增强。Java 接入清单见 [控制面开发文档](../java-control-plane-readme.md#agent-session-开发交接)。现有节点能力以 [OpenAPI](../api/openapi.json) 为准。
+**历史记录**　下文保留原实机验收结果。节点侧会话保存与恢复已由 [ADR 0017](0017-stateless-execution-environments.md) 取代。当前 Session 归外部 Harness 管理，双向通信见 [Java 控制面交接](../java-control-plane-readme.md#agent-session-开发交接)。
 
 ## 1. 身份与生命周期
 
@@ -165,7 +165,7 @@ P0 在安全边界暂停。Scheduler 在 goal 中约定返回以下结构，Agen
 
 ### 5.2 可复现的版本验证
 
-`cargo test --locked --lib real_app_server_with_mock_responses -- --ignored` 使用真实 Codex 和本机模拟 Responses 服务，连续三次重新创建 HOME 与进程，检查第二、三次请求是否携带历史问答。`cargo test --locked --lib session_checkpoint_survives_instance_and_db_restart` 验证实例换代、SQLite 重开、快照完整性与清理。两项均不启动实际 nspawn 容器。目标 NixOS 上还需按 Java 接入示例验收容器销毁、恢复和再次提交。
+`cargo test --locked --lib real_app_server_with_mock_responses -- --ignored` 使用真实 Codex 和本机模拟 Responses 服务，连续三次重新创建 HOME 与进程，检查第二、三次请求是否携带历史问答。`cargo test --locked --lib session_checkpoint_survives_instance_and_db_restart` 验证实例换代、SQLite 重开、快照完整性与清理。两项均不启动实际 nspawn 容器。真实容器的两轮验收记录见第 5.3 节。
 
 以下为早期单独验证历史文件依赖的实验。
 
@@ -177,7 +177,27 @@ P0 在安全边界暂停。Scheduler 在 goal 中约定返回以下结构，Agen
 | 全新 CODEX_HOME，仅复制该测试会话的 sessions/ 目录 | 恢复相同 ID，读回两条标记 |
 | 原 CODEX_HOME | 恢复相同 ID，读回两条标记 |
 
-这里的 sessions/ 仅含一条合成测试会话。测试证明该版本能重新读取这段文本历史，未覆盖第二次模型推理、工具调用、压缩历史、跨版本或 NixOS 容器。目录布局属于实现细节。[官方协议](https://developers.openai.com/codex/app-server/) 提供 thread/resume，不承诺任意版本直接复制目录即可迁移。上线前每个角色包版本都要验证真实容器 A 退出、B 恢复、第二次 Turn 使用历史回答和再次保存。不得用用户真实账户目录做兼容性测试。
+这里的 sessions/ 仅含一条合成测试会话。该早期实验仅证明该版本能重新读取这段文本历史，未覆盖第二次模型推理、工具调用、压缩历史、跨版本或 NixOS 容器。目录布局属于实现细节。[官方协议](https://developers.openai.com/codex/app-server/) 提供 thread/resume，不承诺任意版本直接复制目录即可迁移。上线前每个角色包版本都要验证真实容器 A 退出、B 恢复、第二次 Turn 使用历史回答和再次保存。不得用用户真实账户目录做兼容性测试。
+
+### 5.3 NixOS 实机验收
+
+**通过。** 同一 NixOS 宿主机先销毁容器 A，再创建容器 B。B 使用相同 `sessionId` 和预期版本 1，准确复述了只在 A 的请求中提供的随机码。依据为 [当时的宿主机脚本](https://github.com/prophetttt/agentcluster/blob/c3853f92d8900087055958c3fd3bcc9e3ac855a4/tests/nixos_session_resume.sh) 的实际执行输出。脚本直接调用 Rust 节点 API，使用 `agents/codex` 角色包、`maxConcurrentTasks=1` 和 `runtime` 模式，通过 Responses API 直连 DeepSeek `deepseek-flash`。
+
+会话 `ses_7a49ee05d704cd6f8e60b8fa`，工作区 `ws_resume_7a49ee05d704cd6f8e60b8fa`，`workspaceEpoch=1`。两个 Run 的 `outcome` 和 `turnStatus` 均为 `succeeded`，`error` 均为 `null`。
+
+| 证据 | Run A | Run B |
+| --- | --- | --- |
+| runId | `run_7a49ee05d704cd6f8e60b8fa_0` | `run_7a49ee05d704cd6f8e60b8fa_1` |
+| instanceId | `inst_01MAY7619NBPWJFF0AAYZKZ8A9` | `inst_01MAY76C0ZPK99ZXW8AX0XTNM6` |
+| 容器 | `ac-a308b616` | `ac-271cd09c` |
+| 输入 sessionVersion | 0 | 1 |
+| 输出 | `SAVED` | 与宿主机生成的 24 位十六进制随机码完全一致 |
+
+1. A 收到随机码，指令要求仅记在对话中、禁用工具与文件写入、仅回复 `SAVED`。这些是测试指令，未独立审计工具使用。
+2. 脚本按实例调用 `POST /internal/v1/instances/retire`，核对 `retiredCount=1`，并通过 `nixos-container list` 确认旧容器消失后才申请 B。
+3. B 的新问题不含随机码。脚本在宿主机比对答案，清理测试资源后输出 `PASS`。版本 0 和 1 是两次租约读入的版本。未创建第三个 Run 验证版本 2。
+
+**复测范围。** 按 [当时的宿主机操作说明](https://github.com/prophetttt/agentcluster/blob/c3853f92d8900087055958c3fd3bcc9e3ac855a4/README.md#在宿主机验证销毁后恢复-codex-会话) 使用新的测试租户和密钥。每次更换 Codex 构建或模型提供方时复测。本次日志中的 `codex 1.0.0` 是角色包版本，未记录容器内 Codex CLI 版本。此次未覆盖跨节点迁移、故障中断、长上下文压缩、工具状态恢复、Gateway 或 Java/Temporal 消息链路。
 
 ## 6. 联调验收
 
@@ -185,4 +205,4 @@ P0 在安全边界暂停。Scheduler 在 goal 中约定返回以下结构，Agen
 - 请示段返回 succeeded 时没有下游派发。原实例销毁后才答复，新 Run 接续原 sessionId 和 attempt，segment 增一，读取原文件，不重复下载。验证 early Signal、审批超时、用户取消和迟到答复。
 - 原 Workflow 已关闭且节点离线，已有报告足够时直接回答。证据不足时明确缺口。需读文件时在授权 Workspace 可用后才派发。追问完成不触发原下游。
 - 模拟两个写入者、失效租约、跨租户 sessionId、旧 epoch、内容冲突和伪造 artifact 引用，验证拒绝越权和旧检查点覆盖。检查日志、Signal 和快照中没有凭证。
-- P1 验证在线回复、并发调用、停止 Turn 和超时交接只产生一个问题。P2 用部署版本完成销毁实例、恢复持久线程、存储损坏回退新线程和会话删除测试。
+- P1 验证在线回复、并发调用、停止 Turn 和超时交接只产生一个问题。P2 的同节点两轮文本恢复已通过第 5.3 节验收。后续测试检查点损坏时显式失败、控制面对账后另建会话、会话删除和多轮连续恢复。

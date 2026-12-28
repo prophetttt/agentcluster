@@ -10,7 +10,16 @@ pub fn database_path() -> String {
     std::env::var("AGENTCLUSTER_DB").unwrap_or_else(|_| "./agentcluster.sqlite3".into())
 }
 
-pub fn acquire(db: &Path, role: Service) -> io::Result<File> {
+pub struct NodeLock(File);
+
+impl Drop for NodeLock {
+    fn drop(&mut self) {
+        // Closing our fd alone can leave the lock held by a concurrent fork until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn acquire(db: &Path, role: Service) -> io::Result<NodeLock> {
     if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -39,7 +48,7 @@ pub fn acquire(db: &Path, role: Service) -> io::Result<File> {
         .open(path)?;
     lock.try_lock()
         .map_err(|e| io::Error::other(format!("cannot acquire exclusive node ownership: {e}")))?;
-    Ok(lock)
+    Ok(NodeLock(lock))
 }
 
 #[test]

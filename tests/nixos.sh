@@ -20,15 +20,16 @@ if [[ $(uname -s) != Linux ]]; then
   exit 1
 fi
 if $host; then
-  : "${AGENTCLUSTER_NODE_TOKEN:-${AGENTCLUSTER_ADMIN_TOKEN:?Set AGENTCLUSTER_NODE_TOKEN}}"
+  : "${AGENTCLUSTER_NODE_TOKEN:?Set AGENTCLUSTER_NODE_TOKEN}"
 fi
 
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-# The ignored Codex integration test uses the shell's executable and loopback.
+# Include loopback WebSocket and Unix socket tests.
 cargo test --locked -- --include-ignored
 nix flake check --print-build-logs .
 
 if $host; then
-  bash tests/nixos_instance_smoke.sh --callbacks
+  nix build .#agentcluster
+  bash tests/nixos_environment_smoke.sh
 fi

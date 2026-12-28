@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Agentcluster NixOS Node Agent API",
-    "description": "Internal HTTP contract executed on each NixOS runtime host for workspace binding, container pooling, Ed25519 Run JWT issuance, and pluggable agent turn execution.",
+    "title": "Agentcluster Environment Node API",
+    "description": "NixOS container runtime and workspace node agent for Agentcluster",
     "contact": {
       "name": "prophetttt"
     },
@@ -26,87 +26,17 @@
         }
       }
     },
-    "/internal/v1/executions": {
-      "get": {
-        "tags": [
-          "executions"
-        ],
-        "operationId": "list_executions",
-        "parameters": [
-          {
-            "name": "tenantId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "name": "blueprintKey",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "name": "instanceId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "name": "limit",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 0
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExecutionListView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
+    "/internal/v1/environments": {
       "post": {
         "tags": [
-          "executions"
+          "environment"
         ],
-        "operationId": "create_execution",
+        "operationId": "create_environment",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CreateExecutionInput"
+                "$ref": "#/components/schemas/EnvironmentInput"
               }
             }
           },
@@ -118,7 +48,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ExecutionLeaseView"
+                  "$ref": "#/components/schemas/EnvironmentLease"
                 }
               }
             }
@@ -126,17 +56,17 @@
           "409": {
             "description": "",
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
               }
             }
           },
-          "503": {
+          "422": {
             "description": "",
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
@@ -151,12 +81,12 @@
         ]
       }
     },
-    "/internal/v1/executions/{runId}": {
+    "/internal/v1/environments/{runId}": {
       "get": {
         "tags": [
-          "executions"
+          "environment"
         ],
-        "operationId": "get_execution",
+        "operationId": "environment_status",
         "parameters": [
           {
             "name": "runId",
@@ -173,7 +103,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ExecutionStatusView"
+                  "$ref": "#/components/schemas/EnvironmentStatus"
                 }
               }
             }
@@ -187,9 +117,9 @@
       },
       "delete": {
         "tags": [
-          "executions"
+          "environment"
         ],
-        "operationId": "cancel_execution",
+        "operationId": "cancel_environment",
         "parameters": [
           {
             "name": "runId",
@@ -201,11 +131,8 @@
           }
         ],
         "responses": {
-          "202": {
-            "description": ""
-          },
           "204": {
-            "description": ""
+            "description": "Cancel lease and schedule destruction"
           }
         },
         "security": [
@@ -215,12 +142,50 @@
         ]
       }
     },
-    "/internal/v1/executions/{runId}/turn": {
+    "/internal/v1/environments/{runId}/complete": {
       "post": {
         "tags": [
-          "executions"
+          "environment"
         ],
-        "operationId": "submit_turn",
+        "operationId": "complete_environment",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Publish artifacts and close lease"
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/environments/{runId}/credential-actions": {
+      "post": {
+        "tags": [
+          "environment"
+        ],
+        "operationId": "credential_action",
         "parameters": [
           {
             "name": "runId",
@@ -235,20 +200,86 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/TurnInput"
+                "$ref": "#/components/schemas/CredentialAction"
               }
             }
           },
           "required": true
         },
         "responses": {
-          "202": {
-            "description": ""
+          "204": {
+            "description": "Isolated broker acknowledged"
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "security": [
           {
             "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/environments/{runId}/stdio/{tool}": {
+      "get": {
+        "tags": [
+          "environment"
+        ],
+        "operationId": "environment_stdio",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tool",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket: binary stdin, text eof. Output binary tagged 1=stdout or 2=stderr. Final text JSON exitCode."
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "stdio_bearer": []
           }
         ]
       }
@@ -276,218 +307,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RetireResultView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/jwks.json": {
-      "get": {
-        "tags": [
-          "node"
-        ],
-        "operationId": "jwks",
-        "responses": {
-          "200": {
-            "description": "Ed25519 JWKS for verifying Run JWTs at the LLM Gateway",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Jwks"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/internal/v1/llm-credentials": {
-      "get": {
-        "tags": [
-          "llm-credentials"
-        ],
-        "operationId": "list_llm_credentials",
-        "parameters": [
-          {
-            "name": "tenantId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LlmCredentialListView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/llm-credentials/{credentialId}": {
-      "get": {
-        "tags": [
-          "llm-credentials"
-        ],
-        "operationId": "get_llm_credential",
-        "parameters": [
-          {
-            "name": "credentialId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LlmCredentialView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "put": {
-        "tags": [
-          "llm-credentials"
-        ],
-        "operationId": "put_llm_credential",
-        "parameters": [
-          {
-            "name": "credentialId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PutLlmCredentialInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LlmCredentialView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "llm-credentials"
-        ],
-        "operationId": "delete_llm_credential",
-        "parameters": [
-          {
-            "name": "credentialId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "LLM credential deleted"
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -689,412 +508,6 @@
                 }
               }
             }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/personal-blueprints": {
-      "get": {
-        "tags": [
-          "personal-blueprints"
-        ],
-        "operationId": "list_personal_blueprints",
-        "parameters": [
-          {
-            "name": "tenantId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PersonalBlueprintListView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/personal-blueprints/{blueprintId}": {
-      "get": {
-        "tags": [
-          "personal-blueprints"
-        ],
-        "operationId": "get_personal_blueprint",
-        "parameters": [
-          {
-            "name": "blueprintId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PersonalBlueprintView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "put": {
-        "tags": [
-          "personal-blueprints"
-        ],
-        "operationId": "put_personal_blueprint",
-        "parameters": [
-          {
-            "name": "blueprintId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PutPersonalBlueprintInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PersonalBlueprintView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "personal-blueprints"
-        ],
-        "operationId": "delete_personal_blueprint",
-        "parameters": [
-          {
-            "name": "blueprintId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Personal blueprint deleted"
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/revisions": {
-      "get": {
-        "tags": [
-          "revisions"
-        ],
-        "operationId": "list_revisions",
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RevisionListView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/revisions/preview": {
-      "post": {
-        "tags": [
-          "revisions"
-        ],
-        "operationId": "preview_revision",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Package"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Preview"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/revisions/{revisionId}": {
-      "get": {
-        "tags": [
-          "revisions"
-        ],
-        "operationId": "get_revision",
-        "parameters": [
-          {
-            "name": "revisionId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RevisionDetailView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "put": {
-        "tags": [
-          "revisions"
-        ],
-        "operationId": "put_revision",
-        "parameters": [
-          {
-            "name": "revisionId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PutRevisionInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RevisionView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "revisions"
-        ],
-        "operationId": "delete_revision",
-        "parameters": [
-          {
-            "name": "revisionId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Revision removed from node cache"
           },
           "404": {
             "description": "",
@@ -1538,6 +951,14 @@
   },
   "components": {
     "schemas": {
+      "Action": {
+        "type": "string",
+        "enum": [
+          "browser_fill",
+          "browser_session",
+          "cli_operation"
+        ]
+      },
       "BTreeMap": {
         "type": "object",
         "additionalProperties": {
@@ -1547,171 +968,17 @@
           "type": "string"
         }
       },
-      "Build": {
+      "CredentialAction": {
         "type": "object",
         "required": [
-          "schemaVersion",
-          "metadata",
-          "engine"
+          "grantId",
+          "action"
         ],
         "properties": {
-          "engine": {
-            "$ref": "#/components/schemas/Engine"
+          "action": {
+            "$ref": "#/components/schemas/Action"
           },
-          "lifecycle": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "metadata": {
-            "$ref": "#/components/schemas/Metadata"
-          },
-          "schemaVersion": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "skills": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Skill"
-            }
-          },
-          "software": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "additionalProperties": false
-      },
-      "CreateExecutionInput": {
-        "type": "object",
-        "required": [
-          "tenantId",
-          "workspaceId",
-          "workspaceEpoch",
-          "revisionId",
-          "ttlSeconds"
-        ],
-        "properties": {
-          "agentId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "blueprintKey": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "expectedSessionVersion": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Reject a missing or stale checkpoint. Zero requires a fresh session."
-          },
-          "package": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/Package"
-              }
-            ]
-          },
-          "poolKey": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revisionId": {
-            "type": "string"
-          },
-          "runId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional node-local Codex conversation. Omit for an ephemeral thread."
-          },
-          "settings": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/Settings"
-              }
-            ]
-          },
-          "sourceId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "taskId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "tenantId": {
-            "type": "string"
-          },
-          "ttlSeconds": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "userId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "workspaceEpoch": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "workspaceId": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Database": {
-        "type": "object",
-        "required": [
-          "assetRef",
-          "access",
-          "env"
-        ],
-        "properties": {
-          "access": {
-            "type": "string"
-          },
-          "assetRef": {
-            "type": "string"
-          },
-          "env": {
+          "grantId": {
             "type": "string"
           }
         },
@@ -1729,54 +996,62 @@
         },
         "additionalProperties": false
       },
-      "Engine": {
+      "EnvironmentInput": {
         "type": "object",
         "required": [
-          "type",
+          "runId",
+          "tenantId",
+          "userId",
+          "workspaceId",
+          "workspaceEpoch",
+          "revisionId",
           "package",
-          "executable"
+          "ttlSeconds"
         ],
         "properties": {
-          "args": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "executable": {
-            "type": "string"
-          },
-          "instructions": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "package": {
+            "$ref": "#/components/schemas/Package"
+          },
+          "revisionId": {
             "type": "string"
           },
-          "type": {
+          "runId": {
+            "type": "string"
+          },
+          "tenantId": {
+            "type": "string"
+          },
+          "ttlSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "userId": {
+            "type": "string"
+          },
+          "workspaceEpoch": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "workspaceId": {
             "type": "string"
           }
         },
         "additionalProperties": false
       },
-      "ExecutionLeaseView": {
+      "EnvironmentLease": {
         "type": "object",
         "required": [
           "runId",
           "instanceId",
           "containerName",
-          "tenantId",
-          "workspaceId",
-          "workspaceEpoch",
-          "revisionId",
-          "assignedCidr",
-          "state",
-          "expiresAt"
+          "expiresAt",
+          "stdioToken",
+          "workDir",
+          "artifactDir",
+          "stdioMcp"
         ],
         "properties": {
-          "assignedCidr": {
+          "artifactDir": {
             "type": "string"
           },
           "containerName": {
@@ -1789,114 +1064,43 @@
           "instanceId": {
             "type": "string"
           },
-          "revisionId": {
-            "type": "string"
-          },
           "runId": {
             "type": "string"
           },
-          "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional node-local Codex conversation. Omit for an ephemeral thread."
-          },
-          "sessionVersion": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Input checkpoint generation at reservation (0 starts a new thread)."
-          },
-          "state": {
-            "type": "string"
-          },
-          "tenantId": {
-            "type": "string"
-          },
-          "workspaceEpoch": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "workspaceId": {
-            "type": "string"
-          }
-        }
-      },
-      "ExecutionListView": {
-        "type": "object",
-        "required": [
-          "executions"
-        ],
-        "properties": {
-          "executions": {
+          "stdioMcp": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ExecutionStatusView"
+              "type": "string"
             }
+          },
+          "stdioToken": {
+            "type": "string",
+            "description": "One-time delivery. Never place this in a model prompt or guest."
+          },
+          "workDir": {
+            "type": "string"
           }
         }
       },
-      "ExecutionStatusView": {
+      "EnvironmentStatus": {
         "type": "object",
         "required": [
           "runId",
           "instanceId",
-          "containerName",
-          "tenantId",
-          "workspaceId",
-          "workspaceEpoch",
-          "revisionId",
-          "assignedCidr",
           "state",
           "deadline",
-          "tokenDelivered",
-          "tokenRemoved",
-          "artifacts",
-          "createdAt"
+          "artifacts"
         ],
         "properties": {
           "artifacts": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PublishedArtifact"
-            },
-            "description": "Published files, empty for runs without a recorded publication."
-          },
-          "assignedCidr": {
-            "type": "string"
-          },
-          "blueprintKey": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "containerName": {
-            "type": "string"
-          },
-          "createdAt": {
-            "type": "integer",
-            "format": "int64"
+            }
           },
           "deadline": {
             "type": "integer",
             "format": "int64"
-          },
-          "endedAt": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "instanceId": {
             "type": "string"
@@ -1907,112 +1111,13 @@
               "null"
             ]
           },
-          "output": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revisionId": {
-            "type": "string"
-          },
           "runId": {
             "type": "string"
           },
-          "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional node-local Codex conversation. Omit for an ephemeral thread."
-          },
-          "sessionVersion": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Input checkpoint generation at reservation (0 starts a new thread)."
-          },
-          "startedAt": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
           "state": {
-            "type": "string"
-          },
-          "tenantId": {
-            "type": "string"
-          },
-          "tokenDelivered": {
-            "type": "boolean"
-          },
-          "tokenRemoved": {
-            "type": "boolean"
-          },
-          "turnGoal": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "turnModel": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "turnStatus": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "workspaceEpoch": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "workspaceId": {
             "type": "string"
           }
         }
-      },
-      "Filesystem": {
-        "type": "object",
-        "required": [
-          "rootReadOnly",
-          "home",
-          "workspace",
-          "mounts",
-          "tmpfs"
-        ],
-        "properties": {
-          "home": {
-            "$ref": "#/components/schemas/Volume"
-          },
-          "mounts": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Mount"
-            }
-          },
-          "rootReadOnly": {
-            "type": "boolean"
-          },
-          "tmpfs": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Tmpfs"
-            }
-          },
-          "workspace": {
-            "$ref": "#/components/schemas/Workspace"
-          }
-        },
-        "additionalProperties": false
       },
       "InstanceAllocationView": {
         "type": "object",
@@ -2055,51 +1160,6 @@
           }
         }
       },
-      "Jwk": {
-        "type": "object",
-        "required": [
-          "kty",
-          "crv",
-          "alg",
-          "use",
-          "kid",
-          "x"
-        ],
-        "properties": {
-          "alg": {
-            "type": "string"
-          },
-          "crv": {
-            "type": "string"
-          },
-          "kid": {
-            "type": "string"
-          },
-          "kty": {
-            "type": "string"
-          },
-          "use": {
-            "type": "string"
-          },
-          "x": {
-            "type": "string"
-          }
-        }
-      },
-      "Jwks": {
-        "type": "object",
-        "required": [
-          "keys"
-        ],
-        "properties": {
-          "keys": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Jwk"
-            }
-          }
-        }
-      },
       "Limits": {
         "type": "object",
         "required": [
@@ -2121,203 +1181,6 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
-          }
-        },
-        "additionalProperties": false
-      },
-      "Llm": {
-        "type": "object",
-        "required": [
-          "mode"
-        ],
-        "properties": {
-          "credentialRef": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "mode": {
-            "$ref": "#/components/schemas/LlmMode"
-          },
-          "model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sourceRef": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "additionalProperties": false
-      },
-      "LlmCredentialListView": {
-        "type": "object",
-        "required": [
-          "credentials"
-        ],
-        "properties": {
-          "credentials": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/LlmCredentialView"
-            }
-          }
-        }
-      },
-      "LlmCredentialView": {
-        "type": "object",
-        "required": [
-          "credentialId",
-          "tenantId",
-          "name",
-          "apiUrl",
-          "apiKeyHint",
-          "wireApi",
-          "createdAt",
-          "updatedAt"
-        ],
-        "properties": {
-          "apiKeyHint": {
-            "type": "string"
-          },
-          "apiUrl": {
-            "type": "string"
-          },
-          "createdAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "credentialId": {
-            "type": "string"
-          },
-          "defaultModel": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "name": {
-            "type": "string"
-          },
-          "tenantId": {
-            "type": "string"
-          },
-          "updatedAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "wireApi": {
-            "$ref": "#/components/schemas/LlmWireApi"
-          }
-        }
-      },
-      "LlmMode": {
-        "type": "string",
-        "enum": [
-          "gateway",
-          "runtime",
-          "builtin"
-        ]
-      },
-      "LlmWireApi": {
-        "type": "string",
-        "enum": [
-          "responses",
-          "chat"
-        ]
-      },
-      "Metadata": {
-        "type": "object",
-        "required": [
-          "name",
-          "version"
-        ],
-        "properties": {
-          "author": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "displayName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "name": {
-            "type": "string"
-          },
-          "version": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Mode": {
-        "type": "string",
-        "enum": [
-          "per-user",
-          "per-task"
-        ]
-      },
-      "Mount": {
-        "type": "object",
-        "required": [
-          "sourceRef",
-          "target",
-          "mode"
-        ],
-        "properties": {
-          "mode": {
-            "type": "string"
-          },
-          "sourceRef": {
-            "type": "string"
-          },
-          "target": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Network": {
-        "type": "object",
-        "required": [
-          "mode",
-          "internet",
-          "dns",
-          "ports"
-        ],
-        "properties": {
-          "dns": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "internet": {
-            "type": "boolean"
-          },
-          "mode": {
-            "type": "string"
-          },
-          "ports": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Port"
-            }
           }
         },
         "additionalProperties": false
@@ -2458,165 +1321,6 @@
         },
         "additionalProperties": false
       },
-      "PersonalBlueprintListView": {
-        "type": "object",
-        "required": [
-          "blueprints"
-        ],
-        "properties": {
-          "blueprints": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/PersonalBlueprintView"
-            }
-          }
-        }
-      },
-      "PersonalBlueprintView": {
-        "type": "object",
-        "required": [
-          "blueprintId",
-          "tenantId",
-          "name",
-          "revisionId",
-          "engineType",
-          "engineExecutable",
-          "settings",
-          "configHash",
-          "defaultTtlSeconds",
-          "createdAt",
-          "updatedAt"
-        ],
-        "properties": {
-          "blueprintId": {
-            "type": "string"
-          },
-          "configHash": {
-            "type": "string"
-          },
-          "createdAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "defaultTtlSeconds": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "defaultWorkspaceId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "engineExecutable": {
-            "type": "string"
-          },
-          "engineType": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "poolKey": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revisionId": {
-            "type": "string"
-          },
-          "settings": {
-            "$ref": "#/components/schemas/Settings"
-          },
-          "tenantId": {
-            "type": "string"
-          },
-          "updatedAt": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
-      "Policy": {
-        "type": "object",
-        "properties": {
-          "destroyOnIdle": {
-            "type": "boolean"
-          },
-          "idleTimeoutSeconds": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "maxConcurrentTasks": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "maxInstances": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "mode": {
-            "$ref": "#/components/schemas/Mode"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Port": {
-        "type": "object",
-        "required": [
-          "container",
-          "protocol",
-          "host"
-        ],
-        "properties": {
-          "container": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "editable": {
-            "type": "boolean"
-          },
-          "environment": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "host": {
-            "type": "object"
-          },
-          "name": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "protocol": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Preview": {
-        "type": "object",
-        "required": [
-          "build",
-          "settings"
-        ],
-        "properties": {
-          "build": {
-            "$ref": "#/components/schemas/Build"
-          },
-          "settings": {
-            "$ref": "#/components/schemas/Settings"
-          }
-        }
-      },
       "Problem": {
         "type": "object",
         "required": [
@@ -2673,103 +1377,6 @@
             "minimum": 0
           }
         }
-      },
-      "PutLlmCredentialInput": {
-        "type": "object",
-        "required": [
-          "tenantId",
-          "name",
-          "apiUrl"
-        ],
-        "properties": {
-          "apiKey": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "apiUrl": {
-            "type": "string"
-          },
-          "defaultModel": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "name": {
-            "type": "string"
-          },
-          "tenantId": {
-            "type": "string"
-          },
-          "wireApi": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LlmWireApi"
-              }
-            ]
-          }
-        },
-        "additionalProperties": false
-      },
-      "PutPersonalBlueprintInput": {
-        "type": "object",
-        "required": [
-          "tenantId",
-          "name",
-          "revisionId",
-          "settings"
-        ],
-        "properties": {
-          "defaultTtlSeconds": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "defaultWorkspaceId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "name": {
-            "type": "string"
-          },
-          "poolKey": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revisionId": {
-            "type": "string"
-          },
-          "settings": {
-            "$ref": "#/components/schemas/Settings"
-          },
-          "tenantId": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "PutRevisionInput": {
-        "type": "object",
-        "required": [
-          "package"
-        ],
-        "properties": {
-          "package": {
-            "$ref": "#/components/schemas/Package"
-          }
-        },
-        "additionalProperties": false
       },
       "Quota": {
         "type": "object",
@@ -2832,181 +1439,6 @@
           }
         }
       },
-      "RevisionDetailView": {
-        "type": "object",
-        "required": [
-          "revisionId",
-          "packageHash",
-          "metadata",
-          "engineType",
-          "engineExecutable",
-          "defaultSettings",
-          "build",
-          "package",
-          "fileNames",
-          "createdAt",
-          "lastUsedAt"
-        ],
-        "properties": {
-          "build": {
-            "$ref": "#/components/schemas/Build"
-          },
-          "createdAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "defaultSettings": {
-            "$ref": "#/components/schemas/Settings"
-          },
-          "engineExecutable": {
-            "type": "string"
-          },
-          "engineType": {
-            "type": "string"
-          },
-          "fileNames": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "lastUsedAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "metadata": {
-            "$ref": "#/components/schemas/Metadata"
-          },
-          "package": {
-            "$ref": "#/components/schemas/Package"
-          },
-          "packageHash": {
-            "type": "string"
-          },
-          "revisionId": {
-            "type": "string"
-          },
-          "systemPath": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
-      "RevisionListView": {
-        "type": "object",
-        "required": [
-          "revisions"
-        ],
-        "properties": {
-          "revisions": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RevisionSummaryView"
-            }
-          }
-        }
-      },
-      "RevisionSummaryView": {
-        "type": "object",
-        "required": [
-          "revisionId",
-          "packageHash",
-          "metadata",
-          "engineType",
-          "engineExecutable",
-          "defaultSettings",
-          "fileNames",
-          "createdAt",
-          "lastUsedAt"
-        ],
-        "properties": {
-          "createdAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "defaultSettings": {
-            "$ref": "#/components/schemas/Settings"
-          },
-          "engineExecutable": {
-            "type": "string"
-          },
-          "engineType": {
-            "type": "string"
-          },
-          "fileNames": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "lastUsedAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "metadata": {
-            "$ref": "#/components/schemas/Metadata"
-          },
-          "packageHash": {
-            "type": "string"
-          },
-          "revisionId": {
-            "type": "string"
-          },
-          "systemPath": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
-      "RevisionView": {
-        "type": "object",
-        "required": [
-          "revisionId",
-          "packageHash",
-          "engineType",
-          "engineExecutable",
-          "defaultSettings"
-        ],
-        "properties": {
-          "defaultSettings": {
-            "$ref": "#/components/schemas/Settings"
-          },
-          "engineExecutable": {
-            "type": "string"
-          },
-          "engineType": {
-            "type": "string"
-          },
-          "packageHash": {
-            "type": "string"
-          },
-          "revisionId": {
-            "type": "string"
-          },
-          "systemPath": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
-      "Secret": {
-        "type": "object",
-        "required": [
-          "secretRef"
-        ],
-        "properties": {
-          "secretRef": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
       "SetNetworkInput": {
         "type": "object",
         "required": [
@@ -3014,73 +1446,6 @@
         ],
         "properties": {
           "cidr": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Settings": {
-        "type": "object",
-        "required": [
-          "llm",
-          "network",
-          "filesystem",
-          "environment",
-          "secrets",
-          "databases",
-          "instancePolicy"
-        ],
-        "properties": {
-          "databases": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Database"
-            }
-          },
-          "environment": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "filesystem": {
-            "$ref": "#/components/schemas/Filesystem"
-          },
-          "instancePolicy": {
-            "$ref": "#/components/schemas/Policy"
-          },
-          "llm": {
-            "$ref": "#/components/schemas/Llm"
-          },
-          "network": {
-            "$ref": "#/components/schemas/Network"
-          },
-          "secrets": {
-            "type": "object",
-            "additionalProperties": {
-              "$ref": "#/components/schemas/Secret"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
-          }
-        },
-        "additionalProperties": false
-      },
-      "Skill": {
-        "type": "object",
-        "required": [
-          "name",
-          "source"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "source": {
             "type": "string"
           }
         },
@@ -3141,40 +1506,6 @@
           }
         }
       },
-      "Tmpfs": {
-        "type": "object",
-        "required": [
-          "target",
-          "size"
-        ],
-        "properties": {
-          "size": {
-            "type": "string"
-          },
-          "target": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "TurnInput": {
-        "type": "object",
-        "required": [
-          "goal"
-        ],
-        "properties": {
-          "goal": {
-            "type": "string"
-          },
-          "model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "additionalProperties": false
-      },
       "UpsertWorkspaceInput": {
         "type": "object",
         "required": [
@@ -3207,46 +1538,6 @@
           },
           "tenantId": {
             "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "Volume": {
-        "type": "object",
-        "required": [
-          "persistent"
-        ],
-        "properties": {
-          "persistent": {
-            "type": "boolean"
-          },
-          "quota": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "additionalProperties": false
-      },
-      "Workspace": {
-        "type": "object",
-        "required": [
-          "path",
-          "persistent"
-        ],
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "persistent": {
-            "type": "boolean"
-          },
-          "quota": {
-            "type": [
-              "string",
-              "null"
-            ]
           }
         },
         "additionalProperties": false
@@ -3316,6 +1607,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Shared control-plane to node-agent bearer token"
+      },
+      "stdio_bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Run-scoped stdioToken"
       }
     }
   }

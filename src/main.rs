@@ -1,3 +1,4 @@
+mod stdio_client;
 use agentcluster::{artifact_publish, blueprint, node_api, ownership};
 use std::{env, error::Error, path::Path};
 
@@ -6,7 +7,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let command = args
         .next()
-        .ok_or("usage: agentcluster serve|control|pack|openapi|publish [options]")?;
+        .ok_or("usage: agentcluster serve|control|pack|openapi|publish|stdio [options]")?;
+
+    if command == "stdio" {
+        let (Some(run), Some(tool), None) = (args.next(), args.next(), args.next()) else {
+            return Err("usage: agentcluster stdio RUN_ID shell|MCP_NAME".into());
+        };
+        std::process::exit(stdio_client::run(&run, &tool).await?);
+    }
 
     if command == "publish" {
         const USAGE: &str = "usage: agentcluster publish DIRECTORY CONTAINER_ID EXTENSION < input";
@@ -43,10 +51,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if !matches!(command.as_str(), "serve" | "control") {
-        return Err("usage: agentcluster serve|control|pack|openapi|publish [options]".into());
+        return Err(
+            "usage: agentcluster serve|control|pack|openapi|publish|stdio [options]".into(),
+        );
     }
 
-    let mut host = "0.0.0.0".to_owned();
+    let mut host = "127.0.0.1".to_owned();
     let mut port = 8080u16;
     let mut no_auth = matches!(
         env::var("AGENTCLUSTER_NO_AUTH").ok().as_deref(),
@@ -61,22 +71,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    if no_auth {
+        return Err("environment mode requires authentication, unset AGENTCLUSTER_NO_AUTH".into());
+    }
     let token = match env::var("AGENTCLUSTER_NODE_TOKEN")
         .or_else(|_| env::var("AGENTCLUSTER_ADMIN_TOKEN"))
     {
         Ok(t) => t,
-        Err(_) if no_auth => String::new(),
         Err(_) => {
             return Err(
-                "serve mode requires AGENTCLUSTER_NODE_TOKEN (or AGENTCLUSTER_ADMIN_TOKEN / --no-auth)"
-                    .into(),
+                "serve mode requires AGENTCLUSTER_NODE_TOKEN (or AGENTCLUSTER_ADMIN_TOKEN)".into(),
             );
         }
     };
 
     let db_path = ownership::database_path();
     let _owner = ownership::acquire(Path::new(&db_path), ownership::Service::Node)?;
-    let app = node_api::router_with_options(Path::new(&db_path), token, no_auth)?;
+    let app = node_api::router_with_options(Path::new(&db_path), token)?;
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("agentcluster node listening on {}", listener.local_addr()?);

@@ -24,6 +24,10 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run tests
         run: cargo test --locked
+      - name: Exercise environment transports on loopback
+        run: |
+          cargo test --locked --test node_runtime_api environment_websocket -- --ignored
+          cargo test --locked --lib broker_never_forwards -- --ignored
 
   nix:
     name: Nix Flake Check

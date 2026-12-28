@@ -1,6 +1,6 @@
 //! One named network namespace per allocated IPv4. The host owns the link and
 //! route. Containers join via NixOS's nspawn NETWORK_NAMESPACE_PATH setting.
-use super::{LlmMode, PathBuf, ResolvedLlmCredential, RuntimeError, command, fs};
+use super::{PathBuf, RuntimeError, command, fs};
 use ipnet::Ipv4Net;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -113,48 +113,15 @@ fn ensure(ip: Ipv4Addr, bridge: &str, tenant: &str) -> Result<(), RuntimeError> 
     Ok(())
 }
 
-fn environment_file(
-    settings: &super::Settings,
-    llm_credential: Option<&ResolvedLlmCredential>,
-) -> String {
-    let mut env = settings.runtime_environment();
-    if settings.llm.mode == LlmMode::Runtime
-        && let Some(cred) = llm_credential
-    {
-        env.insert("AGENTCLUSTER_LLM_API_URL".into(), cred.api_url.clone());
-        env.insert("AGENTCLUSTER_LLM_API_KEY".into(), cred.api_key.clone());
-        env.insert(
-            "AGENTCLUSTER_LLM_WIRE_API".into(),
-            cred.wire_api.as_str().into(),
-        );
-        env.insert("OPENAI_BASE_URL".into(), cred.api_url.clone());
-        env.insert("OPENAI_API_KEY".into(), cred.api_key.clone());
-    }
-    let mut file = String::new();
-    for (key, value) in env {
-        file.push_str(&format!("{key}=\""));
-        for c in value.chars() {
-            if matches!(c, '\\' | '"' | '$' | '`') {
-                file.push('\\')
-            }
-            file.push(c)
-        }
-        file.push_str("\"\n");
-    }
-    file
-}
 fn marker(name: &str) -> PathBuf {
     PathBuf::from(format!("/run/agentcluster-links/{name}"))
 }
-#[allow(clippy::too_many_arguments)]
 pub(super) fn attach(
     name: &str,
     network: &super::UserNetwork,
     bridge: &str,
     workspace: &std::path::Path,
-    output: Option<&std::path::Path>,
-    settings: &super::Settings,
-    llm_credential: Option<&ResolvedLlmCredential>,
+    output: &std::path::Path,
 ) -> Result<(), RuntimeError> {
     let cidr = &network.cidr;
     let ip = address(cidr)?;
@@ -182,33 +149,20 @@ pub(super) fn attach(
     // Last assignment wins in systemd EnvironmentFile. Never start the guest
     // through the host namespace if the native launcher lacks this feature.
     let workspace = workspace.display();
-    let (binds, output_env) = if let Some(output) = output {
-        let target = format!("/workspace/out/{name}");
-        let options = if std::env::var("AGENTCLUSTER_WORKSPACE_IDMAP").as_deref() == Ok("1") {
-            "norbind,idmap"
-        } else {
-            "norbind"
-        };
-        (
-            format!(
-                "--bind-ro={workspace}:/workspace/shared:{options} --bind={}:{target}:{options}",
-                output.display()
-            ),
-            format!("AGENTCLUSTER_OUTPUT_DIR=\"{target}\"\n"),
-        )
+
+    let options = if std::env::var("AGENTCLUSTER_WORKSPACE_IDMAP").as_deref() == Ok("1") {
+        "norbind,idmap"
     } else {
-        (format!("--bind={workspace}:/workspace"), String::new())
+        "norbind"
     };
+    let binds = format!(
+        "--bind-ro={workspace}:/workspace/shared:{options} --bind={}:/workspace/out/{name}:{options}",
+        output.display()
+    );
     let links_dir = "/run/agentcluster-links";
-    let env_file = format!("{links_dir}/{name}.env");
     fs::create_dir_all(links_dir)?;
-    #[cfg(unix)]
     fs::set_permissions(links_dir, fs::Permissions::from_mode(0o700))?;
-    fs::write(
-        &env_file,
-        environment_file(settings, llm_credential) + &output_env,
-    )?;
-    body.push_str(&format!("\nPRIVATE_NETWORK=0\nHOST_BRIDGE=\nHOST_ADDRESS=\nLOCAL_ADDRESS=\nNETWORK_NAMESPACE_PATH=/run/netns/{ns}\nEXTRA_NSPAWN_FLAGS=\"--drop-capability=CAP_NET_ADMIN,CAP_NET_RAW {binds} --bind-ro={env_file}:/opt/agentcluster.env\"\n"));
+    body.push_str(&format!("\nPRIVATE_NETWORK=0\nHOST_BRIDGE=\nHOST_ADDRESS=\nLOCAL_ADDRESS=\nNETWORK_NAMESPACE_PATH=/run/netns/{ns}\nEXTRA_NSPAWN_FLAGS=\"--drop-capability=CAP_NET_ADMIN,CAP_NET_RAW {binds}\"\n"));
     fs::write(config, body)?;
     ensure(ip, bridge, &network.tenant_id)?;
     fs::write(marker(name), cidr)?;
@@ -231,7 +185,6 @@ pub(super) fn verify(name: &str, cidr: &str) -> Result<(), RuntimeError> {
 }
 
 pub(super) fn release(name: &str) -> Result<(), RuntimeError> {
-    let _ = fs::remove_file(format!("/run/agentcluster-links/{name}.env"));
     let file = marker(name);
     if !file.try_exists()? {
         return Ok(());
@@ -262,51 +215,5 @@ mod tests {
         for invalid in ["10.247.0.0", "10.247.0.1", "10.247.0.255", "10.247.1.16"] {
             assert!(bridge_network(data, invalid.parse().unwrap()).is_err());
         }
-    }
-
-    #[test]
-    fn environment_file_injects_only_for_runtime_mode() {
-        use crate::blueprint::Package;
-        use crate::scheduler::LlmWireApi;
-
-        let pkg = |llm: &str| Package {
-            files: [(
-                "agent.nix".into(),
-                format!(
-                    r#"{{ pkgs, ... }}: {{
-  schemaVersion = 1;
-  metadata = {{ name = "env-test"; version = "1.0.0"; }};
-  engine = {{ type = "codex"; package = pkgs.codex; executable = "codex"; }};
-  llm = {{ {llm} }};
-}}"#
-                ),
-            )]
-            .into(),
-        };
-        let cred = ResolvedLlmCredential {
-            credential_id: "cred_1".into(),
-            api_url: "https://api.example.com/v1".into(),
-            api_key: r#"sk-a"b$c`d\e"#.into(),
-            wire_api: LlmWireApi::Chat,
-            default_model: Some("gpt-5.2".into()),
-        };
-
-        let gw = pkg(r#"mode = "gateway";"#).preview().unwrap().settings;
-        let gw_env = environment_file(&gw, Some(&cred));
-        assert!(!gw_env.contains("OPENAI_API_KEY"));
-        assert!(!gw_env.contains("AGENTCLUSTER_LLM_API_KEY"));
-
-        let bi = pkg(r#"mode = "builtin";"#).preview().unwrap().settings;
-        let bi_env = environment_file(&bi, Some(&cred));
-        assert!(!bi_env.contains("OPENAI_API_KEY"));
-        assert!(!bi_env.contains("AGENTCLUSTER_LLM_API_KEY"));
-
-        let rt = pkg(r#"mode = "runtime";"#).preview().unwrap().settings;
-        let rt_env = environment_file(&rt, Some(&cred));
-        assert!(rt_env.contains("AGENTCLUSTER_LLM_API_URL=\"https://api.example.com/v1\"\n"));
-        assert!(rt_env.contains("OPENAI_BASE_URL=\"https://api.example.com/v1\"\n"));
-        assert!(rt_env.contains("AGENTCLUSTER_LLM_WIRE_API=\"chat\"\n"));
-        assert!(rt_env.contains(r#"AGENTCLUSTER_LLM_API_KEY="sk-a\"b\$c\`d\\e""#));
-        assert!(rt_env.contains(r#"OPENAI_API_KEY="sk-a\"b\$c\`d\\e""#));
     }
 }

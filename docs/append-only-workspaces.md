@@ -1,23 +1,13 @@
 # Append-only Workspaces
 
-在宿主节点服务的环境里设置 `AGENTCLUSTER_WORKSPACE_MODE=append-only`。启用前先排空该节点并停止或回收旧容器，确保同一宿主目录上的旧可写挂载全部撤销。新容器启动后再恢复接单。
+每个 Run 独占一台临时容器，节点强制只读共享挂载。升级前排空旧节点并撤销旧的可写共享挂载。
 
 | 宿主路径（相对于 `AGENTCLUSTER_INSTANCE_ROOT`） | 容器路径 | 用途 |
 | --- | --- | --- |
 | `workspaces/<storageKey>` | `/workspace/shared` | 同一 Workspace 的共享只读底座 |
-| `workspace-outputs/<instanceId>` | `/workspace/out/<containerName>` | 每个容器独占的可写暂存，通过 `AGENTCLUSTER_OUTPUT_DIR` 获取 |
+| `workspace-outputs/<instanceId>` | `/workspace/out/<containerName>` | 每个容器独占的可写暂存 |
 
-临时文件和工具工作文件可以写进暂存目录。共享 Codex 实例的会话工作目录位于输出目录的 `runs/<runId>` 下，同一容器内的会话仍使用同一 UID。输出目录在容器停止后保留，运维方需要按实例清理。如果同一个 Workspace 还被其他宿主程序写入，只读挂载仍会看到宿主的更新。
-
-## Runtime 与 Agent Engine 的责任边界
-
-共享 Workspace 的写保护由 Linux 的只读挂载强制执行。Codex 或其他 Agent Engine 无需实现文件路径拦截、写入锁或冲突合并。只要进程在受约束的容器内以非特权身份运行，且容器内缺少同一底座的可写别名，应用通过 shell、编辑器或其他工具访问 `/workspace/shared` 时都受同一挂载权限约束。
-
-Engine 的集成只需遵守路径约定。输入从 `/workspace/shared` 读取，产物写入 `AGENTCLUSTER_OUTPUT_DIR`。需要在工作目录生成临时文件的工具，应从可写输出目录运行，并用显式路径引用输入。这些路径约定也适用于其他 Agent Engine。
-
-隔离粒度是容器。同一个容器内并发的 Run 共用输出挂载和 Agent UID。即使给它们不同的起始目录，它们也能访问彼此的暂存文件。如果业务需要隔离同容器的 Run，需由 Runtime 分别授予目录访问权限，或者为这些 Run 分配不同容器。
-
-原子发布规则适用于正式产物。容器可以用普通工具在输出目录创建或修改暂存文件。节点的 Run 收尾流程自动采集并发布正式产物。容器的其他可写路径、进程可见性、网络和凭证仍属于现有运行边界，具体 Engine 的沙箱设置有各自的用途。
+容器中的进程以 agent 身份运行，起始目录为 `/workspace/out/<containerName>/runs/<runId>`。同一租约中的进程可读取彼此暂存的数据。不同 Run 只通过共享目录交付文件。容器销毁成功后，节点清理对应临时输出目录。
 
 ## 声明式 NixOS 容器示例
 
@@ -47,11 +37,11 @@ Engine 的集成只需遵守路径约定。输入从 `/workspace/shared` 读取�
 
 动态驱动给已有 Workspace 模式追加 sticky bit，保留原有读写权限。Sticky bit 按文件和目录所有者限制删除及重命名，同一个宿主 UID 下的两个容器可被视为同一所有者。底座的写入保护由只读挂载提供。发布目录及其祖先需要由可信宿主帐户控制。
 
-如果 nspawn 已使用私有 UID/GID 映射，并且宿主目录按未偏移的 UID/GID 准备，可以设置 `AGENTCLUSTER_WORKSPACE_IDMAP=1`。驱动会为两条 bind 增加 `idmap`，由 nspawn 按容器映射解释权限。这个开关只配置 bind，需要宿主内核、文件系统和 nspawn 支持。部署前用容器内 `agent` 身份验证共享目录可遍历、输出目录可写，并验证其他挂载中的凭证和运行环境仍可访问。手工声明式部署也可以由管理员为固定映射准备对应 UID/GID 的目录和 ACL。
+如果 nspawn 已使用私有 UID/GID 映射，并且宿主目录按未偏移的 UID/GID 准备，可以设置 `AGENTCLUSTER_WORKSPACE_IDMAP=1`。驱动会为两条 bind 增加 `idmap`，由 nspawn 按容器映射解释权限。这个开关只配置 bind，需要宿主内核、文件系统和 nspawn 支持。部署前用容器内 `agent` 身份验证共享目录可遍历、输出目录可写。手工声明式部署也可以由管理员为固定映射准备对应 UID/GID 的目录和 ACL。
 
 ## 发布和读取
 
-启用 append-only 模式后，Runtime 在执行前为 Run 创建 `$AGENTCLUSTER_OUTPUT_DIR/runs/<runId>/artifacts`，并在任务指令中提供完整路径。Agent 把成品写到该目录的第一层。任务结束时，节点自动收集该目录下可见的普通文件，忽略隐藏文件、符号链接和子目录。成功 Run 的整批成品通过一次目录重命名发布到 `/workspace/shared/published/<runId>`，空产物目录可正常完成。采集或发布失败会写入 Run 错误，暂存文件保留。
+Runtime 在执行前为 Run 创建 `$ARTIFACT_DIR`，其路径为 `<workDir>/artifacts`。控制面关闭进程并调用 `POST /internal/v1/environments/{runId}/complete` 后，节点收集该目录顶层可见的普通文件，忽略隐藏文件、符号链接和子目录。整批成品通过一次目录重命名发布到 `/workspace/shared/published/<runId>`。空产物目录可正常完成。发布失败应按 runId 对账，不依赖临时目录保留。
 
 宿主命令 `agentcluster publish` 仍可用于人工补传或恢复，日常任务通过节点自动发布。
 
@@ -65,13 +55,11 @@ agentcluster publish /srv/agentcluster/workspaces/WORKSPACE_KEY/published ac-exa
 
 ## Scheduler 获取交付物
 
-`GET /internal/v1/executions/{runId}` 和执行列表中的每条记录都包含 `artifacts`。节点在成功发布后把清单和终态写入同一条 SQLite 更新。下例为详情响应节选。
+`GET /internal/v1/environments/{runId}` 响应包含 `artifacts`。节点在成功发布后把清单和终态写入同一个 SQLite 事务。下例为详情响应节选。
 
 ```json
 {
   "runId": "run_a1",
-  "workspaceId": "ws_video",
-  "workspaceEpoch": 2,
   "state": "ended",
   "outcome": "succeeded",
   "artifacts": [
@@ -84,7 +72,7 @@ agentcluster publish /srv/agentcluster/workspaces/WORKSPACE_KEY/published ac-exa
 }
 ```
 
-Scheduler 服务用普通 HTTP 客户端查询活跃 Run，按退避和随机抖动控制频率，进入终态后停止。查询无需调用模型。仅在成功时按任务要求匹配清单，确认下游挂载同一租户、同一 Workspace 和有效代次，直接传递 `path`。原文件名由生产者提供，仅作标签。缺少必需文件时记录交付不完整。运行中、无产物、失败、取消及升级前缺少清单的记录返回 `[]`。清单是发布时的记录，Workspace 后续被清理时路径可能失效。
+Scheduler 收到终态回调后查询清单，必要时使用退避轮询对账。查询无需调用模型。仅在成功时按任务要求匹配清单，确认下游挂载同一租户、同一 Workspace 和有效代次，直接传递 `path`。原文件名由生产者提供，仅作标签。缺少必需文件时记录交付不完整。运行中、无产物、失败、取消及升级前缺少清单的记录返回 `[]`。清单是发布时的记录，Workspace 后续被清理时路径可能失效。
 
 ## 完成回调设计草案
 
@@ -99,4 +87,4 @@ Scheduler 服务用普通 HTTP 客户端查询活跃 Run，按退避和随机抖
 
 ## 宿主验收
 
-为同一个 Workspace 启动两个不同容器。以容器内的 `agent` 身份确认两边都能读取已知输入、无法改写或删除输入，并可以在自己的 `AGENTCLUSTER_OUTPUT_DIR` 创建同名暂存文件。一个容器应无法读取另一个容器的暂存输出。让两个 Run 各自把一个成品写入任务指定的发布目录，确认成功后两个容器均能从共享目录读取完整的 `0444` 文件。启用私有 UID/GID 映射的宿主需要重复这组验证。
+运行 `bash tests/nixos_environment_smoke.sh`，检查两份独立租约、只读输入、临时 HOME、跨 Run 发布和撤销。并发场景下可再为同一工作区申请两份租约，验证各自的 workDir 可以放同名文件且互不可见。完成两份租约后再用第三份租约读取两批产物，检查权限为 `0444`。使用私有 UID/GID 映射的宿主需要重复验证。

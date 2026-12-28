@@ -2,10 +2,10 @@
 //! with exponential backoff, jitter,
 //! `Retry-After` handling, 24-hour quarantine, and manual replay preserving `eventId`.
 use crate::{
-    engine::BoxFuture,
     ids::{self, valid_id},
     problem::Failure,
 };
+use futures_util::future::BoxFuture;
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -462,7 +462,7 @@ struct DueRunEvent {
     created_at: i64,
 }
 
-/// Flushes due `run.ended.v1` events to `{scheduler_url}/internal/v1/run-events`. target to scheduler middeware
+/// Flushes due `run.ended.v1` events to `{scheduler_url}/internal/v1/run-events`.
 pub async fn flush_run_events(
     db: &Mutex<Connection>,
     transport: &Arc<dyn OutboxTransport>,

@@ -3,6 +3,7 @@
 
 CREATE TABLE node_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
+    node_id TEXT NOT NULL DEFAULT 'local',
     draining INTEGER NOT NULL DEFAULT 0 CHECK (draining IN (0, 1)),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
@@ -45,14 +46,10 @@ CREATE TABLE local_tenant_networks (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
--- 3. Immutable role package cache stored on this NixOS host.
+-- 3. Immutable environment revision hashes. Source is supplied per request.
 CREATE TABLE revision_cache (
     revision_id TEXT PRIMARY KEY NOT NULL,
     package_hash TEXT NOT NULL,
-    package_files TEXT NOT NULL,
-    engine_type TEXT NOT NULL,
-    engine_executable TEXT NOT NULL,
-    default_settings TEXT NOT NULL,
     system_path TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     last_used_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -66,8 +63,6 @@ CREATE TABLE instances (
     storage_key TEXT NOT NULL,
     pool_key TEXT NOT NULL,
     revision_id TEXT NOT NULL REFERENCES revision_cache(revision_id),
-    config_hash TEXT NOT NULL,
-    runtime_settings TEXT NOT NULL,
     container_name TEXT NOT NULL UNIQUE,
     system_path TEXT,
     assigned_cidr TEXT NOT NULL,
@@ -76,7 +71,6 @@ CREATE TABLE instances (
     tasks_max INTEGER NOT NULL CHECK (tasks_max > 0),
     changing INTEGER NOT NULL DEFAULT 0 CHECK (changing IN (0, 1, 2)),
     state TEXT NOT NULL CHECK (state IN ('preparing', 'running', 'failed', 'stopped')),
-    idle_seconds INTEGER CHECK (idle_seconds IS NULL OR idle_seconds >= 0),
     failure TEXT,
     started_at INTEGER NOT NULL DEFAULT (unixepoch()),
     retired_at INTEGER
@@ -86,62 +80,96 @@ CREATE INDEX idx_instances_pool ON instances(tenant_id, workspace_id, pool_key, 
 CREATE INDEX idx_instances_tenant_state ON instances(tenant_id, state);
 CREATE INDEX idx_instances_workspace_state ON instances(workspace_id, state);
 
--- 5. Per-tenant listening port reservations inside the shared user netns.
-CREATE TABLE instance_ports (
-    tenant_id TEXT NOT NULL REFERENCES local_tenant_networks(tenant_id),
-    protocol TEXT NOT NULL CHECK (protocol IN ('tcp', 'udp')),
-    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
-    instance_id TEXT NOT NULL REFERENCES instances(instance_id) ON DELETE CASCADE,
-    PRIMARY KEY (tenant_id, protocol, port)
-) STRICT;
 
-CREATE INDEX idx_instance_ports_instance ON instance_ports(instance_id);
-
-CREATE TRIGGER release_instance_ports AFTER UPDATE OF state ON instances
-WHEN NEW.state IN ('stopped', 'failed')
-BEGIN
-    DELETE FROM instance_ports WHERE instance_id = NEW.instance_id;
-END;
-
--- 6. Local run executions, token file delivery tracking, and Codex turn state.
+-- 5. A Run owns its instance for the entire lease.
 CREATE TABLE executions (
     run_id TEXT PRIMARY KEY NOT NULL,
-    instance_id TEXT NOT NULL REFERENCES instances(instance_id),
+    instance_id TEXT NOT NULL UNIQUE REFERENCES instances(instance_id),
     tenant_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
     workspace_epoch INTEGER NOT NULL CHECK (workspace_epoch >= 1),
-    user_id TEXT,
-    task_id TEXT,
-    agent_id TEXT,
-    blueprint_key TEXT,
-    source_id TEXT,
-    state TEXT NOT NULL CHECK (state IN ('reserved', 'leased', 'executing', 'stopping', 'ended')),
-    outcome TEXT CHECK (outcome IS NULL OR outcome IN ('succeeded', 'failed', 'cancelled', 'expired', 'interrupted', 'lost')),
+    user_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('reserved','leased','ended')),
+    outcome TEXT CHECK (outcome IN ('succeeded','failed','cancelled','expired','interrupted','lost')),
     deadline INTEGER NOT NULL,
-    token_jti TEXT,
-    token_delivered_at INTEGER,
-    token_removed_at INTEGER,
-    turn_status TEXT CHECK (turn_status IS NULL OR turn_status IN ('running', 'succeeded', 'failed', 'cancelled', 'expired', 'interrupted')),
-    output TEXT,
-    error TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     started_at INTEGER,
     ended_at INTEGER,
-    CHECK ((state = 'ended') = (ended_at IS NOT NULL))
+    artifacts_json TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_type(artifacts_json) = 'array' AND (artifacts_json = '[]' OR outcome IS 'succeeded')),
+    CHECK ((state = 'ended') = (ended_at IS NOT NULL)),
+    CHECK ((state = 'ended') = (outcome IS NOT NULL))
 ) STRICT;
 
-CREATE UNIQUE INDEX idx_instance_busy ON executions(instance_id) WHERE ended_at IS NULL;
-CREATE INDEX idx_executions_instance_ended ON executions(instance_id, ended_at);
-CREATE INDEX idx_executions_token_cleanup ON executions(state, deadline, token_removed_at)
-    WHERE token_delivered_at IS NOT NULL AND token_removed_at IS NULL;
-
+CREATE INDEX idx_executions_expiry ON executions(deadline) WHERE ended_at IS NULL;
 CREATE TRIGGER close_lost_executions AFTER UPDATE OF state ON instances
 WHEN NEW.state IN ('stopped', 'failed')
 BEGIN
-    UPDATE executions
-    SET state = 'ended',
-        outcome = COALESCE(outcome, 'lost'),
-        turn_status = CASE WHEN turn_status = 'running' THEN 'interrupted' ELSE turn_status END,
-        ended_at = COALESCE(ended_at, unixepoch())
-    WHERE instance_id = NEW.instance_id AND ended_at IS NULL;
+    UPDATE executions SET state='ended', outcome='lost', ended_at=unixepoch()
+    WHERE instance_id=NEW.instance_id AND ended_at IS NULL;
+END;
+
+CREATE TABLE run_event_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    event_type TEXT NOT NULL CHECK (event_type = 'run.ended.v1'),
+    node_id TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES executions(run_id),
+    tenant_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    workspace_epoch INTEGER NOT NULL CHECK (workspace_epoch >= 1),
+    outcome TEXT NOT NULL CHECK (outcome IN (
+        'succeeded', 'failed', 'cancelled', 'expired', 'interrupted', 'lost'
+    )),
+    ended_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'delivered', 'quarantined')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_attempt_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    last_error TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    delivered_at INTEGER,
+    UNIQUE(node_id, run_id, event_type)
+) STRICT;
+
+CREATE INDEX idx_run_event_outbox_due ON run_event_outbox(status, next_attempt_at, seq)
+    WHERE status = 'pending';
+CREATE INDEX idx_run_event_outbox_workspace ON run_event_outbox(workspace_id, status);
+
+CREATE TRIGGER enqueue_run_ended_outbox AFTER UPDATE OF state ON executions
+WHEN OLD.state <> 'ended' AND NEW.state = 'ended'
+BEGIN
+    INSERT OR IGNORE INTO run_event_outbox(
+        event_id, event_type, node_id, run_id, tenant_id,
+        workspace_id, workspace_epoch, outcome, ended_at, payload_json
+    )
+    SELECT
+        eid,
+        'run.ended.v1',
+        nid,
+        NEW.run_id,
+        NEW.tenant_id,
+        NEW.workspace_id,
+        NEW.workspace_epoch,
+        COALESCE(NEW.outcome, 'failed'),
+        ts,
+        json_object(
+            'eventId', eid,
+            'type', 'run.ended.v1',
+            'nodeId', nid,
+            'runId', NEW.run_id,
+            'tenantId', NEW.tenant_id,
+            'workspaceId', NEW.workspace_id,
+            'workspaceEpoch', NEW.workspace_epoch,
+            'outcome', COALESCE(NEW.outcome, 'failed'),
+            'endedAt', ts
+        )
+    FROM (
+        SELECT
+            'evt_end_' || lower(hex(randomblob(12))) AS eid,
+            (SELECT node_id FROM node_meta WHERE id = 1) AS nid,
+            strftime('%Y-%m-%dT%H:%M:%SZ', COALESCE(NEW.ended_at, unixepoch()), 'unixepoch') AS ts
+        LIMIT 1 OFFSET 0
+    );
 END;

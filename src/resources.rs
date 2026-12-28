@@ -160,20 +160,9 @@ pub fn set_quota(db: &mut Connection, tenant_id: &str, q: Quota) -> Result<Quota
     Ok(q)
 }
 
-#[cfg(test)]
 pub(crate) fn compute_initial_limits(tx: &Connection, tenant_id: &str) -> Result<Limits, Failure> {
-    compute_initial_limits_for(tx, tenant_id, 1)
-}
-
-pub(crate) fn compute_initial_limits_for(
-    tx: &Connection,
-    tenant_id: &str,
-    max_concurrent_tasks: u32,
-) -> Result<Limits, Failure> {
     let q = quota(tx, tenant_id)?;
     let mut limits = Limits::default();
-    let extra_tasks = max_concurrent_tasks.saturating_sub(1).saturating_mul(32);
-    limits.tasks_max = limits.tasks_max.saturating_add(extra_tasks).min(2048);
     limits.cpu_percent = limits.cpu_percent.min(q.max_cpu_percent);
     limits.memory_bytes = limits.memory_bytes.min(q.max_memory_bytes);
     if limits.cpu_percent == 0 || limits.memory_bytes == 0 {
@@ -290,8 +279,8 @@ mod tests {
         };
         set_quota(&mut db, "ten_a", q).unwrap();
         db.execute(
-            "INSERT INTO revision_cache(revision_id, package_hash, package_files, engine_type, engine_executable, default_settings)
-             VALUES ('rev_1', 'hash', '{}', 'codex', 'codex', '{}')",
+            "INSERT INTO revision_cache(revision_id, package_hash)
+             VALUES ('rev_1', 'hash')",
             [],
         )
         .unwrap();
@@ -301,8 +290,8 @@ mod tests {
         let initial = compute_initial_limits(&tx, "ten_a").unwrap();
         assert_eq!(initial, Limits::default());
         tx.execute(
-            "INSERT INTO instances(instance_id, tenant_id, workspace_id, storage_key, pool_key, revision_id, config_hash, runtime_settings, container_name, assigned_cidr, cpu_percent, memory_bytes, tasks_max, state)
-             VALUES ('inst_1', 'ten_a', 'ws_1', ?1, 'default', 'rev_1', 'cfg', '{}', 'ac-00000001', '10.247.0.17/32', ?2, ?3, ?4, 'running')",
+            "INSERT INTO instances(instance_id, tenant_id, workspace_id, storage_key, pool_key, revision_id, container_name, assigned_cidr, cpu_percent, memory_bytes, tasks_max, state)
+             VALUES ('inst_1', 'ten_a', 'ws_1', ?1, 'default', 'rev_1', 'ac-00000001', '10.247.0.17/32', ?2, ?3, ?4, 'running')",
             params![key, initial.cpu_percent, initial.memory_bytes, initial.tasks_max],
         )
         .unwrap();

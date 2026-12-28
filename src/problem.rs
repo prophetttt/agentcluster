@@ -8,16 +8,12 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Invalid,
-    Forbidden,
     NotFound,
     Conflict,
     IpPoolMissing,
     IpPoolExhausted,
     StaleEpoch,
-    IdempotencyKeyReused,
-    PayloadTooLarge,
     Draining,
-    Unavailable,
     Storage,
 }
 
@@ -65,24 +61,6 @@ impl Problem {
         )
     }
 
-    pub fn idempotency_key_reused(detail: impl Into<String>) -> Self {
-        Self::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "idempotency_key_reused",
-            "幂等键内容冲突",
-            detail,
-        )
-    }
-
-    pub fn payload_too_large(detail: impl Into<String>) -> Self {
-        Self::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            "请求体过大",
-            detail,
-        )
-    }
-
     pub fn unauthenticated(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
@@ -125,7 +103,6 @@ impl Problem {
     pub fn from_failure(err: Failure) -> Self {
         match err {
             Failure::Invalid => Self::validation("输入参数无效"),
-            Failure::Forbidden => Self::forbidden("无权操作该租户或节点的资源"),
             Failure::NotFound => Self::not_found("目标资源不存在"),
             Failure::Conflict => Self::conflict("资源当前状态不允许此操作"),
             Failure::IpPoolMissing => Self::new(
@@ -146,17 +123,12 @@ impl Problem {
                 "工作区代次冲突",
                 "工作区 epoch 已过期或不匹配",
             ),
-            Failure::IdempotencyKeyReused => {
-                Self::idempotency_key_reused("同一幂等键对应了不同的业务内容")
-            }
-            Failure::PayloadTooLarge => Self::payload_too_large("事件消息体超过 256 KiB 上限"),
             Failure::Draining => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "node_draining",
                 "节点正在排空维护",
-                "当前 NixOS 节点正在排空维护，拒绝接收新执行或新监听部署",
+                "当前 NixOS 节点正在排空维护，拒绝分配新环境",
             ),
-            Failure::Unavailable => Self::unavailable("容器运行时构建、启动或凭证投递失败"),
             Failure::Storage => Self::internal(),
         }
     }

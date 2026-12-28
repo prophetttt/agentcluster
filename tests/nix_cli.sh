@@ -11,5 +11,4 @@ case "$system" in
   *) echo "NixOS Agent container checks require Linux, got $system" >&2; exit 1 ;;
 esac
 
-nix build --no-link "path:.#checks.${system}.single-file"
-nix build --no-link "path:.#checks.${system}.folder"
+nix build --no-link "path:.#checks.${system}.standalone-environment"

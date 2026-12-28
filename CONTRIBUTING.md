@@ -18,30 +18,15 @@ Add new source files and migrations to Git first so the flake can see them.
 nix develop .#tests -c bash tests/nixos.sh
 ```
 
-This includes the normally ignored Codex app-server test with a loopback mock.
-No running node or Gateway credentials are required.
-
-For live containers use a dedicated NixOS test node with a separate database,
-a configured bridge and the runtime and flake snapshot from this branch.
-Set `AGENTCLUSTER_SCHEDULER_URL` to
-`http://127.0.0.1:18787` **in the node service environment before starting it**.
-Leave this port free for the mock receiver. Do not use production credentials.
-In a second shell on the same host, export the matching `AGENTCLUSTER_NODE_TOKEN`,
-set `AGENTCLUSTER_NODE_URL` if different from `http://127.0.0.1:8080`, and ensure
-sudo is available. If the service uses `AGENTCLUSTER_WORKSPACE_MODE=append-only`,
-export the same setting in the test shell.
+The suite includes local WebSocket and Unix socket tests. No model account is required.
+For live containers, configure a dedicated [NixOS test node](docs/adr/0017-stateless-execution-environments.md)
+and use the same private node token in the test shell. Leave the production Scheduler disconnected.
 
 ```sh
 nix develop .#tests -c bash tests/nixos.sh --host
 ```
 
-This also runs the default suite. It checks the configured workspace mode,
-container networking, JWT delivery, resource resizing and Run completion callbacks. The receiver returns 503 then 202 for each event.
-The test checks stable retries against the node's HTTP outbox view. Cleanup
-releases the test runs, containers and workspace. Cached revisions and event
-history may remain. Neither command calls the live LLM Gateway.
-
-To run the standard CI checks individually without the Codex loopback test:
+The host test allocates two leases, exercises stdio, checks workspace isolation and published artifacts, and releases the temporary workspace and network.
 
 ```sh
 cargo fmt --check
@@ -56,7 +41,5 @@ Nix Flakes enabled.
 ## Boundaries
 
 - Never commit API keys, tokens, SQLite databases, or local absolute paths.
-- Keep `AGENTCLUSTER_ADMIN_TOKEN` and upstream provider keys in SQLite or
-  runtime environment variables, never in Nix store bundles or Skills.
-- Clearly distinguish static draft import from container provisioning and runtime
-  grants.
+- Use only public, reviewed v2 environment declarations. Store personal credentials outside the node.
+- Regenerate the [API](docs/api/openapi.json) with `cargo run --locked -- openapi > docs/api/openapi.json`.
