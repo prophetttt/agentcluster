@@ -144,6 +144,8 @@ bash tests/nixos_session_resume.sh
 
 每次测试都使用新租户，需要独立的 IPv4 地址。请在**启动节点服务的终端**设置 `AGENTCLUSTER_IP_POOL`，使用 `sudo --preserve-env` 时也要包含该变量。仅在脚本终端设置地址池对已运行的节点无效。若节点未配置地址池，可以在测试终端指定一个已确认空闲、可经测试网桥路由的私网地址，例如 `AGENTCLUSTER_SMOKE_CIDR=10.247.0.200/32`。请按实际网络替换示例，避免复用网关或其他租户地址。创建执行时 `ip_pool_missing` 表示未配置地址池且未绑定地址，`ip_pool_exhausted` 表示地址池已用尽。
 
+若指定 /32 时 `PUT tenants/.../network` 返回 409，请检查之前的测试是否仍持有这个地址。确认旧测试已结束后，可在重跑时同时设置 `AGENTCLUSTER_PREVIOUS_SMOKE_TENANT=ten_resume_...` 和 `AGENTCLUSTER_SMOKE_CIDR`。从上次成功创建 Run 的日志复制完整租户 ID。仅当旧测试租户的地址匹配时，脚本才会回收其空闲实例并尝试解绑。不会取消旧 Run。新租户绑定成功后才提示输入密钥。
+
 脚本创建独立租户和工作区，让 Run A 记住随机码并只回答 SAVED。确认旧容器已从宿主机列表消失后，Run B 使用同一 sessionId 和输入版本 1，在新实例回答原验证码。仅当输出匹配且清理完成时打印 PASS。退出时尝试取消未完成的 Run、回收测试容器、释放测试租户的 IP 并删除测试工作区。执行记录和角色缓存仍会保留。
 
 ## 事件触发与常驻监听

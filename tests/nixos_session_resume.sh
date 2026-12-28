@@ -46,6 +46,10 @@ request() {
       return 1
     fi
     echo "$method $route failed: $body" >&2
+    if [[ "$method" == PUT && "$route" == "tenants/$tenant/network" ]] &&
+       jq -e '.status == 409' <<<"$body" >/dev/null 2>&1; then
+      echo "$cidr is unavailable. Use a free /32 or set AGENTCLUSTER_PREVIOUS_SMOKE_TENANT to the previous test tenant holding this address." >&2
+    fi
     if [[ "$route" == executions && -z "${AGENTCLUSTER_SMOKE_CIDR:-}" ]] &&
        jq -e '.status == 409 and (.code == "conflict" or .code == "ip_pool_missing" or .code == "ip_pool_exhausted")' <<<"$body" >/dev/null 2>&1; then
       echo "Check AGENTCLUSTER_IP_POOL in the node service (including sudo --preserve-env) and available addresses, or set AGENTCLUSTER_SMOKE_CIDR to an unused private /32 for this test." >&2
@@ -93,12 +97,6 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ -z "$key" ]]; then
-  [[ -t 0 ]] || die "Set DEEPSEEK_API_KEY or run interactively"
-  IFS= read -rs -p "DeepSeek API key (hidden): " key
-  echo
-fi
-[[ -n "$key" ]] || die "Missing DeepSeek API key"
 echo "[1/5] Preparing DeepSeek model=$model tenant=$tenant workspace=$ws session=$session"
 if [[ -n "${AGENTCLUSTER_BIN:-}" ]]; then
   package="$("$AGENTCLUSTER_BIN" pack agents/codex)"
@@ -111,13 +109,36 @@ preview="$(request POST revisions/preview -d "$package")"
 settings="$(jq -ce --arg cred "$credential" --arg model "$model" '
   .settings | .llm={mode:"runtime",credentialRef:$cred,model:$model}
   | .instancePolicy.maxConcurrentTasks=1 | .instancePolicy.idleTimeoutSeconds=600' <<<"$preview")"
-jq -nc --argjson p "$package" '{package:$p}' | request PUT "revisions/$rev" -d @- >/dev/null
 request PUT "workspaces/$ws" -d "{\"tenantId\":\"$tenant\",\"epoch\":1}" >/dev/null
 registered=true
-if [[ -n "${AGENTCLUSTER_SMOKE_CIDR:-}" ]]; then
-  jq -nc --arg cidr "$AGENTCLUSTER_SMOKE_CIDR" '{cidr:$cidr}' |
+cidr="${AGENTCLUSTER_SMOKE_CIDR:-}"
+previous="${AGENTCLUSTER_PREVIOUS_SMOKE_TENANT:-}"
+if [[ -n "$previous" ]]; then
+  [[ "$previous" =~ ^ten_resume_[0-9a-f]{24}$ && -n "$cidr" ]] ||
+    die "Specify a previous session smoke tenant and AGENTCLUSTER_SMOKE_CIDR"
+  binding="$(request GET "tenants/$previous/network")"
+  if jq -e --arg t "$previous" --arg ip "$cidr" '.tenantId==$t and .cidr==$ip' <<<"$binding" >/dev/null; then
+    echo "Releasing $cidr from previous test tenant $previous (idle instances only)"
+    jq -nc --arg t "$previous" '{tenantId:$t}' | request POST instances/retire -d @- >/dev/null
+    request DELETE "tenants/$previous/network" >/dev/null ||
+      die "Cannot release $cidr from $previous. Check its active Runs and instances."
+  else
+    echo "No matching binding on $previous. Leaving that tenant unchanged."
+  fi
+fi
+if [[ -n "$cidr" ]]; then
+  echo "Binding $cidr to $tenant"
+  jq -nc --arg cidr "$cidr" '{cidr:$cidr}' |
     request PUT "tenants/$tenant/network" -d @- >/dev/null
 fi
+
+if [[ -z "$key" ]]; then
+  [[ -t 0 ]] || die "Set DEEPSEEK_API_KEY or run interactively"
+  IFS= read -rs -p "DeepSeek API key (hidden): " key
+  echo
+fi
+[[ -n "$key" ]] || die "Missing DeepSeek API key"
+jq -nc --argjson p "$package" '{package:$p}' | request PUT "revisions/$rev" -d @- >/dev/null
 
 # Send the secret over stdin only. Both leases must resolve the same credential.
 credential_pending=true
