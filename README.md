@@ -128,6 +128,22 @@ AGENTCLUSTER_NODE_TOKEN=your-node-token bash tests/nixos_instance_smoke.sh
 AGENTCLUSTER_NODE_TOKEN=your-node-token CODEX_MODEL=gpt-5.2 bash tests/nixos_codex_smoke.sh
 ```
 
+### 在宿主机验证销毁后恢复 Codex 会话
+
+使用本分支的 Runtime、持久化的 `AGENTCLUSTER_INSTANCE_ROOT` 和可访问的测试 Gateway。脚本会发起两轮真实模型请求。需要 Bash、curl、jq、coreutils 和查看本机 `nixos-container list` 的 sudo 权限。打包时依次使用 `AGENTCLUSTER_BIN`、`./result/bin/agentcluster` 或 Cargo。
+
+```sh
+# 本地调试节点已使用 --no-auth 启动时，在另一个终端执行
+AGENTCLUSTER_NO_AUTH=1 CODEX_MODEL=gpt-5.2 bash tests/nixos_session_resume.sh
+
+# 开启认证时，预先导出 AGENTCLUSTER_NODE_TOKEN 并取消 AGENTCLUSTER_NO_AUTH
+CODEX_MODEL=gpt-5.2 bash tests/nixos_session_resume.sh
+```
+
+请将模型名替换为 Gateway 支持的型号。脚本默认访问 `http://127.0.0.1:8080`，可用 `AGENTCLUSTER_NODE_URL` 指向同一宿主机上的其他端口。调试开关只影响脚本发送的请求，不修改节点鉴权配置。
+
+脚本创建独立租户和工作区，让 Run A 记住随机码并只回答 SAVED。确认旧容器已从宿主机列表消失后，Run B 使用同一 sessionId 和输入版本 1，在新实例回答原验证码。仅当输出匹配且清理完成时打印 PASS。退出时尝试取消未完成的 Run、回收测试容器并删除测试工作区。执行记录和角色缓存仍会保留。
+
 ## 事件触发与常驻监听
 
 Trigger、Scheduler 和 Runtime 的开发分工、接口样例与联调顺序见 [ADR 0014](docs/adr/0014-event-triggers-and-resident-listeners.md)。
