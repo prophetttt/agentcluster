@@ -14,6 +14,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Parameters for a single agent turn inside a leased container instance.
 #[derive(Clone, Debug)]
 pub struct TurnRequest {
+    pub(crate) continuity: Option<Arc<crate::session::Continuity>>,
     pub run_id: String,
     pub container_name: String,
     pub executable: String,

@@ -16,9 +16,9 @@
 
 - `src/main.rs`：CLI 入口，支持 `serve`（保留 `control` 别名）、`pack`、`openapi`、`publish`。
 - `src/node_api.rs`、`src/node_api/turns.rs`、`src/node_api/openapi.rs`：节点内部 HTTP API（`/healthz`、`/internal/v1/**`）与 OpenAPI 3.1 文档生成。
-- `src/listeners.rs`、`src/listener-service.nix`、`src/outbox.rs`：常驻 Listener 专用容器生命周期、单调时钟租约守护、`/run/agentcluster/listener.sock` 本地事件套接字，以及 `run.ended.v1` / `listener-events` 持久化发件箱与退避重投（[ADR 0014](docs/adr/0014-event-triggers-and-resident-listeners.md)）。
+- `src/outbox.rs`：`run.ended.v1` 持久化发件箱与退避重投（[ADR 0014](docs/adr/0014-event-triggers-and-resident-listeners.md)）。
 - `src/run_token.rs`：节点级 Ed25519 密钥持久化、RFC 8037 JWKS 与 Run JWT 签发/验签。
-- `src/migrations.rs`、`migrations/0001_node_runtime.sql`..`0006_listeners_and_outbox.sql`：统一使用 `rusqlite` 管理的本机 SQLite `STRICT` 表（含 `node_meta`、常驻 `listeners` 与两个事件发件箱）。
+- `src/migrations.rs`、`migrations/0001_node_runtime.sql`..`0007_retire_listeners.sql`：统一使用 `rusqlite` 管理的本机 SQLite `STRICT` 表（含 `node_meta`、Run 完成事件发件箱。外部订阅由 Java Trigger Service 管理）。
 - `src/scheduler.rs`、`src/network.rs`、`src/resources.rs`：工作区 `epoch` 校验、角色包缓存、容器池复用、租户私网 IP/端口互斥、cgroup 配额与运行时扩容。
 - `src/instance_runtime.rs`、`src/instance_runtime/user_network.rs`、`src/codex-service.nix`、`src/engine/`：NixOS 容器驱动、网络命名空间挂载、凭证投递与可插拔 Agent Engine 客户端。
 

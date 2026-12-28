@@ -23,7 +23,7 @@ No running node or Gateway credentials are required.
 
 For live containers use a dedicated NixOS test node with a separate database,
 a configured bridge and the runtime and flake snapshot from this branch.
-Set both `AGENTCLUSTER_SCHEDULER_URL` and `AGENTCLUSTER_TRIGGER_URL` to
+Set `AGENTCLUSTER_SCHEDULER_URL` to
 `http://127.0.0.1:18787` **in the node service environment before starting it**.
 Leave this port free for the mock receiver. Do not use production credentials.
 In a second shell on the same host, export the matching `AGENTCLUSTER_NODE_TOKEN`,
@@ -36,8 +36,7 @@ nix develop .#tests -c bash tests/nixos.sh --host
 ```
 
 This also runs the default suite. It checks the configured workspace mode,
-container networking, JWT delivery, resource resizing, Listener socket reporting,
-lease renewal and shutdown. The receiver returns 503 then 202 for each event.
+container networking, JWT delivery, resource resizing and Run completion callbacks. The receiver returns 503 then 202 for each event.
 The test checks stable retries against the node's HTTP outbox view. Cleanup
 releases the test runs, containers and workspace. Cached revisions and event
 history may remain. Neither command calls the live LLM Gateway.

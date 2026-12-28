@@ -130,30 +130,12 @@ pub struct Database {
     pub access: String,
     env: String,
 }
-fn default_listener_restart_sec() -> u32 {
-    10
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ListenerSpec {
-    pub package: String,
-    pub executable: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub events: Vec<String>,
-    #[serde(default = "default_listener_restart_sec")]
-    pub restart_sec: u32,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Build {
     schema_version: u32,
     pub metadata: Metadata,
     pub engine: Engine,
-    #[serde(default)]
-    pub listeners: BTreeMap<String, ListenerSpec>,
     #[serde(default)]
     skills: Vec<Skill>,
     #[serde(default)]
@@ -515,35 +497,6 @@ impl Package {
                 check(hook)?
             }
         }
-        for (key, listener) in &build.listeners {
-            if !valid_id(key) || key.starts_with('.') {
-                return Err(format!("Listener 键名无效：{key}"));
-            }
-            if !valid_id(&listener.package)
-                || listener.package.starts_with('.')
-                || !valid_id(&listener.executable)
-                || listener.executable.starts_with('.')
-            {
-                return Err(format!("Listener {key} 包名或可执行文件名无效"));
-            }
-            if listener.args.iter().any(|a| a.contains('\0')) {
-                return Err(format!("Listener {key} 参数包含无效字符"));
-            }
-            if !(1..=3600).contains(&listener.restart_sec) {
-                return Err(format!("Listener {key} restartSec 必须在 1..=3600 秒之间"));
-            }
-            let mut seen_events = HashSet::new();
-            if listener.events.is_empty()
-                || listener
-                    .events
-                    .iter()
-                    .any(|ev| !valid_id(ev) || ev.starts_with('.') || !seen_events.insert(ev))
-            {
-                return Err(format!(
-                    "Listener {key} events 必须为非空且不重复的事件类型列表"
-                ));
-            }
-        }
         Ok(Preview { build, settings })
     }
 }
@@ -730,62 +683,5 @@ mod runtime_tests {
         assert!(rt_cred.validate().is_ok());
         assert_ne!(rt.config_hash(), rt_cred.config_hash());
         assert_ne!(rt.config_hash(), bi.config_hash());
-    }
-
-    #[test]
-    fn listeners_schema_supports_dotted_and_nested_declarations_and_validates() {
-        let valid = Package {
-            files: [(
-                "agent.nix".into(),
-                r#"{ pkgs, ... }: {
-  schemaVersion = 1;
-  metadata = { name = "mail-agent"; version = "1.0.0"; };
-  engine = { type = "codex"; package = pkgs.codex; executable = "codex"; };
-  listeners.inbox = {
-    package = pkgs.mailListener;
-    executable = "mail-listener";
-    events = [ "mail.received.v1" ];
-    restartSec = 10;
-  };
-}"#
-                .into(),
-            )]
-            .into(),
-        };
-        let preview = valid.preview().unwrap();
-        let inbox = &preview.build.listeners["inbox"];
-        assert_eq!(inbox.package, "mailListener");
-        assert_eq!(inbox.executable, "mail-listener");
-        assert_eq!(inbox.events, vec!["mail.received.v1"]);
-        assert_eq!(inbox.restart_sec, 10);
-
-        for bad in [
-            // String package instead of pkgs.*
-            r#"listeners.inbox = { package = "mail"; executable = "mail-listener"; events = [ "mail.received.v1" ]; };"#,
-            // Empty events
-            r#"listeners.inbox = { package = pkgs.mailListener; executable = "mail-listener"; events = [ ]; };"#,
-            // Duplicate events
-            r#"listeners.inbox = { package = pkgs.mailListener; executable = "mail-listener"; events = [ "a.v1" "a.v1" ]; };"#,
-            // Out-of-range restartSec
-            r#"listeners.inbox = { package = pkgs.mailListener; executable = "mail-listener"; events = [ "a.v1" ]; restartSec = 0; };"#,
-            // Path traversal executable
-            r#"listeners.inbox = { package = pkgs.mailListener; executable = "../bad"; events = [ "a.v1" ]; };"#,
-        ] {
-            let pkg = Package {
-                files: [(
-                    "agent.nix".into(),
-                    format!(
-                        r#"{{ pkgs, ... }}: {{
-  schemaVersion = 1;
-  metadata = {{ name = "mail-agent"; version = "1.0.0"; }};
-  engine = {{ type = "codex"; package = pkgs.codex; executable = "codex"; }};
-  {bad}
-}}"#
-                    ),
-                )]
-                .into(),
-            };
-            assert!(pkg.preview().is_err(), "{bad}");
-        }
     }
 }

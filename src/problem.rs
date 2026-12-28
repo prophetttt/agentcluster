@@ -11,11 +11,7 @@ pub enum Failure {
     Forbidden,
     NotFound,
     Conflict,
-    CapacityExhausted,
     StaleEpoch,
-    StaleGeneration,
-    RevisionConflict,
-    LeaseExpired,
     IdempotencyKeyReused,
     PayloadTooLarge,
     Draining,
@@ -130,35 +126,11 @@ impl Problem {
             Failure::Forbidden => Self::forbidden("无权操作该租户或节点的资源"),
             Failure::NotFound => Self::not_found("目标资源不存在"),
             Failure::Conflict => Self::conflict("资源当前状态不允许此操作"),
-            Failure::CapacityExhausted => Self::new(
-                StatusCode::CONFLICT,
-                "capacity_exhausted",
-                "实例容量不足",
-                "租户容器配额不足，无法分配新容器",
-            ),
             Failure::StaleEpoch => Self::new(
                 StatusCode::CONFLICT,
                 "stale_epoch",
                 "工作区代次冲突",
                 "工作区 epoch 已过期或不匹配",
-            ),
-            Failure::StaleGeneration => Self::new(
-                StatusCode::CONFLICT,
-                "stale_generation",
-                "监听代次已过期",
-                "Listener generation 已过期或已撤销",
-            ),
-            Failure::RevisionConflict => Self::new(
-                StatusCode::CONFLICT,
-                "revision_conflict",
-                "同代配置冲突",
-                "相同代次的参数与已登记分配不一致",
-            ),
-            Failure::LeaseExpired => Self::new(
-                StatusCode::CONFLICT,
-                "lease_expired",
-                "租约已过期",
-                "Listener 租约已过期，无法启动或续租",
             ),
             Failure::IdempotencyKeyReused => {
                 Self::idempotency_key_reused("同一幂等键对应了不同的业务内容")

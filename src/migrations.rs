@@ -27,6 +27,14 @@ const SCRIPTS: &[(&str, &str)] = &[
         "0006_listeners_and_outbox",
         include_str!("../migrations/0006_listeners_and_outbox.sql"),
     ),
+    (
+        "0007_retire_listeners",
+        include_str!("../migrations/0007_retire_listeners.sql"),
+    ),
+    (
+        "0008_codex_sessions",
+        include_str!("../migrations/0008_codex_sessions.sql"),
+    ),
 ];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -72,6 +80,54 @@ fn apply(db: &mut Connection, scripts: &[(&str, &str)]) -> rusqlite::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retire_listeners_requires_drain_and_preserves_history() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        apply(&mut db, &SCRIPTS[..6]).unwrap();
+        db.execute_batch("
+            INSERT INTO local_tenant_networks(tenant_id) VALUES ('tenant');
+            INSERT INTO local_workspaces(workspace_id, tenant_id, storage_key, epoch)
+              VALUES ('ws', 'tenant', '0123456789abcdef0123456789abcdef', 1);
+            INSERT INTO revision_cache(revision_id, package_hash, package_files, engine_type, engine_executable, default_settings)
+              VALUES ('rev','hash','{}','codex','codex','{}');
+            INSERT INTO listeners(listener_id,generation,tenant_id,trigger_id,revision,workspace_id,workspace_epoch,
+              revision_id,listener_key,credential_ref,source_credential,resume_cursor,cpu_percent,memory_bytes,tasks_max,
+              desired_state,state,lease_expires_at,lease_expires_at_ms)
+              VALUES ('lst',1,'tenant','trigger',1,'ws',1,'rev','mail','ref','secret','cursor',1,1024,1,'running','running','ts',1);
+            INSERT INTO listener_event_outbox(event_id,tenant_id,trigger_id,revision,listener_id,node_id,generation,
+              event_type,source_event_id,occurred_at,content_hash,payload_json)
+              VALUES ('evt','tenant','trigger',1,'lst','node',1,'mail','msg','ts','hash','{}');
+        ").unwrap();
+        let error = apply(&mut db, SCRIPTS).unwrap_err();
+        assert!(error.to_string().contains("Stop resident listeners"));
+        db.execute_batch("UPDATE listeners SET state='stopped',desired_state='stopped'")
+            .unwrap();
+        apply(&mut db, SCRIPTS).unwrap();
+        apply(&mut db, SCRIPTS).unwrap();
+        let result: (String, String) = db
+            .query_row(
+                "SELECT e.event_id,l.resume_cursor FROM archived_listener_events e
+             JOIN archived_listeners l USING(listener_id)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(result, ("evt".into(), "cursor".into()));
+        assert!(
+            db.prepare("SELECT source_credential FROM archived_listeners")
+                .is_err()
+        );
+        assert!(db.prepare("SELECT * FROM listeners").is_err());
+        assert!(db.prepare("SELECT * FROM listener_event_outbox").is_err());
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
 
     #[test]
     fn schema_is_idempotent_and_enforces_triggers() {

@@ -25,7 +25,7 @@ request() {
 confirm_delivery() {
   local queue="$1" target="$2" event_id attempt
   event_id="$(jq -ser --arg target "$target" \
-    'map(select((.runId // .listenerId) == $target))[0].eventId' "$scratch/events")"
+    'map(select(.runId == $target))[0].eventId' "$scratch/events")"
   for ((attempt=0; attempt<15; attempt++)); do
     if request "$base/internal/v1/outbox?queue=$queue&state=delivered" |
       jq -e --arg id "$event_id" --arg target "$target" --arg tenant "$tenant" '
@@ -41,9 +41,6 @@ confirm_delivery() {
 
 cleanup() {
   local id
-  if [[ -n "$listener_url" ]]; then
-    request -X DELETE "$listener_url?generation=1" >/dev/null 2>&1 || true
-  fi
   for id in "${peer_run:-}" "${run_id:-}" "${rep_run:-}"; do
     if [[ -n "$id" ]]; then
       request -X DELETE "$base/internal/v1/executions/$id" >/dev/null 2>&1 || true
@@ -76,7 +73,6 @@ cleanup() {
 scratch=""
 receiver=""
 registered=""
-listener_url=""
 run_id="" peer_run="" rep_run=""
 trap cleanup EXIT
 
@@ -257,61 +253,6 @@ if $callbacks; then
     ((i < 45)) || { echo "Missing stable Run callback retry for $id" >&2; exit 1; }
     confirm_delivery run "$id"
   done
-
-  listener="lst-$suffix"
-  listener_url="$base/internal/v1/listeners/$listener"
-  revision="rev-listener-$suffix"
-  package="$(cargo run --quiet --locked -- pack tests/nix/listener)"
-  request -X PUT -d "$(jq -n --argjson p "$package" '{package:$p}')" \
-    "$base/internal/v1/revisions/$revision" >/dev/null
-  expires="$(date -u -d '+15 minutes' +%FT%TZ)"
-  body="$(jq -n --arg id "$listener" --arg t "$tenant" --arg w "$ws" \
-    --arg rev "$revision" --arg expires "$expires" '{
-      listenerId:$id, generation:1, tenantId:$t, triggerId:$id, revision:1,
-      workspaceId:$w, workspaceEpoch:1, revisionId:$rev, listenerKey:"inbox",
-      credentialRef:"smoke", sourceCredential:"fixture-secret", resumeCursor:"msg_41",
-      leaseExpiresAt:$expires, limits:{cpuPercent:25,memoryBytes:268435456,tasksMax:64}
-    }')"
-  request -X PUT -d "$body" "$listener_url" | jq -e '.generation == 1' >/dev/null
-  for ((i=0; i<840; i++)); do
-    view="$(request "$listener_url")"
-    jq -e 'has("sourceCredential") | not' <<<"$view" >/dev/null
-    case "$(jq -er .state <<<"$view")" in
-      running) break ;;
-      failed|expired|stopped)
-        jq '{state,lastErrorCode}' <<<"$view" >&2
-        exit 1 ;;
-    esac
-    sleep 1
-  done
-  ((i < 840)) || { echo "Listener did not start" >&2; exit 1; }
-  renewed="$(date -u -d '+20 minutes' +%FT%TZ)"
-  request -X PUT -d "$(jq -n --arg exp "$renewed" \
-    '{generation:1,workspaceEpoch:1,leaseExpiresAt:$exp}')" "$listener_url/lease" |
-    jq -e --arg exp "$renewed" '.generation == 1 and .leaseExpiresAt == $exp' >/dev/null
-  for ((i=0; i<60; i++)); do
-    kill -0 "$receiver"
-    if jq -se --arg id "$listener" '
-      map(select(.listenerId == $id)) | .[0] as $first |
-      length >= 2 and all(. == $first) and $first.generation == 1 and
-      $first.type == "mail.received.v1" and $first.sourceEventId == "msg_42" and
-      $first.payload == {"previous":"msg_41"} and $first.cursor == "msg_42" and
-      ($first | tostring | contains("fixture-secret") | not)' "$scratch/events" >/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  ((i < 60)) || { echo "Missing stable Listener callback retry for $listener" >&2; exit 1; }
-  confirm_delivery listener "$listener"
-  request -X DELETE "$listener_url?generation=1" >/dev/null
-  for ((i=0; i<60; i++)); do
-    if request "$listener_url" | jq -e '.state == "stopped"' >/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  ((i < 60)) || { echo "Listener did not stop" >&2; exit 1; }
-  listener_url=""
-  echo "Verified Run and Listener callback retries, guest socket delivery, lease renewal and shutdown."
+  echo "Verified Run callback retries."
 fi
 echo "Verified JWKS, Run JWT, shared netns, port conflict, cgroup resize, retirement and workspace mounts."

@@ -138,6 +138,12 @@ pub(super) async fn submit(
             LlmMode::Builtin => (override_model.or(settings.llm.model), false),
         };
 
+        let continuity = crate::session::Continuity::load(
+            &tx,
+            &run_id,
+            &container_name,
+            state.instance_root.as_deref(),
+        )?;
         tx.execute(
             "UPDATE executions
              SET state = 'executing', turn_status = 'running', turn_goal = ?1, turn_model = ?2,
@@ -150,6 +156,7 @@ pub(super) async fn submit(
         Job {
             engine,
             request: TurnRequest {
+                continuity,
                 run_id,
                 container_name,
                 executable: engine_executable,
@@ -241,7 +248,7 @@ async fn execute(state: &NodeApp, job: &Job) -> Result<(String, bool), String> {
             .map_err(|err| format!("artifact directory preparation failed: {err}"))?;
     if let Some(path) = &artifact_output {
         request.goal = format!(
-            "Workspace input files are under /workspace/shared. Place completed deliverables as regular files directly in {path}. The runtime publishes files from that directory automatically after a successful turn. Keep intermediate files elsewhere.\n\n{}",
+            "Only the current Run delivery path applies. Workspace input files are under /workspace/shared. Place completed deliverables as regular files directly in {path}. The runtime publishes files from that directory automatically after a successful turn. Keep intermediate files elsewhere.\n\n{}",
             request.goal
         );
     }
@@ -318,7 +325,7 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), St
         }
         let current: Option<String> = db
             .query_row(
-                "SELECT state FROM executions WHERE run_id = ?1",
+                "SELECT CASE WHEN state='executing' AND deadline<=unixepoch() THEN 'expired' ELSE state END FROM executions WHERE run_id = ?1",
                 [&handle.run_id],
                 |r| r.get(0),
             )
@@ -338,6 +345,7 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), St
             });
         }
         let (status, output, error) = match (current.as_deref(), result) {
+            (Some("expired"), _) => ("expired", None, Some("execution lease expired".to_owned())),
             (Some("stopping"), _) => ("cancelled", None, None),
             (_, Err(ref err)) if err == "cancelled" => ("cancelled", None, None),
             (_, Err(ref err)) if err == "expired" => {
@@ -346,13 +354,24 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), St
             (_, Ok(text)) => ("succeeded", Some(text), None),
             (_, Err(err)) => ("failed", None, Some(err)),
         };
-        if let Err(err) = db.execute(
-            "UPDATE executions
+        let persist = (|| -> rusqlite::Result<()> {
+            let tx = db.unchecked_transaction()?;
+            let updated = tx.execute(
+                "UPDATE executions
              SET state = 'ended', outcome = ?1, turn_status = ?1,
                  output = ?2, error = ?3, ended_at = unixepoch(), artifacts_json = ?5
              WHERE run_id = ?4 AND ended_at IS NULL",
-            params![status, output, error, handle.run_id, artifacts_json],
-        ) {
+                params![status, output, error, handle.run_id, artifacts_json],
+            )?;
+            if updated == 1
+                && status == "succeeded"
+                && let Some(c) = &job.request.continuity
+            {
+                c.commit(&tx)?;
+            }
+            tx.commit()
+        })();
+        if let Err(err) = persist {
             eprintln!(
                 "failed to record terminal state for {}: {err}",
                 handle.run_id

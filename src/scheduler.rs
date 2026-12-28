@@ -169,7 +169,6 @@ pub struct UserNetwork {
 #[serde(rename_all = "camelCase")]
 pub struct NodeStats {
     pub active_executions: u32,
-    pub active_listeners: u32,
     pub running_instances: u32,
     pub preparing_instances: u32,
 }
@@ -303,6 +302,12 @@ pub struct ExecutionListView {
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateExecutionInput {
+    /// Optional node-local Codex conversation. Omit for an ephemeral thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Reject a missing or stale checkpoint. Zero requires a fresh session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_version: Option<i64>,
     #[serde(default)]
     pub run_id: Option<String>,
     pub tenant_id: String,
@@ -361,6 +366,12 @@ pub struct CancelledTurn {
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionLeaseView {
+    /// Optional node-local Codex conversation. Omit for an ephemeral thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Input checkpoint generation at reservation (0 starts a new thread).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_version: Option<i64>,
     pub run_id: String,
     pub instance_id: String,
     pub container_name: String,
@@ -376,6 +387,12 @@ pub struct ExecutionLeaseView {
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionStatusView {
+    /// Optional node-local Codex conversation. Omit for an ephemeral thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Input checkpoint generation at reservation (0 starts a new thread).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_version: Option<i64>,
     pub run_id: String,
     pub instance_id: String,
     pub container_name: String,
@@ -433,11 +450,6 @@ pub fn node_stats(db: &Connection) -> rusqlite::Result<NodeStats> {
         [],
         |r| r.get(0),
     )?;
-    let active_listeners: u32 = db.query_row(
-        "SELECT COUNT(*) FROM listeners WHERE state NOT IN ('stopped', 'expired', 'failed')",
-        [],
-        |r| r.get(0),
-    )?;
     let running_instances: u32 = db.query_row(
         "SELECT COUNT(*) FROM instances WHERE state = 'running'",
         [],
@@ -450,7 +462,6 @@ pub fn node_stats(db: &Connection) -> rusqlite::Result<NodeStats> {
     )?;
     Ok(NodeStats {
         active_executions,
-        active_listeners,
         running_instances,
         preparing_instances,
     })
@@ -525,8 +536,7 @@ pub fn upsert_workspace(
         }
         if input.epoch > existing_epoch {
             let busy: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM executions WHERE workspace_id = ?1 AND ended_at IS NULL)
-                     OR EXISTS(SELECT 1 FROM listeners WHERE workspace_id = ?1 AND state NOT IN ('stopped', 'expired', 'failed'))",
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE workspace_id = ?1 AND ended_at IS NULL)",
                 [workspace_id],
                 |r| r.get(0),
             )?;
@@ -593,8 +603,7 @@ pub fn delete_workspace(db: &mut Connection, workspace_id: &str) -> Result<Strin
         return Ok(storage_key);
     }
     let busy: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM instances WHERE workspace_id = ?1 AND state IN ('preparing', 'running'))
-             OR EXISTS(SELECT 1 FROM listeners WHERE workspace_id = ?1 AND state NOT IN ('stopped', 'expired', 'failed'))",
+        "SELECT EXISTS(SELECT 1 FROM instances WHERE workspace_id = ?1 AND state IN ('preparing', 'running'))",
         [workspace_id],
         |r| r.get(0),
     )?;
@@ -874,19 +883,6 @@ pub fn delete_revision(
         return Err((
             Failure::Conflict,
             Some("仍有个人 Blueprint 引用该角色包，无法删除".into()),
-        ));
-    }
-    let lst_count: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM listeners WHERE revision_id = ?1",
-            [revision_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| (Failure::from(e), None))?;
-    if lst_count > 0 {
-        return Err((
-            Failure::Conflict,
-            Some("仍有常驻 Listener 记录引用该角色包，无法删除".into()),
         ));
     }
     tx.execute(
@@ -1476,6 +1472,8 @@ pub fn list_workspaces(
 
 fn map_execution_status_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionStatusView> {
     Ok(ExecutionStatusView {
+        session_id: r.get(23)?,
+        session_version: r.get(24)?,
         run_id: r.get(0)?,
         instance_id: r.get(1)?,
         container_name: r.get(2)?,
@@ -1537,7 +1535,7 @@ pub fn list_executions(
                 e.state, e.outcome, e.deadline,
                 e.token_delivered_at IS NOT NULL, e.token_removed_at IS NOT NULL,
                 e.turn_status, e.turn_goal, e.turn_model, e.output, e.error,
-                e.created_at, e.started_at, e.ended_at, e.artifacts_json
+                e.created_at, e.started_at, e.ended_at, e.artifacts_json, e.session_id, e.session_version
          FROM executions e
          JOIN instances i ON i.instance_id = e.instance_id
          WHERE (?1 IS NULL OR e.tenant_id = ?1)
@@ -1584,6 +1582,7 @@ pub fn prepare_execution(
         &req.agent_id,
         &req.blueprint_key,
         &req.source_id,
+        &req.session_id,
     ]
     .into_iter()
     .flatten()
@@ -1691,14 +1690,66 @@ pub fn prepare_execution(
         },
     };
 
+    if req
+        .expected_session_version
+        .is_some_and(|v| v < 0 || req.session_id.is_none())
+    {
+        return Err(Failure::Invalid);
+    }
+    let session_version =
+        if let Some(id) = &req.session_id {
+            if engine_type != "codex" || policy.max_concurrent_tasks != 1 || req.user_id.is_none() {
+                return Err(Failure::Invalid);
+            }
+            tx.execute(
+            "INSERT INTO codex_sessions(session_id,tenant_id,workspace_id,workspace_epoch,user_id,
+             revision_id,agent_id,blueprint_key,source_id,config_hash)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(session_id) DO NOTHING",
+            params![id, req.tenant_id, req.workspace_id, req.workspace_epoch, req.user_id,
+                req.revision_id,req.agent_id,req.blueprint_key,req.source_id,config_hash])?;
+            let version: i64 = tx
+                .query_row(
+                    "SELECT version FROM codex_sessions WHERE session_id=?1 AND tenant_id=?2
+             AND workspace_id=?3 AND workspace_epoch=?4 AND user_id=?5 AND revision_id=?6
+             AND agent_id IS ?7 AND blueprint_key IS ?8 AND source_id IS ?9 AND config_hash=?10",
+                    params![
+                        id,
+                        req.tenant_id,
+                        req.workspace_id,
+                        req.workspace_epoch,
+                        req.user_id,
+                        req.revision_id,
+                        req.agent_id,
+                        req.blueprint_key,
+                        req.source_id,
+                        config_hash
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(Failure::Forbidden)?;
+            if req.expected_session_version.is_some_and(|v| v != version) {
+                return Err(Failure::Conflict);
+            }
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND ended_at IS NULL)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Failure::Conflict);
+            }
+            Some(version)
+        } else {
+            None
+        };
+
     let assigned_cidr = network::allocate(&tx, &req.tenant_id, ip_pool)?;
 
     // Retire idle containers for the same user+pool that are running an older revision or config.
     tx.execute(
         "UPDATE instances
          SET retired_at = unixepoch()
-         WHERE kind = 'run'
-           AND tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?7
+         WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?7
            AND state = 'running' AND retired_at IS NULL
            AND (revision_id <> ?4 OR config_hash <> ?5 OR assigned_cidr <> ?6)
            AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = instances.instance_id AND ended_at IS NULL)
@@ -1719,8 +1770,7 @@ pub fn prepare_execution(
         .query_row(
             "SELECT i.instance_id, i.container_name
              FROM instances i
-             WHERE i.kind = 'run'
-               AND i.tenant_id = ?1 AND i.workspace_id = ?2 AND i.pool_key = ?3 AND i.user_id IS ?8
+             WHERE i.tenant_id = ?1 AND i.workspace_id = ?2 AND i.pool_key = ?3 AND i.user_id IS ?8
                AND i.revision_id = ?4 AND i.config_hash = ?5 AND i.assigned_cidr = ?6
                AND i.state = 'running' AND i.retired_at IS NULL AND i.changing = 0
                AND (
@@ -1752,8 +1802,7 @@ pub fn prepare_execution(
     } else {
         let pool_total: u32 = tx.query_row(
             "SELECT COUNT(*) FROM instances
-             WHERE kind = 'run'
-               AND tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?4
+             WHERE tenant_id = ?1 AND workspace_id = ?2 AND pool_key = ?3 AND user_id IS ?4
                AND state IN ('preparing', 'running') AND retired_at IS NULL",
             params![req.tenant_id, req.workspace_id, pool_key, req.user_id],
             |r| r.get(0),
@@ -1818,8 +1867,8 @@ pub fn prepare_execution(
         "INSERT INTO executions(
             run_id, instance_id, tenant_id, workspace_id, workspace_epoch,
             user_id, task_id, agent_id, blueprint_key, source_id,
-            state, deadline
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'reserved', ?11)",
+            state, deadline, session_id, session_version
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'reserved', ?11, ?12, ?13)",
         params![
             run_id,
             instance_id,
@@ -1832,6 +1881,8 @@ pub fn prepare_execution(
             req.blueprint_key,
             req.source_id,
             deadline,
+            req.session_id,
+            session_version,
         ],
     )?;
     tx.commit()?;
@@ -1935,13 +1986,14 @@ pub fn activate_execution(
     }
     db.query_row(
         "SELECT e.run_id, e.instance_id, i.container_name, e.tenant_id, e.workspace_id,
-                e.workspace_epoch, i.revision_id, i.assigned_cidr, e.state, e.deadline
+                e.workspace_epoch, i.revision_id, i.assigned_cidr, e.state, e.deadline, e.session_id, e.session_version
          FROM executions e
          JOIN instances i ON i.instance_id = e.instance_id
          WHERE e.run_id = ?1",
         [run_id],
         |r| {
             Ok(ExecutionLeaseView {
+                session_id:r.get(10)?,session_version:r.get(11)?,
                 run_id: r.get(0)?,
                 instance_id: r.get(1)?,
                 container_name: r.get(2)?,
@@ -1968,7 +2020,7 @@ pub fn get_execution(db: &Connection, run_id: &str) -> Result<ExecutionStatusVie
                 e.state, e.outcome, e.deadline,
                 e.token_delivered_at IS NOT NULL, e.token_removed_at IS NOT NULL,
                 e.turn_status, e.turn_goal, e.turn_model, e.output, e.error,
-                e.created_at, e.started_at, e.ended_at, e.artifacts_json
+                e.created_at, e.started_at, e.ended_at, e.artifacts_json, e.session_id, e.session_version
          FROM executions e
          JOIN instances i ON i.instance_id = e.instance_id
          WHERE e.run_id = ?1",
@@ -2048,8 +2100,7 @@ pub fn retire_idle_instances(
     let mut stmt = tx.prepare(
         "SELECT i.instance_id, i.container_name
          FROM instances i
-         WHERE i.kind = 'run'
-           AND i.tenant_id = ?1
+         WHERE i.tenant_id = ?1
            AND (?2 IS NULL OR i.pool_key = ?2)
            AND (?3 IS NULL OR i.instance_id = ?3)
            AND i.state = 'running' AND i.retired_at IS NULL
@@ -2104,8 +2155,7 @@ pub fn reap(db: &Connection) -> rusqlite::Result<usize> {
     db.execute(
         "UPDATE instances
          SET retired_at = unixepoch()
-         WHERE kind = 'run'
-           AND state = 'running' AND retired_at IS NULL AND changing IN (0, 2)
+         WHERE state = 'running' AND retired_at IS NULL AND changing IN (0, 2)
            AND idle_seconds IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM executions WHERE instance_id = instances.instance_id AND ended_at IS NULL)
            AND COALESCE((SELECT MAX(ended_at) FROM executions WHERE instance_id = instances.instance_id), started_at) + idle_seconds <= unixepoch()",
@@ -2213,6 +2263,8 @@ mod tests {
         assert_eq!(rev.engine_type, "codex");
 
         let req = |run_id: &str, epoch: i64, pool_key: &str| CreateExecutionInput {
+            session_id: Some("ses_alice".into()),
+            expected_session_version: None,
             run_id: Some(run_id.into()),
             tenant_id: "ten_alice".into(),
             workspace_id: "ws_alice".into(),
@@ -2237,16 +2289,34 @@ mod tests {
         let p1 =
             prepare_execution(&mut db, &req("run_1", 2, "dev"), Some("10.247.0.16/30")).unwrap();
         mark_instance_ready(&db, &p1.instance_id, "/nix/store/mock").unwrap();
-        activate_execution(&db, "run_1", Some("jti_1")).unwrap();
+        let lease = activate_execution(&db, "run_1", Some("jti_1")).unwrap();
+        assert_eq!(lease.session_version, Some(0));
+        assert_eq!(
+            get_execution(&db, "run_1").unwrap().session_id.as_deref(),
+            Some("ses_alice")
+        );
+        let mut other = req("run_other", 2, "dev");
+        other.user_id = Some("usr_bob".into());
+        assert_eq!(
+            prepare_execution(&mut db, &other, Some("10.247.0.16/30")).err(),
+            Some(Failure::Forbidden)
+        );
+        other.user_id = None;
+        assert_eq!(
+            prepare_execution(&mut db, &other, Some("10.247.0.16/30")).err(),
+            Some(Failure::Invalid)
+        );
 
+        // The same session cannot have two concurrent writers.
+        assert_eq!(
+            prepare_execution(&mut db, &req("run_busy", 2, "dev"), Some("10.247.0.16/30")).err(),
+            Some(Failure::Conflict)
+        );
+        let mut conflict = req("run_conflict", 2, "other");
+        conflict.session_id = None;
         // Port conflict when another pool tries the same port for the same tenant.
         assert_eq!(
-            prepare_execution(
-                &mut db,
-                &req("run_conflict", 2, "other"),
-                Some("10.247.0.16/30")
-            )
-            .err(),
+            prepare_execution(&mut db, &conflict, Some("10.247.0.16/30")).err(),
             Some(Failure::Conflict)
         );
 
@@ -2261,6 +2331,12 @@ mod tests {
         // Cancel & remove token frees instance for reuse.
         cancel_execution(&mut db, "run_1").unwrap();
         mark_token_removed(&db, "run_1").unwrap();
+        let mut stale = req("run_stale", 2, "dev");
+        stale.expected_session_version = Some(1);
+        assert_eq!(
+            prepare_execution(&mut db, &stale, Some("10.247.0.16/30")).err(),
+            Some(Failure::Conflict)
+        );
         let p2 =
             prepare_execution(&mut db, &req("run_2", 2, "dev"), Some("10.247.0.16/30")).unwrap();
         assert_eq!(p1.instance_id, p2.instance_id);
@@ -2268,6 +2344,106 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_checkpoint_survives_instance_and_db_restart() {
+        use crate::session::Continuity;
+        use std::{fs, sync::Arc};
+        let node = crate::support::SocketDir::create();
+        let path = node.0.join("node.sqlite");
+        let mut db = migrations::open(&path).unwrap();
+        upsert_workspace(
+            &mut db,
+            "ws_a",
+            UpsertWorkspaceInput {
+                tenant_id: "ten_a".into(),
+                epoch: 1,
+                storage_key: None,
+                disk_quota_bytes: None,
+                state: None,
+            },
+        )
+        .unwrap();
+        put_revision(&mut db, "rev_1", &sample_package(8080)).unwrap();
+        let reserve = |db: &mut Connection, run: &str, version: i64| {
+            let req: CreateExecutionInput = serde_json::from_value(serde_json::json!({
+                "tenantId":"ten_a","userId":"usr_a","workspaceId":"ws_a","workspaceEpoch":1,
+                "revisionId":"rev_1","sessionId":"ses_a","expectedSessionVersion":version,
+                "runId":run,"ttlSeconds":300
+            }))
+            .unwrap();
+            let p = prepare_execution(db, &req, Some("10.247.0.16/30")).unwrap();
+            mark_instance_ready(db, &p.instance_id, "/nix/store/mock").unwrap();
+            let lease = activate_execution(db, run, Some(run)).unwrap();
+            assert_eq!(lease.session_version, Some(version));
+            lease
+        };
+        let a = reserve(&mut db, "run_a", 0);
+        let mut c = Continuity::load(&db, "run_a", &a.container_name, Some(&node.0))
+            .unwrap()
+            .unwrap();
+        let guest = crate::support::SocketDir::create();
+        let home = guest.0.canonicalize().unwrap();
+        Arc::get_mut(&mut c).unwrap().local_guest(&home);
+        let thread = "12345678-1234-1234-1234-123456789abc";
+        let relative = format!("sessions/2026/12/28/rollout-test-{thread}.jsonl");
+        let file = home.join(&relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            r#"{"type":"session_meta","payload":{"id":"12345678-1234-1234-1234-123456789abc"}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"question"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"private-tool-data"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":"unique-answer"}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t"}}
+"#,
+        )
+        .unwrap();
+        assert!(c.capture(file.to_str().unwrap(), "wrong", "t").is_err());
+        c.capture(file.to_str().unwrap(), thread, "t").unwrap();
+        drop(guest);
+        let tx = db.transaction().unwrap();
+        c.commit(&tx).unwrap();
+        tx.rollback().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("UPDATE executions SET state='ended',outcome='succeeded',ended_at=unixepoch() WHERE run_id='run_a'",[]).unwrap();
+        c.commit(&tx).unwrap();
+        tx.commit().unwrap();
+        assert!(c.commit(&db).is_err());
+        mark_instance_stopped(&db, &a.instance_id).unwrap();
+        drop(c);
+        drop(db);
+
+        let mut db = migrations::open(&path).unwrap();
+        let b = reserve(&mut db, "run_b", 1);
+        assert_ne!(a.instance_id, b.instance_id);
+        let load = || Continuity::load(&db, "run_b", &b.container_name, Some(&node.0));
+        let mut resumed = load().unwrap().unwrap();
+        assert_eq!(resumed.thread(), Some(thread));
+        let guest = crate::support::SocketDir::create();
+        let home = guest.0.canonicalize().unwrap();
+        Arc::get_mut(&mut resumed).unwrap().local_guest(&home);
+        resumed.restore().unwrap();
+        let history = fs::read_to_string(home.join(relative)).unwrap();
+        assert!(history.contains("unique-answer"));
+        assert!(!history.contains("private-tool-data"));
+        let blob: Vec<u8> = db
+            .query_row("SELECT checkpoint FROM codex_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&blob).contains("unique-answer"));
+        db.execute("UPDATE codex_sessions SET checkpoint=zeroblob(64)", [])
+            .unwrap();
+        assert!(load().is_err());
+        db.execute("UPDATE local_workspaces SET epoch=2", [])
+            .unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM codex_sessions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -2309,6 +2485,8 @@ mod tests {
         put_revision(&mut db, "rev_crawl", &pkg).unwrap();
 
         let mk_req = |run_id: &str| CreateExecutionInput {
+            session_id: None,
+            expected_session_version: None,
             run_id: Some(run_id.into()),
             tenant_id: "ten_crawl".into(),
             workspace_id: "ws_crawl".into(),
@@ -2325,6 +2503,13 @@ mod tests {
             source_id: None,
         };
 
+        let mut shared = mk_req("run_shared");
+        shared.user_id = Some("usr_crawl".into());
+        shared.session_id = Some("ses_crawl".into());
+        assert_eq!(
+            prepare_execution(&mut db, &shared, Some("10.247.0.16/29")).err(),
+            Some(Failure::Invalid)
+        );
         // Fill container A (3 runs) and container B (3 runs).
         let a1 = prepare_execution(&mut db, &mk_req("run_a1"), Some("10.247.0.16/29")).unwrap();
         mark_instance_ready(&db, &a1.instance_id, "/nix/store/mock").unwrap();

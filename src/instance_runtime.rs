@@ -134,7 +134,7 @@ fn system_flake(flake_ref: &str, system: &str) -> String {
             settings = builtins.fromJSON (builtins.readFile ./settings.json);
         in {{ packages.${{system}}.system = (nixpkgs.lib.nixosSystem {{
           inherit system;
-          modules = [ (if builtins.pathExists ./engine-service.nix && (settings ? llmMode || settings ? gatewayUrl || settings ? listener) then
+          modules = [ (if builtins.pathExists ./engine-service.nix && (settings ? llmMode || settings ? gatewayUrl) then
             (import ./engine-service.nix {{ inherit pkgs bundle settings; }}) else {{}}) {{
             boot.isContainer = true;
             system.stateVersion = "25.11";
@@ -195,15 +195,6 @@ pub fn purge_workspace_dir(root: &std::path::Path, key: &str) -> Result<(), Runt
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-pub struct ListenerRuntimeConfig {
-    pub key: String,
-    pub executable: String,
-    pub args: Vec<String>,
-    pub restart_sec: u32,
-    pub ipc_host_dir: PathBuf,
-}
-
 pub struct Provision {
     pub id: String,
     pub name: String,
@@ -211,7 +202,6 @@ pub struct Provision {
     pub settings: Settings,
     pub llm_credential: Option<ResolvedLlmCredential>,
     pub service_module: Option<String>,
-    pub listener: Option<ListenerRuntimeConfig>,
     pub limits: Limits,
     pub network: UserNetwork,
     pub workspace_key: String,
@@ -278,7 +268,6 @@ fn verify_mounts(
     name: &str,
     workspace: &std::path::Path,
     output: Option<&std::path::Path>,
-    listener_ipc: Option<&std::path::Path>,
 ) -> Result<(), RuntimeError> {
     use std::os::unix::fs::MetadataExt;
     let pid = command(
@@ -298,7 +287,6 @@ fn verify_mounts(
     for (host, guest) in mounts
         .into_iter()
         .chain(output.map(|dir| (dir, output_target.as_str())))
-        .chain(listener_ipc.map(|dir| (dir, "run/agentcluster")))
     {
         let a = fs::metadata(host)?;
         let b = fs::metadata(root.join(guest))?;
@@ -417,7 +405,6 @@ impl RuntimeDriver for LocalNixos {
             ref settings,
             ref llm_credential,
             ref service_module,
-            ref listener,
             limits,
             ref network,
             ref workspace_key,
@@ -436,13 +423,13 @@ impl RuntimeDriver for LocalNixos {
         let preview = package.preview()?;
         log.next("validate_settings");
         if !settings.matches_declaration(&preview.settings) {
-            return Err("listener declarations must match agent.nix".into());
+            return Err("runtime settings must match agent.nix".into());
         }
         if !preview.build.lifecycle.is_empty() {
             return Err("this container driver does not support lifecycle hooks".into());
         }
         settings.validate()?;
-        if listener.is_none() && settings.llm.mode == LlmMode::Runtime && llm_credential.is_none() {
+        if settings.llm.mode == LlmMode::Runtime && llm_credential.is_none() {
             return Err("runtime LLM mode requires a resolved credential".into());
         }
         if !cfg!(target_os = "linux") {
@@ -511,14 +498,7 @@ impl RuntimeDriver for LocalNixos {
         log.next("build_inputs");
         let flake = system_flake(&flake_ref, system);
         let mut build_inputs = settings.build_inputs();
-        if let Some(lst) = listener {
-            build_inputs["listener"] = serde_json::json!({
-                "key": lst.key,
-                "executable": lst.executable,
-                "args": lst.args,
-                "restartSec": lst.restart_sec,
-            });
-        } else if service_module.is_some() {
+        if service_module.is_some() {
             match settings.llm.mode {
                 LlmMode::Gateway => {
                     let base = std::env::var("AGENTCLUSTER_GATEWAY_URL").map_err(|_| {
@@ -614,13 +594,6 @@ impl RuntimeDriver for LocalNixos {
                 &bridge,
             ],
         )?;
-        log.next("prepare_ipc");
-        let listener_ipc = listener.as_ref().map(|l| l.ipc_host_dir.as_path());
-        if let Some(ipc) = listener_ipc {
-            fs::create_dir_all(ipc)?;
-            #[cfg(unix)]
-            fs::set_permissions(ipc, fs::Permissions::from_mode(0o755))?;
-        }
         let unit = format!("container@{name}.service");
         log.next("network_lock");
         let guard = user_network::lock(&network.cidr)?;
@@ -632,13 +605,8 @@ impl RuntimeDriver for LocalNixos {
                 &bridge,
                 &workspace,
                 output.as_deref(),
-                listener_ipc,
                 settings,
-                if listener.is_some() {
-                    None
-                } else {
-                    llm_credential.as_ref()
-                },
+                llm_credential.as_ref(),
             )?;
             log.next("set_limits");
             self.set_limits(name, limits)?;
@@ -647,7 +615,7 @@ impl RuntimeDriver for LocalNixos {
             log.next("check_active");
             command("systemctl", &["is-active", "--quiet", &unit])?;
             log.next("verify_mounts");
-            verify_mounts(name, &workspace, output.as_deref(), listener_ipc)
+            verify_mounts(name, &workspace, output.as_deref())
         })();
         log.finish(startup.is_ok());
         if let Err(err) = startup {
@@ -1009,7 +977,6 @@ fn generated_system_and_codex_unit_parse_as_nix() {
     for source in [
         system_flake("path:/nix/store/test", "aarch64-linux"),
         include_str!("codex-service.nix").to_owned(),
-        include_str!("listener-service.nix").to_owned(),
         include_str!("../nix/mk-agent.nix").to_owned(),
         include_str!("../nix/mk-agent-container.nix").to_owned(),
         include_str!("../nix/agent-module.nix").to_owned(),

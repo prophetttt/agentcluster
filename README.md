@@ -14,16 +14,17 @@ Declarative NixOS container runtime and workspace node agent for multi-host AI A
 
 ## 数据库（仅本机 SQLite）
 
-本节点只依赖 `rusqlite` 管理一个独立的本地 SQLite 文件（默认 `./agentcluster.sqlite3`），重启即可在本地自治对账，不连接任何远端数据库。迁移脚本位于 `migrations/`（`0001_node_runtime.sql`、`0002_debug_blueprints.sql`、`0003_llm_credentials.sql`），包含单例 `node_meta`（持久化 `draining` 开关）以及 8 张 `STRICT` 表：
+本节点只依赖 `rusqlite` 管理一个独立的本地 SQLite 文件（默认 `./agentcluster.sqlite3`），重启即可在本地自治对账，不连接任何远端数据库。迁移脚本位于 `migrations/`（`0001_node_runtime.sql`、`0002_debug_blueprints.sql`、`0003_llm_credentials.sql`），包含单例 `node_meta`（持久化 `draining` 开关）以及以下主要业务表：
 
 1. `local_workspaces`：本地工作区目录映射、`epoch` 防脑裂代次和磁盘配额。
 2. `local_tenant_networks`：本机网桥上的租户 `/32` IPv4 分配及租户级 cgroup 配额。
 3. `revision_cache`：已校验的不可变 `agent.nix` 角色包缓存及 `/nix/store/...` 构建结果路径。
 4. `instances`：本机容器状态与 cgroup 资源限额（`cpu_percent`、`memory_bytes`、`tasks_max`、`changing`）。
 5. `instance_ports`：同租户共享 netns 内的 `(tenant_id, protocol, port)` 监听预留，实例进入 `stopped` / `failed` 时由触发器自动释放。
-6. `executions`：本地 Run 租约、token 文件投递/清理状态及 Codex 回合结果；部分唯一索引锁死单容器单并发。
+6. `executions`：本地 Run 租约、token 文件投递/清理状态及 Codex 回合结果；部分唯一索引限制同一 Session 只有一个活跃 Run。
 7. `personal_blueprints`：按租户保存的未实例化个人蓝图配置（固定 `revision_id` 与覆盖后的 `runtime_settings`）。
 8. `llm_credentials`：按租户保存的 `runtime` 模式 LLM API 地址与密钥（不进入 `agent.nix` 或 `/nix/store`）。
+9. `codex_sessions` 保存节点本地会话绑定、版本和最近一次成功的加密检查点。
 
 ## 快速开始
 
@@ -78,7 +79,15 @@ cargo run --locked -- openapi > docs/api/openapi.json
 | `GET/DELETE /internal/v1/executions/{runId}` | 查询执行状态或取消执行/停止回合 |
 | `POST /internal/v1/executions/{runId}/turn` | 触发容器内 `codex-agent@<runId>.service` 单回合执行 |
 
+## 容器回收后继续 Codex 会话
+
+在 `POST /internal/v1/executions` 的常规参数中加入 `"userId":"usr_a","sessionId":"ses_a","expectedSessionVersion":0`。成功结束后换新 runId，保留同一 sessionId，将 expectedSessionVersion 改为 1，然后照常提交 `/turn`。只传 sessionId 时节点自动使用最新版本，未知 ID 会新建。省略 sessionId 和版本仍为临时线程。
+
+首版要求同一节点、用户、工作区代次、角色配置和独占实例（`maxConcurrentTasks=1`）。保留 SQLite 和 `$AGENTCLUSTER_INSTANCE_ROOT/.codex-session-key`，禁止将密钥放入共享目录。仅恢复上一成功版本的对话，不恢复进程、工具状态或未发布文件。详见 [Java 接入说明](docs/java-control-plane-readme.md#codex-原生恢复) 和 [ADR 0016](docs/adr/0016-persistent-agent-sessions.md)。
+
 ## 停机维护流程
+
+从启用过常驻 Listener 的旧版本升级前，请先按 [ADR 0014 第 5.4 节](docs/adr/0014-event-triggers-and-resident-listeners.md#54-旧节点切换) 排空旧监听、备份并核对事件。新节点只接收 Run，监听配置迁到 Java Trigger Service。
 
 1. 调 `PUT /internal/v1/node/drain` 传 `{"draining": true}`。
 2. 轮询 `GET /internal/v1/node`，等待 `stats.activeExecutions` 归零。
@@ -95,11 +104,10 @@ nix develop .#tests -c bash tests/nixos.sh
 
 默认运行格式检查、Clippy、全部 Rust 测试（包括使用本地模拟响应的 Codex app-server）和当前架构的所有 Flake 检查。需要允许本机回环连接，无需启动节点或提供模型密钥。
 
-加上 `--host` 会创建真实容器。请使用独立的测试数据库和网桥，按上面的节点配置启动本分支版本的 Runtime，确保 `AGENTCLUSTER_FLAKE_REF` 指向本分支的 Nix store 快照。只在测试节点的 **服务进程** 中设置以下两个回调地址，保留本机 18787 端口给测试脚本，不要使用生产回调凭证。
+加上 `--host` 会创建真实容器。请使用独立的测试数据库和网桥，按上面的节点配置启动本分支版本的 Runtime，确保 `AGENTCLUSTER_FLAKE_REF` 指向本分支的 Nix store 快照。只在测试节点的 **服务进程** 中设置以下 Run 回调地址，保留本机 18787 端口给测试脚本，不要使用生产回调凭证。
 
 ```sh
 export AGENTCLUSTER_SCHEDULER_URL=http://127.0.0.1:18787
-export AGENTCLUSTER_TRIGGER_URL=http://127.0.0.1:18787
 ```
 
 在同一宿主机的测试终端导出匹配的 `AGENTCLUSTER_NODE_TOKEN`，确认 sudo 可用。节点默认地址为 `http://127.0.0.1:8080`，可用 `AGENTCLUSTER_NODE_URL` 修改。若节点启用了 append-only，请在测试终端也导出 `AGENTCLUSTER_WORKSPACE_MODE=append-only`。
@@ -108,7 +116,7 @@ export AGENTCLUSTER_TRIGGER_URL=http://127.0.0.1:18787
 nix develop .#tests -c bash tests/nixos.sh --host
 ```
 
-默认模式验证 Workspace 跨容器替换的持久性，append-only 模式验证两个容器的共享只读目录和独立输出目录。接收器对每个测试事件先返回 503，再返回 202，脚本核对重投内容、事件 ID 及节点发件箱状态，并验证常驻 Listener 的套接字上报、续租与停止。脚本结束时尝试取消 Run、停止 Listener、回收容器并删除工作区。节点仍可保留缓存和事件历史。上述命令均不会调用真实 LLM Gateway。
+默认模式验证 Workspace 跨容器替换的持久性，append-only 模式验证两个容器的共享只读目录和独立输出目录。接收器对每个测试事件先返回 503，再返回 202，脚本核对重投内容、事件 ID 及节点发件箱状态。脚本结束时尝试取消 Run、回收容器并删除工作区。节点仍可保留缓存和事件历史。上述命令均不会调用真实 LLM Gateway。
 
 单独重跑实机验收脚本：
 

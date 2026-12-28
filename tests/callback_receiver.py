@@ -1,4 +1,4 @@
-"""Loopback Scheduler/Trigger double for a single NixOS smoke tenant."""
+"""Loopback Scheduler double for a single NixOS smoke tenant."""
 
 import json
 import sys
@@ -23,8 +23,6 @@ class Receiver(BaseHTTPRequestHandler):
                 return self.send_error(400)
             if self.path == "/internal/v1/run-events":
                 key = ("run", event["runId"])
-            elif self.path == "/internal/v1/listener-events":
-                key = ("listener", event["listenerId"], event["sourceEventId"])
             else:
                 return self.send_error(404)
         except (KeyError, ValueError, TypeError):

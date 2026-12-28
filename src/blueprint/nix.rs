@@ -24,10 +24,6 @@ pub fn parse(source: &str) -> Result<Value> {
 
 fn is_package_field(field: &str) -> bool {
     matches!(field, "engine.package" | "software")
-        || field
-            .strip_prefix("listeners.")
-            .and_then(|s| s.strip_suffix(".package"))
-            .is_some_and(|k| !k.is_empty() && !k.contains('.'))
 }
 
 fn insert_nested(

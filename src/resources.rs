@@ -183,22 +183,6 @@ pub(crate) fn compute_initial_limits_for(
     Ok(limits)
 }
 
-/// Validates explicit instance limits and checks tenant quota capacity.
-pub(crate) fn verify_explicit_limits(
-    tx: &Connection,
-    tenant_id: &str,
-    limits: Limits,
-) -> Result<(), Failure> {
-    if limits.cpu_percent == 0 || limits.memory_bytes <= 0 || limits.tasks_max == 0 {
-        return Err(Failure::Invalid);
-    }
-    let q = quota(tx, tenant_id)?;
-    check(tx, tenant_id, q, None, Some(limits)).map_err(|err| match err {
-        Failure::Conflict => Failure::CapacityExhausted,
-        other => other,
-    })
-}
-
 /// Reserves `max(old, next)` before applying cgroup updates so partial systemd failures never overcommit.
 pub fn begin_resize(
     db: &mut Connection,

@@ -1,5 +1,6 @@
 //! Codex App Server [`AgentEngine`] adapter over guest Unix domain WebSocket JSON-RPC.
 use super::{AgentEngine, BoxFuture, TurnHandle, TurnRequest};
+use crate::session::Continuity;
 use crate::{blueprint::LlmMode, instance_runtime::RuntimeDriver};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -101,7 +102,7 @@ impl AgentEngine for CodexEngine {
             };
             let provider = Self::model_provider(request.llm_mode);
             let mut abort_poll = abort.clone();
-            let work = execute_session(
+            let work = persistent_session(
                 Session {
                     root: &root,
                     path: &sock,
@@ -113,6 +114,7 @@ impl AgentEngine for CodexEngine {
                     goal: &request.goal,
                 },
                 abort,
+                request.continuity.clone(),
             );
             tokio::pin!(work);
             let mut health = tokio::time::interval(Duration::from_millis(250));
@@ -383,12 +385,20 @@ pub async fn execute(
 }
 
 pub async fn execute_session(session: Session<'_>, abort: watch::Receiver<bool>) -> Result<String> {
+    persistent_session(session, abort, None).await
+}
+
+async fn persistent_session(
+    session: Session<'_>,
+    abort: watch::Receiver<bool>,
+    continuity: Option<Arc<Continuity>>,
+) -> Result<String> {
     if *abort.borrow() {
         return Err("Codex turn interrupted");
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let ws = connect(session.root, session.path, deadline).await?;
-    run_session(ws, session, deadline, abort).await
+    run_session(ws, session, deadline, abort, continuity).await
 }
 
 async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
@@ -396,6 +406,7 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     session: Session<'_>,
     deadline: Instant,
     mut abort: watch::Receiver<bool>,
+    continuity: Option<Arc<Continuity>>,
 ) -> Result<String> {
     timeout_at(deadline, async {
         request(
@@ -409,22 +420,35 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     })
     .await
     .map_err(|_| "Codex initialize timeout")??;
-    let result = timeout_at(
-        deadline,
-        request(
-            &mut ws,
-            2,
-            "thread/start",
-            thread_start_params(
-                session.cwd,
-                session.model,
-                session.model_provider,
-                session.bearer_token,
-            ),
-        ),
-    )
-    .await
-    .map_err(|_| "Codex thread/start timeout")??;
+    let mut options = thread_start_params(
+        session.cwd,
+        session.model,
+        session.model_provider,
+        session.bearer_token,
+    );
+    let mut method = "thread/start";
+    if let Some(c) = &continuity {
+        if session.shared {
+            return Err("session requires exclusive instance");
+        }
+        if let Some(thread) = c.thread() {
+            let saved = c.clone();
+            tokio::task::spawn_blocking(move || saved.restore())
+                .await
+                .map_err(|_| "session restore interrupted")??;
+            method = "thread/resume";
+            options.as_object_mut().unwrap().remove("ephemeral");
+            options["threadId"] = json!(thread);
+        } else {
+            options["ephemeral"] = json!(false);
+        }
+    }
+    let result = timeout_at(deadline, request(&mut ws, 2, method, options))
+        .await
+        .map_err(|_| "Codex thread setup timeout")??;
+    if let Some(c) = &continuity {
+        c.verify_resume(&result["thread"])?;
+    }
     let thread = result["thread"]["id"]
         .as_str()
         .ok_or("missing thread id")?
@@ -494,6 +518,17 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
                 };
                 if session.shared {
                     cleanup_shared_thread(&mut ws, &thread, None).await;
+                }
+                if err.is_none()
+                    && let Some(c) = continuity
+                {
+                    let path = result["thread"]["path"]
+                        .as_str()
+                        .ok_or("missing Codex rollout path")?
+                        .to_owned();
+                    tokio::task::spawn_blocking(move || c.capture(&path, &thread, &turn))
+                        .await
+                        .map_err(|_| "session capture interrupted")??;
                 }
                 return match err {
                     None => Ok(output),
@@ -666,6 +701,7 @@ mod tests {
             },
             Instant::now() + Duration::from_secs(5),
             rx,
+            None,
         )
         .await
         .unwrap();
@@ -767,6 +803,7 @@ mod tests {
             },
             Instant::now() + Duration::from_secs(5),
             abort_rx,
+            None,
         )
         .await;
         assert_eq!(res, Err("Codex turn interrupted"));
@@ -791,11 +828,19 @@ mod tests {
         tokio::spawn(async move {
             let app = Router::new().route(
                 "/v1/responses",
-                post(|h: HeaderMap| async move {
+                post(|h: HeaderMap, body:axum::body::Bytes| async move {
+                    let body = String::from_utf8(body.to_vec()).unwrap();
+                    let reply = if body.contains("third-question") && body.contains("resumed-ok") && body.contains("first-question") {
+                        "third-ok"
+                    } else if body.contains("second-question") && body.contains("first-question") && body.contains("agentcluster-ok") {
+                        "resumed-ok"
+                    } else {
+                        "agentcluster-ok"
+                    };
                     assert_eq!(h["authorization"], "Bearer local-test");
                     let data = [
                         json!({"type":"response.created","response":{"id":"resp_1"}}),
-                        json!({"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"agentcluster-ok"}]}}),
+                        json!({"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":reply}]}}),
                         json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}),
                     ]
                     .iter()
@@ -806,51 +851,70 @@ mod tests {
             );
             axum::serve(listener, app).await.unwrap()
         });
-        let sandbox = crate::support::SocketDir::create();
-        let home = sandbox.0.join("home");
-        let tmp = sandbox.0.join("tmp");
-        std::fs::create_dir(&home).unwrap();
-        std::fs::create_dir(&tmp).unwrap();
-        let path = home.join("rpc.sock");
-        let mut child = std::process::Command::new("codex")
-            .current_dir(&home)
-            .env("CODEX_HOME", &home)
-            .env("TMPDIR", &tmp)
-            .env("HOME", &home)
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("CODEX_API_KEY")
-            .env("AGENTCLUSTER_RUN_TOKEN", "local-test")
-            .args([
-                "app-server",
-                "--listen",
-                &format!("unix://{}", path.display()),
-                "-c",
-                r#"model_provider="cluster""#,
-                "-c",
-                r#"model_providers.cluster.name="Agentcluster""#,
-                "-c",
-                &format!("model_providers.cluster.base_url={url:?}"),
-                "-c",
-                r#"model_providers.cluster.env_key="AGENTCLUSTER_RUN_TOKEN""#,
-                "-c",
-                r#"model_providers.cluster.wire_api="responses""#,
-            ])
-            .spawn()
-            .unwrap();
-        let response = timeout(
-            Duration::from_secs(35),
-            execute(
-                Path::new("/"),
-                &path,
-                home.to_str().unwrap(),
-                Some("gpt-5.2"),
-                Some("cluster"),
-                "reply agentcluster-ok",
-            ),
-        )
-        .await;
-        let _ = child.kill();
-        child.wait().unwrap();
-        assert_eq!(response, Ok(Ok("agentcluster-ok".into())));
+        let node = crate::support::SocketDir::create();
+        let mut previous = None;
+        for pass in 0..3 {
+            let sandbox = crate::support::SocketDir::create();
+            let home = sandbox.0.join("home");
+            let tmp = sandbox.0.join("tmp");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::create_dir(&tmp).unwrap();
+            let home = home.canonicalize().unwrap();
+            let path = home.join("rpc.sock");
+            let (_sender, receiver) = watch::channel(false);
+            let saved = Arc::new(Continuity::local(&node.0, &home, previous.as_deref()));
+            let mut child = std::process::Command::new("codex")
+                .current_dir(&home)
+                .env("CODEX_HOME", &home)
+                .env("TMPDIR", &tmp)
+                .env("HOME", &home)
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("CODEX_API_KEY")
+                .env("AGENTCLUSTER_RUN_TOKEN", "local-test")
+                .args([
+                    "app-server",
+                    "--listen",
+                    &format!("unix://{}", path.display()),
+                    "-c",
+                    r#"model_provider="cluster""#,
+                    "-c",
+                    r#"model_providers.cluster.name="Agentcluster""#,
+                    "-c",
+                    &format!("model_providers.cluster.base_url={url:?}"),
+                    "-c",
+                    r#"model_providers.cluster.env_key="AGENTCLUSTER_RUN_TOKEN""#,
+                    "-c",
+                    r#"model_providers.cluster.wire_api="responses""#,
+                ])
+                .spawn()
+                .unwrap();
+            let response = timeout(
+                Duration::from_secs(35),
+                persistent_session(
+                    Session {
+                        root: Path::new("/"),
+                        path: &path,
+                        cwd: home.to_str().unwrap(),
+                        model: Some("gpt-5.2"),
+                        model_provider: Some("cluster"),
+                        bearer_token: None,
+                        shared: false,
+                        goal: ["first-question", "second-question", "third-question"][pass],
+                    },
+                    receiver,
+                    Some(saved.clone()),
+                ),
+            )
+            .await;
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert_eq!(
+                response,
+                Ok(Ok(
+                    ["agentcluster-ok", "resumed-ok", "third-ok"][pass].into()
+                ))
+            );
+            previous = Some(saved);
+        }
     }
 }

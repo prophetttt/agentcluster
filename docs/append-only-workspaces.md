@@ -88,13 +88,13 @@ Scheduler 服务用普通 HTTP 客户端查询活跃 Run，按退避和随机抖
 
 ## 完成回调设计草案
 
-跨组接口、事件正文与重试约定见 [ADR 0014](adr/0014-event-triggers-and-resident-listeners.md#62-拟议的-runtime--scheduler-完成接口)。
+跨组接口、事件正文与重试约定见 [ADR 0014](adr/0014-event-triggers-and-resident-listeners.md#62-runtime--scheduler-完成接口)。
 
-以下为后续协议，当前节点支持查询。建议由 Runtime 将 `run.ended.v1` 投递到控制面预配置的 Scheduler 服务地址，由 Java 控制面发送 Signal，Temporal Workflow 推进依赖。只在需要规划或判断时调用 Scheduler AI。
+当前节点支持查询和回调。配置 AGENTCLUSTER_SCHEDULER_URL 后，Runtime 将 `run.ended.v1` 投递到控制面预配置的 Scheduler 服务地址，由 Java 控制面发送 Signal，Temporal Workflow 推进依赖。只在需要规划或判断时调用 Scheduler AI。
 
 1. 在 SQLite 中为首次进入 `ended` 的更新设置触发器，同一事务写入 outbox。覆盖正常收尾、取消、租约过期、实例丢失、预留失败和重启恢复。每个 `nodeId + runId + 事件类型` 只建一条事件，重投沿用 `eventId`。若节点在目录发布后、终态落库前中断，按 Run 核对目录和清单，避免把中断事件当成成功交付。
 2. 独立投递线程通过经服务身份认证的 HTTPS 发送 `eventId`、`nodeId`、`runId`、`tenantId`、`workspaceId`、`workspaceEpoch`、`outcome`、`endedAt`。Scheduler 收到后按需取一次详情获取清单，事件中省去文件内容、任务正文和凭证。
-3. Scheduler 校验节点与任务归属，按 `eventId` 去重，在同一事务保存事件和待处理任务后返回 2xx。重复事件也返回 2xx。只允许当前任务尝试推进依赖，防止迟到的旧 Run 触发重复派单。
+3. Scheduler 校验节点与任务归属，按 `eventId` 去重，在同一事务保存事件和待处理任务后返回 202。重复事件返回 200。只允许当前任务尝试推进依赖，防止迟到的旧 Run 触发重复派单。
 4. 节点按至少一次投递处理超时、429 和 5xx，持久化重试次数与下次投递时间，指数退避并加抖动。永久错误或重试耗尽进入待处理队列并告警。Scheduler 低频核对逾期未收到事件的 Run，复用同一幂等处理逻辑。
 
 ## 宿主验收

@@ -1,5 +1,5 @@
 //! At-least-once outbox delivery for `run.ended.v1` (Runtime -> Scheduler)
-//! and `listener-events` (Runtime -> Trigger), with exponential backoff, jitter,
+//! with exponential backoff, jitter,
 //! `Retry-After` handling, 24-hour quarantine, and manual replay preserving `eventId`.
 use crate::{
     engine::BoxFuture,
@@ -316,7 +316,6 @@ fn extract_error_code(status: u16, body: &[u8]) -> String {
 #[serde(rename_all = "lowercase")]
 pub enum OutboxQueue {
     Run,
-    Listener,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -351,78 +350,40 @@ pub fn has_unconfirmed_run_events(db: &Connection, workspace_id: &str) -> rusqli
 
 pub fn list_events(
     db: &Connection,
-    queue: Option<OutboxQueue>,
+    _queue: Option<OutboxQueue>,
     state_filter: Option<&str>,
     limit: usize,
 ) -> Result<Vec<OutboxEventView>, Failure> {
     let limit = limit.clamp(1, 200) as i64;
     if let Some(st) = state_filter
-        && !matches!(st, "pending" | "delivered" | "quarantined" | "halted")
+        && !matches!(st, "pending" | "delivered" | "quarantined")
     {
         return Err(Failure::Invalid);
     }
-    let mut out = Vec::new();
-    if matches!(queue, None | Some(OutboxQueue::Run)) {
-        let mut stmt = db.prepare(
-            "SELECT event_id, event_type, tenant_id, run_id, status, attempts,
+    let mut stmt = db.prepare(
+        "SELECT event_id, event_type, tenant_id, run_id, status, attempts,
                     next_attempt_at, last_error, created_at, delivered_at
              FROM run_event_outbox
              WHERE (?1 IS NULL OR status = ?1)
              ORDER BY seq DESC LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![state_filter, limit], |r| {
-                Ok(OutboxEventView {
-                    queue: OutboxQueue::Run,
-                    event_id: r.get(0)?,
-                    event_type: r.get(1)?,
-                    tenant_id: r.get(2)?,
-                    target_id: r.get(3)?,
-                    delivery_state: r.get(4)?,
-                    attempts: r.get(5)?,
-                    next_attempt_at: r.get(6)?,
-                    last_error: r.get(7)?,
-                    created_at: r.get(8)?,
-                    delivered_at: r.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        out.extend(rows);
-    }
-    if matches!(queue, None | Some(OutboxQueue::Listener)) {
-        let mut stmt = db.prepare(
-            "SELECT event_id, event_type, tenant_id, listener_id, delivery_state, attempts,
-                    next_attempt_at, last_error, created_at, delivered_at
-             FROM listener_event_outbox
-             WHERE (?1 IS NULL OR delivery_state = ?1)
-             ORDER BY seq DESC LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![state_filter, limit], |r| {
-                Ok(OutboxEventView {
-                    queue: OutboxQueue::Listener,
-                    event_id: r.get(0)?,
-                    event_type: r.get(1)?,
-                    tenant_id: r.get(2)?,
-                    target_id: r.get(3)?,
-                    delivery_state: r.get(4)?,
-                    attempts: r.get(5)?,
-                    next_attempt_at: r.get(6)?,
-                    last_error: r.get(7)?,
-                    created_at: r.get(8)?,
-                    delivered_at: r.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        out.extend(rows);
-    }
-    out.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| a.event_id.cmp(&b.event_id))
-    });
-    out.truncate(limit as usize);
-    Ok(out)
+    )?;
+    stmt.query_map(params![state_filter, limit], |r| {
+        Ok(OutboxEventView {
+            queue: OutboxQueue::Run,
+            event_id: r.get(0)?,
+            event_type: r.get(1)?,
+            tenant_id: r.get(2)?,
+            target_id: r.get(3)?,
+            delivery_state: r.get(4)?,
+            attempts: r.get(5)?,
+            next_attempt_at: r.get(6)?,
+            last_error: r.get(7)?,
+            created_at: r.get(8)?,
+            delivered_at: r.get(9)?,
+        })
+    })?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(Failure::from)
 }
 
 /// Re-queues a quarantined outbox record while preserving its original `eventId` (ADR 0014 Section 7).
@@ -464,42 +425,8 @@ pub fn replay_event(db: &mut Connection, event_id: &str) -> Result<OutboxEventVi
         return Ok(view);
     }
 
-    let lst_updated = tx.execute(
-        "UPDATE listener_event_outbox
-         SET status = 'pending', delivery_state = 'pending',
-             next_attempt_at = ?1, created_at = ?1, last_error = NULL
-         WHERE event_id = ?2 AND delivery_state IN ('quarantined', 'pending')",
-        params![now, event_id],
-    )?;
-    if lst_updated == 1 {
-        let view = tx.query_row(
-            "SELECT event_id, event_type, tenant_id, listener_id, delivery_state, attempts,
-                    next_attempt_at, last_error, created_at, delivered_at
-             FROM listener_event_outbox WHERE event_id = ?1",
-            [event_id],
-            |r| {
-                Ok(OutboxEventView {
-                    queue: OutboxQueue::Listener,
-                    event_id: r.get(0)?,
-                    event_type: r.get(1)?,
-                    tenant_id: r.get(2)?,
-                    target_id: r.get(3)?,
-                    delivery_state: r.get(4)?,
-                    attempts: r.get(5)?,
-                    next_attempt_at: r.get(6)?,
-                    last_error: r.get(7)?,
-                    created_at: r.get(8)?,
-                    delivered_at: r.get(9)?,
-                })
-            },
-        )?;
-        tx.commit()?;
-        return Ok(view);
-    }
-
     let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM run_event_outbox WHERE event_id = ?1)
-             OR EXISTS(SELECT 1 FROM listener_event_outbox WHERE event_id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM run_event_outbox WHERE event_id = ?1)",
         [event_id],
         |r| r.get(0),
     )?;
@@ -520,15 +447,7 @@ pub fn dispose_event(db: &mut Connection, event_id: &str) -> Result<(), Failure>
         "DELETE FROM run_event_outbox WHERE event_id = ?1",
         [event_id],
     )?;
-    let n2 = if n1 == 0 {
-        tx.execute(
-            "DELETE FROM listener_event_outbox WHERE event_id = ?1",
-            [event_id],
-        )?
-    } else {
-        0
-    };
-    if n1 == 0 && n2 == 0 {
+    if n1 == 0 {
         return Err(Failure::NotFound);
     }
     tx.commit()?;
@@ -543,7 +462,7 @@ struct DueRunEvent {
     created_at: i64,
 }
 
-/// Flushes due `run.ended.v1` events to `{scheduler_url}/internal/v1/run-events`.
+/// Flushes due `run.ended.v1` events to `{scheduler_url}/internal/v1/run-events`. target to scheduler middeware
 pub async fn flush_run_events(
     db: &Mutex<Connection>,
     transport: &Arc<dyn OutboxTransport>,
@@ -661,204 +580,6 @@ fn record_run_retry(
              SET attempts = ?1, next_attempt_at = ?2, last_error = ?3
              WHERE event_id = ?4 AND status = 'pending'",
             params![attempts, now + delay, err, event_id],
-        );
-    }
-}
-
-struct DueListenerEvent {
-    seq: i64,
-    event_id: String,
-    listener_id: String,
-    generation: i64,
-    node_id: String,
-    payload_json: String,
-    attempts: u32,
-    created_at: i64,
-}
-
-/// Flushes listener events strictly one-at-a-time in FIFO order per `(listener_id, generation)` lane.
-/// Returns `(delivered_count, stale_halted_lanes)` where `stale_halted_lanes` lists any
-/// `(listener_id, generation)` rejected with `409 stale_generation` so the supervisor can stop them.
-pub async fn flush_listener_events(
-    db: &Mutex<Connection>,
-    transport: &Arc<dyn OutboxTransport>,
-    trigger_url: &str,
-) -> (usize, Vec<(String, i64)>) {
-    let endpoint = format!(
-        "{}/internal/v1/listener-events",
-        trigger_url.trim_end_matches('/')
-    );
-    let mut delivered = 0usize;
-    let mut halted = Vec::new();
-
-    // Up to 64 consecutive FIFO advancements across ready lanes per wakeup.
-    for _ in 0..64 {
-        let now = ids::now_secs();
-        let heads: Vec<DueListenerEvent> = {
-            let Ok(conn) = db.lock() else { break };
-            // Select the earliest un-delivered record per (listener_id, generation) lane,
-            // and only emit it if that head record is currently 'pending' and due.
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT o.seq, o.event_id, o.listener_id, o.generation, o.node_id,
-                        o.payload_json, o.attempts, o.created_at
-                 FROM listener_event_outbox o
-                 JOIN (
-                     SELECT listener_id, generation, MIN(seq) AS head_seq
-                     FROM listener_event_outbox
-                     WHERE delivery_state <> 'delivered'
-                     GROUP BY listener_id, generation
-                 ) h ON o.seq = h.head_seq
-                 WHERE o.delivery_state = 'pending' AND o.next_attempt_at <= ?1
-                 ORDER BY o.seq ASC LIMIT 16",
-            ) else {
-                break;
-            };
-            stmt.query_map([now], |r| {
-                Ok(DueListenerEvent {
-                    seq: r.get(0)?,
-                    event_id: r.get(1)?,
-                    listener_id: r.get(2)?,
-                    generation: r.get(3)?,
-                    node_id: r.get(4)?,
-                    payload_json: r.get(5)?,
-                    attempts: r.get(6)?,
-                    created_at: r.get(7)?,
-                })
-            })
-            .ok()
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())
-            .unwrap_or_default()
-        };
-        if heads.is_empty() {
-            break;
-        }
-
-        let mut progressed = false;
-        for item in heads {
-            let res = transport
-                .post_json(&endpoint, &item.node_id, item.payload_json.as_bytes())
-                .await;
-            let now_after = ids::now_secs();
-            let next_attempts = item.attempts.saturating_add(1);
-            let Ok(conn) = db.lock() else {
-                return (delivered, halted);
-            };
-            match res {
-                Ok(resp) if matches!(resp.status, 200 | 202) => {
-                    let _ = conn.execute(
-                        "UPDATE listener_event_outbox
-                         SET status = 'accepted', delivery_state = 'delivered',
-                             attempts = ?1, delivered_at = ?2, last_error = NULL
-                         WHERE seq = ?3 AND delivery_state = 'pending'",
-                        params![next_attempts, now_after, item.seq],
-                    );
-                    delivered += 1;
-                    progressed = true;
-                }
-                Ok(resp) if resp.status == 409 => {
-                    let code = extract_error_code(resp.status, &resp.body);
-                    let err_label = if code == "http_409" {
-                        "stale_generation".to_owned()
-                    } else {
-                        code
-                    };
-                    // Halt this generation lane while retaining all records for reconciliation.
-                    let _ = conn.execute(
-                        "UPDATE listener_event_outbox
-                         SET status = 'rejected', delivery_state = 'halted',
-                             attempts = CASE WHEN seq = ?1 THEN ?2 ELSE attempts END,
-                             last_error = ?3
-                         WHERE listener_id = ?4 AND generation = ?5 AND delivery_state = 'pending'",
-                        params![
-                            item.seq,
-                            next_attempts,
-                            err_label,
-                            item.listener_id,
-                            item.generation
-                        ],
-                    );
-                    let _ = conn.execute(
-                        "UPDATE listeners
-                         SET generation_halted = 1, last_error_code = ?1, updated_at = unixepoch()
-                         WHERE listener_id = ?2 AND generation = ?3",
-                        params![err_label, item.listener_id, item.generation],
-                    );
-                    halted.push((item.listener_id, item.generation));
-                }
-                Ok(resp) if resp.status == 429 || resp.status >= 500 => {
-                    let code = extract_error_code(resp.status, &resp.body);
-                    record_listener_retry(
-                        &conn,
-                        item.seq,
-                        &item.event_id,
-                        next_attempts,
-                        item.created_at,
-                        now_after,
-                        resp.retry_after_secs,
-                        &code,
-                    );
-                }
-                Ok(resp) => {
-                    let code = extract_error_code(resp.status, &resp.body);
-                    eprintln!(
-                        "ALERT: listener outbox event {} rejected by trigger ({}): {}",
-                        item.event_id, resp.status, code
-                    );
-                    let _ = conn.execute(
-                        "UPDATE listener_event_outbox
-                         SET status = 'rejected', delivery_state = 'quarantined',
-                             attempts = ?1, last_error = ?2
-                         WHERE seq = ?3 AND delivery_state = 'pending'",
-                        params![next_attempts, code, item.seq],
-                    );
-                }
-                Err(err) => {
-                    record_listener_retry(
-                        &conn,
-                        item.seq,
-                        &item.event_id,
-                        next_attempts,
-                        item.created_at,
-                        now_after,
-                        None,
-                        &err,
-                    );
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-    (delivered, halted)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_listener_retry(
-    conn: &Connection,
-    seq: i64,
-    event_id: &str,
-    attempts: u32,
-    created_at: i64,
-    now: i64,
-    retry_after: Option<u64>,
-    err: &str,
-) {
-    if now - created_at >= QUARANTINE_AFTER_SECS {
-        eprintln!("ALERT: listener outbox event {event_id} exceeded 24h retry window: {err}");
-        let _ = conn.execute(
-            "UPDATE listener_event_outbox
-             SET delivery_state = 'quarantined', attempts = ?1, last_error = ?2
-             WHERE seq = ?3 AND delivery_state = 'pending'",
-            params![attempts, err, seq],
-        );
-    } else {
-        let delay = compute_backoff_secs(attempts, retry_after);
-        let _ = conn.execute(
-            "UPDATE listener_event_outbox
-             SET attempts = ?1, next_attempt_at = ?2, last_error = ?3
-             WHERE seq = ?4 AND delivery_state = 'pending'",
-            params![attempts, now + delay, err, seq],
         );
     }
 }

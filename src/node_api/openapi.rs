@@ -8,11 +8,7 @@ use super::{
 };
 use crate::{
     artifact_publish::PublishedArtifact,
-    blueprint::{Build, Engine, ListenerSpec, Llm, LlmMode, Metadata, Package, Preview},
-    listeners::{
-        DeleteListenerQuery, ListenerLeaseView, ListenerListQuery, ListenerListView,
-        ListenerStatusView, PutListenerInput, RenewListenerLeaseInput,
-    },
+    blueprint::{Build, Engine, Llm, LlmMode, Metadata, Package, Preview},
     outbox::{OutboxEventView, OutboxListView, OutboxQueue},
     problem::Problem,
     resources::{Limits, Quota, TenantResourcesView},
@@ -424,78 +420,6 @@ fn submit_turn() {}
 
 #[utoipa::path(
     get,
-    path = "/internal/v1/listeners",
-    tag = "listeners",
-    security(("node_bearer" = [])),
-    params(ListenerListQuery),
-    responses((status = 200, body = ListenerListView))
-)]
-fn list_listeners() {}
-
-#[utoipa::path(
-    get,
-    path = "/internal/v1/listeners/{listenerId}",
-    tag = "listeners",
-    security(("node_bearer" = [])),
-    params(("listenerId" = String, Path)),
-    responses(
-        (status = 200, body = ListenerStatusView),
-        (status = 404, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn get_listener() {}
-
-#[utoipa::path(
-    put,
-    path = "/internal/v1/listeners/{listenerId}",
-    tag = "listeners",
-    security(("node_bearer" = [])),
-    params(("listenerId" = String, Path)),
-    request_body = PutListenerInput,
-    responses(
-        (status = 202, body = ListenerStatusView, headers(("Location" = String, description = "Status poll URL"))),
-        (status = 403, body = Problem, content_type = "application/problem+json"),
-        (status = 404, body = Problem, content_type = "application/problem+json"),
-        (status = 409, body = Problem, content_type = "application/problem+json"),
-        (status = 422, body = Problem, content_type = "application/problem+json"),
-        (status = 503, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn put_listener() {}
-
-#[utoipa::path(
-    put,
-    path = "/internal/v1/listeners/{listenerId}/lease",
-    tag = "listeners",
-    security(("node_bearer" = [])),
-    params(("listenerId" = String, Path)),
-    request_body = RenewListenerLeaseInput,
-    responses(
-        (status = 200, body = ListenerLeaseView),
-        (status = 404, body = Problem, content_type = "application/problem+json"),
-        (status = 409, body = Problem, content_type = "application/problem+json"),
-        (status = 422, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn renew_listener_lease() {}
-
-#[utoipa::path(
-    delete,
-    path = "/internal/v1/listeners/{listenerId}",
-    tag = "listeners",
-    security(("node_bearer" = [])),
-    params(("listenerId" = String, Path), DeleteListenerQuery),
-    responses(
-        (status = 202, body = ListenerStatusView, headers(("Location" = String, description = "Status poll URL"))),
-        (status = 204, description = "Listener already stopped"),
-        (status = 404, body = Problem, content_type = "application/problem+json"),
-        (status = 409, body = Problem, content_type = "application/problem+json")
-    )
-)]
-fn delete_listener() {}
-
-#[utoipa::path(
-    get,
     path = "/internal/v1/outbox",
     tag = "outbox",
     security(("node_bearer" = [])),
@@ -573,11 +497,6 @@ fn dispose_outbox_event() {}
         get_execution,
         cancel_execution,
         submit_turn,
-        list_listeners,
-        get_listener,
-        put_listener,
-        renew_listener_lease,
-        delete_listener,
         list_outbox,
         replay_outbox_event,
         dispose_outbox_event
@@ -599,7 +518,6 @@ fn dispose_outbox_event() {}
         TenantResourcesView,
         Metadata,
         Engine,
-        ListenerSpec,
         Build,
         Package,
         Preview,
@@ -625,11 +543,6 @@ fn dispose_outbox_event() {}
         PublishedArtifact,
         ExecutionListView,
         TurnInput,
-        PutListenerInput,
-        ListenerStatusView,
-        ListenerListView,
-        RenewListenerLeaseInput,
-        ListenerLeaseView,
         OutboxQueue,
         OutboxEventView,
         OutboxListView
