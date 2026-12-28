@@ -130,19 +130,21 @@ AGENTCLUSTER_NODE_TOKEN=your-node-token CODEX_MODEL=gpt-5.2 bash tests/nixos_cod
 
 ### 在宿主机验证销毁后恢复 Codex 会话
 
-使用本分支的 Runtime、持久化的 `AGENTCLUSTER_INSTANCE_ROOT` 和可访问的测试 Gateway。脚本会发起两轮真实模型请求。需要 Bash、curl、jq、coreutils 和查看本机 `nixos-container list` 的 sudo 权限。打包时依次使用 `AGENTCLUSTER_BIN`、`./result/bin/agentcluster` 或 Cargo。
+使用本分支的 Runtime、持久化的 `AGENTCLUSTER_INSTANCE_ROOT` 和可访问 https://api.deepseek.com 的容器网络。脚本使用 runtime 模式直连 [DeepSeek Responses API](https://api-docs.deepseek.com/guides/responses_api/)，无需 Gateway。两轮真实推理会消耗 API 额度。需要 Bash、curl、jq、coreutils 和查看本机 `nixos-container list` 的 sudo 权限。打包时依次使用 `AGENTCLUSTER_BIN`、`./result/bin/agentcluster` 或 Cargo。
 
 ```sh
 # 本地调试节点已使用 --no-auth 启动时，在另一个终端执行
-AGENTCLUSTER_NO_AUTH=1 CODEX_MODEL=gpt-5.2 bash tests/nixos_session_resume.sh
+AGENTCLUSTER_NO_AUTH=1 bash tests/nixos_session_resume.sh
 
 # 开启认证时，预先导出 AGENTCLUSTER_NODE_TOKEN 并取消 AGENTCLUSTER_NO_AUTH
-CODEX_MODEL=gpt-5.2 bash tests/nixos_session_resume.sh
+bash tests/nixos_session_resume.sh
 ```
 
-请将模型名替换为 Gateway 支持的型号。脚本默认访问 `http://127.0.0.1:8080`，可用 `AGENTCLUSTER_NODE_URL` 指向同一宿主机上的其他端口。调试开关只影响脚本发送的请求，不修改节点鉴权配置。
+默认模型为 `deepseek-flash`，可通过 `DEEPSEEK_MODEL` 覆盖。脚本在终端隐藏输入 API Key，也可读取已设置的 `DEEPSEEK_API_KEY`。两轮共用同一临时凭证，节点按现有 runtime 机制在 SQLite 中明文保存密钥并注入容器。脚本退出时尝试删除凭证记录，强制终止或清理失败可能留下记录。请使用独立测试密钥，无认证节点仅监听回环地址。脚本默认访问 `http://127.0.0.1:8080`，可用 `AGENTCLUSTER_NODE_URL` 指向同一宿主机上的其他端口。调试开关只影响脚本发送的请求，不修改节点鉴权配置。
 
-脚本创建独立租户和工作区，让 Run A 记住随机码并只回答 SAVED。确认旧容器已从宿主机列表消失后，Run B 使用同一 sessionId 和输入版本 1，在新实例回答原验证码。仅当输出匹配且清理完成时打印 PASS。退出时尝试取消未完成的 Run、回收测试容器并删除测试工作区。执行记录和角色缓存仍会保留。
+每次测试都使用新租户，需要独立的 IPv4 地址。请在**启动节点服务的终端**设置 `AGENTCLUSTER_IP_POOL`，使用 `sudo --preserve-env` 时也要包含该变量。仅在脚本终端设置地址池对已运行的节点无效。若节点未配置地址池，可以在测试终端指定一个已确认空闲、可经测试网桥路由的私网地址，例如 `AGENTCLUSTER_SMOKE_CIDR=10.247.0.200/32`。请按实际网络替换示例，避免复用网关或其他租户地址。创建执行时 `ip_pool_missing` 表示未配置地址池且未绑定地址，`ip_pool_exhausted` 表示地址池已用尽。
+
+脚本创建独立租户和工作区，让 Run A 记住随机码并只回答 SAVED。确认旧容器已从宿主机列表消失后，Run B 使用同一 sessionId 和输入版本 1，在新实例回答原验证码。仅当输出匹配且清理完成时打印 PASS。退出时尝试取消未完成的 Run、回收测试容器、释放测试租户的 IP 并删除测试工作区。执行记录和角色缓存仍会保留。
 
 ## 事件触发与常驻监听
 

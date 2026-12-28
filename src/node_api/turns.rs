@@ -172,6 +172,7 @@ pub(super) async fn submit(
     };
 
     tokio::spawn(async move {
+        eprintln!("agent_turn run={} stage=prepare", job.request.run_id);
         let result = execute(&state, &job).await;
         finish(state, job, result).await;
     });
@@ -273,6 +274,11 @@ async fn execute(state: &NodeApp, job: &Job) -> Result<(String, bool), String> {
 
 async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), String>) {
     let handle = job.request.handle();
+    eprintln!(
+        "agent_turn run={} stage=cleanup engine_ok={}",
+        handle.run_id,
+        result.is_ok()
+    );
     if let Err(err) = job.engine.cleanup_turn(&state.driver, &handle).await {
         eprintln!(
             "failed to clean up engine turn for {}: {err}",
@@ -280,6 +286,7 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), St
         );
         return;
     }
+    eprintln!("agent_turn run={} stage=token_cleanup", handle.run_id);
     let removed = if job.has_run_token {
         let token_driver = state.driver.clone();
         let cname = handle.container_name.clone();
@@ -292,6 +299,7 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), St
         false
     };
 
+    eprintln!("agent_turn run={} stage=artifacts", handle.run_id);
     let staged = if matches!(&result, Ok((_, true))) {
         let root = state.instance_root.clone();
         let name = handle.container_name.clone();
@@ -354,6 +362,10 @@ async fn finish(state: Arc<NodeApp>, job: Job, result: Result<(String, bool), St
             (_, Ok(text)) => ("succeeded", Some(text), None),
             (_, Err(err)) => ("failed", None, Some(err)),
         };
+        eprintln!(
+            "agent_turn run={} stage=commit outcome={status}",
+            handle.run_id
+        );
         let persist = (|| -> rusqlite::Result<()> {
             let tx = db.unchecked_transaction()?;
             let updated = tx.execute(

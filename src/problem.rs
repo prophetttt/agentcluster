@@ -11,6 +11,8 @@ pub enum Failure {
     Forbidden,
     NotFound,
     Conflict,
+    IpPoolMissing,
+    IpPoolExhausted,
     StaleEpoch,
     IdempotencyKeyReused,
     PayloadTooLarge,
@@ -126,6 +128,18 @@ impl Problem {
             Failure::Forbidden => Self::forbidden("无权操作该租户或节点的资源"),
             Failure::NotFound => Self::not_found("目标资源不存在"),
             Failure::Conflict => Self::conflict("资源当前状态不允许此操作"),
+            Failure::IpPoolMissing => Self::new(
+                StatusCode::CONFLICT,
+                "ip_pool_missing",
+                "租户缺少 IPv4 地址",
+                "请在节点服务进程配置 AGENTCLUSTER_IP_POOL，或先为该租户分配独立的私网 IPv4 /32 地址",
+            ),
+            Failure::IpPoolExhausted => Self::new(
+                StatusCode::CONFLICT,
+                "ip_pool_exhausted",
+                "节点 IPv4 地址池已耗尽",
+                "请释放不再使用的租户地址，或扩展节点 AGENTCLUSTER_IP_POOL",
+            ),
             Failure::StaleEpoch => Self::new(
                 StatusCode::CONFLICT,
                 "stale_epoch",

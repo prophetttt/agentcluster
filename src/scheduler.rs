@@ -2373,7 +2373,15 @@ mod tests {
                 "runId":run,"ttlSeconds":300
             }))
             .unwrap();
-            let p = prepare_execution(db, &req, Some("10.247.0.16/30")).unwrap();
+            if version == 0 {
+                // A failed reservation must roll back both the Run and the Session.
+                assert_eq!(
+                    prepare_execution(db, &req, None).err(),
+                    Some(Failure::IpPoolMissing)
+                );
+                network::set(db, "ten_a", Some("10.247.0.17/32")).unwrap();
+            }
+            let p = prepare_execution(db, &req, None).unwrap();
             mark_instance_ready(db, &p.instance_id, "/nix/store/mock").unwrap();
             let lease = activate_execution(db, run, Some(run)).unwrap();
             assert_eq!(lease.session_version, Some(version));

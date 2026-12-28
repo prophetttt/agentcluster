@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Exercise a real Codex conversation across two different nspawn containers.
+# Exercise Codex against DeepSeek directly across two nspawn containers.
+set +x
 set -euo pipefail
+key="${DEEPSEEK_API_KEY:-}"
+unset DEEPSEEK_API_KEY
 cd "$(dirname "$0")/.."
 
 die() { echo "FAIL: $*" >&2; exit 1; }
-: "${CODEX_MODEL:?Set CODEX_MODEL to a model supported by the test Gateway}"
+model="${DEEPSEEK_MODEL:-deepseek-flash}"
 base="${AGENTCLUSTER_NODE_URL:-${AGENTCLUSTER_CONTROL_URL:-http://127.0.0.1:8080}}"
+[[ "$base" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/?$ ]] ||
+  die "Use a local node URL for the temporary DeepSeek credential"
 api="${base%/}/internal/v1"
 token="${AGENTCLUSTER_NODE_TOKEN:-${AGENTCLUSTER_ADMIN_TOKEN:-}}"
 auth=(-H "Accept: application/json")
@@ -25,6 +30,8 @@ tenant="ten_resume_$suffix"
 ws="ws_resume_$suffix"
 rev="rev_resume_$suffix"
 session="ses_$suffix"
+credential="cred_resume_$suffix"
+credential_pending=false
 run=""
 registered=false
 cleanup_success=""
@@ -32,12 +39,30 @@ cleanup_success=""
 request() {
   local method="$1" route="$2" body
   shift 2
-  if ! body="$(curl -sS --fail-with-body --connect-timeout 5 --max-time 900 \
+  if ! body="$(curl -q --noproxy '*' -sS --fail-with-body --connect-timeout 5 --max-time 900 \
       "${auth[@]}" -H 'Content-Type: application/json' -X "$method" "$api/$route" "$@")"; then
+    if [[ "$route" == llm-credentials/* ]]; then
+      echo "$method $route failed (credential response suppressed)" >&2
+      return 1
+    fi
     echo "$method $route failed: $body" >&2
+    if [[ "$route" == executions && -z "${AGENTCLUSTER_SMOKE_CIDR:-}" ]] &&
+       jq -e '.status == 409 and (.code == "conflict" or .code == "ip_pool_missing" or .code == "ip_pool_exhausted")' <<<"$body" >/dev/null 2>&1; then
+      echo "Check AGENTCLUSTER_IP_POOL in the node service (including sudo --preserve-env) and available addresses, or set AGENTCLUSTER_SMOKE_CIDR to an unused private /32 for this test." >&2
+    fi
     return 1
   fi
   printf '%s\n' "$body"
+}
+
+remove_credential() {
+  $credential_pending || return 0
+  local status
+  # The PUT may have succeeded even if the client lost its response.
+  status="$(curl -q --noproxy '*' -sS --max-time 10 "${auth[@]}" -X DELETE \
+    -o /dev/null -w '%{http_code}' "$api/llm-credentials/$credential")" || return 1
+  [[ "$status" == 204 || "$status" == 404 ]] || return 1
+  credential_pending=false
 }
 
 cleanup() {
@@ -50,13 +75,16 @@ cleanup() {
     fi
     for ((i=0; i<20; i++)); do
       request POST instances/retire -d "{\"tenantId\":\"$tenant\"}" >/dev/null 2>&1 || true
-      if request DELETE "workspaces/$ws" >/dev/null 2>&1; then
+      # The tenant address survives workspace deletion. Release only our test
+      # tenant's allocation, after the node confirms there are no live instances.
+      if remove_credential && request DELETE "tenants/$tenant/network" >/dev/null 2>&1 &&
+         request DELETE "workspaces/$ws" >/dev/null 2>&1; then
         if [[ -n "${cleanup_success:-}" ]]; then echo "$cleanup_success"; fi
         exit "$rc"
       fi
       sleep 1
     done
-    echo "Cleanup incomplete: tenant=$tenant workspace=$ws run=$run" >&2
+    echo "Cleanup incomplete: tenant=$tenant workspace=$ws run=$run credential=$credential pending=$credential_pending" >&2
     exit 1
   fi
   exit "$rc"
@@ -65,7 +93,13 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "[1/5] Preparing isolated tenant=$tenant workspace=$ws session=$session"
+if [[ -z "$key" ]]; then
+  [[ -t 0 ]] || die "Set DEEPSEEK_API_KEY or run interactively"
+  IFS= read -rs -p "DeepSeek API key (hidden): " key
+  echo
+fi
+[[ -n "$key" ]] || die "Missing DeepSeek API key"
+echo "[1/5] Preparing DeepSeek model=$model tenant=$tenant workspace=$ws session=$session"
 if [[ -n "${AGENTCLUSTER_BIN:-}" ]]; then
   package="$("$AGENTCLUSTER_BIN" pack agents/codex)"
 elif [[ -x ./result/bin/agentcluster ]]; then
@@ -74,7 +108,9 @@ else
   package="$(cargo run --quiet --locked -- pack agents/codex)"
 fi
 preview="$(request POST revisions/preview -d "$package")"
-settings="$(jq -ce '.settings | .instancePolicy.maxConcurrentTasks=1 | .instancePolicy.idleTimeoutSeconds=600' <<<"$preview")"
+settings="$(jq -ce --arg cred "$credential" --arg model "$model" '
+  .settings | .llm={mode:"runtime",credentialRef:$cred,model:$model}
+  | .instancePolicy.maxConcurrentTasks=1 | .instancePolicy.idleTimeoutSeconds=600' <<<"$preview")"
 jq -nc --argjson p "$package" '{package:$p}' | request PUT "revisions/$rev" -d @- >/dev/null
 request PUT "workspaces/$ws" -d "{\"tenantId\":\"$tenant\",\"epoch\":1}" >/dev/null
 registered=true
@@ -82,6 +118,14 @@ if [[ -n "${AGENTCLUSTER_SMOKE_CIDR:-}" ]]; then
   jq -nc --arg cidr "$AGENTCLUSTER_SMOKE_CIDR" '{cidr:$cidr}' |
     request PUT "tenants/$tenant/network" -d @- >/dev/null
 fi
+
+# Send the secret over stdin only. Both leases must resolve the same credential.
+credential_pending=true
+printf '%s' "$key" | jq -Rsc --arg t "$tenant" --arg model "$model" \
+  '{tenantId:$t,name:"DeepSeek session smoke",apiUrl:"https://api.deepseek.com",
+    apiKey:.,wireApi:"responses",defaultModel:$model}' |
+  request PUT "llm-credentials/$credential" --data-binary @- >/dev/null
+unset key
 
 # Assign run before POST so cleanup also handles a lost lease response.
 reserve() {
@@ -104,7 +148,7 @@ reserve() {
 
 turn() {
   local goal="$1" expected="$2" result i
-  jq -nc --arg model "$CODEX_MODEL" --arg goal "$goal" '{model:$model,goal:$goal}' |
+  jq -nc --arg model "$model" --arg goal "$goal" '{model:$model,goal:$goal}' |
     request POST "executions/$run/turn" -d @- >/dev/null
   for ((i=0; i<620; i++)); do
     result="$(request GET "executions/$run")"
@@ -117,7 +161,13 @@ turn() {
       run=""
       return
     fi
-    if (( i % 15 == 0 )); then echo "  Waiting for $run (${i}s)"; fi
+    if (( i % 15 == 0 )); then
+      jq -r '"  Waiting for \(.runId) state=\(.state) turn=\(.turnStatus) model=\(.turnModel) leaseRemaining=\((.deadline-now)|floor)s"' <<<"$result"
+    fi
+    if (( i == 15 )); then
+      echo "  Node logs: codex_turn run=$run"
+      echo "  Guest logs: sudo journalctl -M $name -u codex-agent@$run.service -n 60 -f"
+    fi
     sleep 1
   done
   die "Timed out waiting for $run"

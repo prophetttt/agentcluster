@@ -80,13 +80,13 @@ pub(crate) fn allocate(
     if let Some(cidr) = assigned(tx, tenant_id)? {
         return Ok(cidr);
     }
-    let pool = pool.ok_or(Failure::Conflict)?;
+    let pool = pool.ok_or(Failure::IpPoolMissing)?;
     let net = pool.parse::<Ipv4Net>().map_err(|_| Failure::Storage)?;
     if net.addr() != net.network() || !net.network().is_private() || !net.broadcast().is_private() {
         return Err(Failure::Storage);
     }
     let mut hosts = net.hosts();
-    let mut next = u32::from(hosts.next().ok_or(Failure::Conflict)?);
+    let mut next = u32::from(hosts.next().ok_or(Failure::IpPoolExhausted)?);
     let end = u32::from(hosts.next_back().unwrap_or(Ipv4Addr::from(next)));
     let mut stmt = tx.prepare(
         "SELECT network_address FROM local_tenant_networks
@@ -99,12 +99,12 @@ pub(crate) fn allocate(
         if used > next {
             break;
         }
-        next = used.checked_add(1).ok_or(Failure::Conflict)?;
+        next = used.checked_add(1).ok_or(Failure::IpPoolExhausted)?;
     }
     drop(rows);
     drop(stmt);
     if next > end {
-        return Err(Failure::Conflict);
+        return Err(Failure::IpPoolExhausted);
     }
     tx.execute(
         "UPDATE local_tenant_networks SET network_address = ?1, updated_at = unixepoch() WHERE tenant_id = ?2",
@@ -176,8 +176,17 @@ mod tests {
         );
         assert_eq!(
             allocate(&tx, "ten_d", Some("10.247.0.16/30")),
-            Err(Failure::Conflict)
+            Err(Failure::IpPoolExhausted)
         );
+        assert_eq!(allocate(&tx, "ten_d", None), Err(Failure::IpPoolMissing));
+        tx.commit().unwrap();
+
+        // A smoke tenant releases its address after retirement. The next test
+        // can explicitly pin it even on a node without an automatic pool.
+        set(&mut db, "ten_b", None).unwrap();
+        set(&mut db, "ten_d", Some("10.247.0.17/32")).unwrap();
+        let tx = db.transaction().unwrap();
+        assert_eq!(allocate(&tx, "ten_d", None).unwrap(), "10.247.0.17/32");
         tx.commit().unwrap();
 
         assert_eq!(set(&mut db, "ten_a", None).unwrap(), None);

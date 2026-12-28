@@ -73,6 +73,10 @@ impl AgentEngine for CodexEngine {
             } else {
                 "/workspace".to_owned()
             };
+            eprintln!(
+                "codex_turn run={} container={} stage=service_start mode={:?}",
+                request.run_id, request.container_name, request.llm_mode
+            );
             let root = {
                 let d = driver.clone();
                 let cname = request.container_name.clone();
@@ -115,6 +119,7 @@ impl AgentEngine for CodexEngine {
                 },
                 abort,
                 request.continuity.clone(),
+                &request.run_id,
             );
             tokio::pin!(work);
             let mut health = tokio::time::interval(Duration::from_millis(250));
@@ -385,20 +390,22 @@ pub async fn execute(
 }
 
 pub async fn execute_session(session: Session<'_>, abort: watch::Receiver<bool>) -> Result<String> {
-    persistent_session(session, abort, None).await
+    persistent_session(session, abort, None, "standalone").await
 }
 
 async fn persistent_session(
     session: Session<'_>,
     abort: watch::Receiver<bool>,
     continuity: Option<Arc<Continuity>>,
+    run: &str,
 ) -> Result<String> {
     if *abort.borrow() {
         return Err("Codex turn interrupted");
     }
     let deadline = Instant::now() + Duration::from_secs(30);
+    eprintln!("codex_turn run={run} stage=socket_connect");
     let ws = connect(session.root, session.path, deadline).await?;
-    run_session(ws, session, deadline, abort, continuity).await
+    run_session(ws, session, deadline, abort, continuity, run).await
 }
 
 async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
@@ -407,7 +414,9 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     deadline: Instant,
     mut abort: watch::Receiver<bool>,
     continuity: Option<Arc<Continuity>>,
+    run: &str,
 ) -> Result<String> {
+    eprintln!("codex_turn run={run} stage=initialize");
     timeout_at(deadline, async {
         request(
             &mut ws,
@@ -432,6 +441,7 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
             return Err("session requires exclusive instance");
         }
         if let Some(thread) = c.thread() {
+            eprintln!("codex_turn run={run} stage=checkpoint_restore");
             let saved = c.clone();
             tokio::task::spawn_blocking(move || saved.restore())
                 .await
@@ -443,6 +453,7 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
             options["ephemeral"] = json!(false);
         }
     }
+    eprintln!("codex_turn run={run} stage={method}");
     let result = timeout_at(deadline, request(&mut ws, 2, method, options))
         .await
         .map_err(|_| "Codex thread setup timeout")??;
@@ -459,6 +470,7 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         }
         return Err("Codex turn interrupted");
     }
+    eprintln!("codex_turn run={run} stage=turn/start");
     let started = request(
         &mut ws,
         3,
@@ -470,6 +482,14 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         .as_str()
         .ok_or("missing turn id")?
         .to_owned();
+    // These events come from app-server, not the upstream HTTP transport.
+    eprintln!("codex_turn run={run} stage=turn_accepted");
+    let accepted = Instant::now();
+    let mut last_event = accepted;
+    let mut first_text = false;
+    let period = Duration::from_secs(15);
+    let mut heartbeat = tokio::time::interval_at(accepted + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut output = String::new();
     loop {
         if *abort.borrow() {
@@ -489,13 +509,37 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 continue;
             }
+            _ = heartbeat.tick() => {
+                eprintln!("codex_turn run={run} stage=waiting elapsed_s={} last_event_s_ago={} received_text={first_text}",accepted.elapsed().as_secs(),last_event.elapsed().as_secs());
+                continue;
+            }
             res = read(&mut ws) => res?,
         };
         let params = &msg["params"];
         if params["threadId"] != thread {
             continue;
         }
+        if params["turnId"].as_str().is_some_and(|id| id != turn) {
+            continue;
+        }
+        last_event = Instant::now();
         match msg["method"].as_str() {
+            Some("error") => {
+                eprintln!(
+                    "codex_turn run={run} stage=app_server_error will_retry={:?} category={}",
+                    params["willRetry"].as_bool(),
+                    turn_failure(params)
+                );
+            }
+            Some("item/agentMessage/delta")
+                if !first_text && params["delta"].as_str().is_some_and(|d| !d.is_empty()) =>
+            {
+                first_text = true;
+                eprintln!(
+                    "codex_turn run={run} stage=first_text elapsed_ms={}",
+                    accepted.elapsed().as_millis()
+                );
+            }
             Some("item/completed")
                 if params["turnId"] == turn && params["item"]["type"] == "agentMessage" =>
             {
@@ -508,6 +552,11 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     return Err("Codex result exceeds 1 MiB");
                 }
+                first_text |= !text.is_empty();
+                eprintln!(
+                    "codex_turn run={run} stage=message_completed bytes={}",
+                    text.len()
+                );
                 output = text.to_owned();
             }
             Some("turn/completed") if params["turn"]["id"] == turn => {
@@ -519,9 +568,14 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
                 if session.shared {
                     cleanup_shared_thread(&mut ws, &thread, None).await;
                 }
+                eprintln!(
+                    "codex_turn run={run} stage=turn_completed result={}",
+                    err.unwrap_or("ok")
+                );
                 if err.is_none()
                     && let Some(c) = continuity
                 {
+                    eprintln!("codex_turn run={run} stage=checkpoint_capture");
                     let path = result["thread"]["path"]
                         .as_str()
                         .ok_or("missing Codex rollout path")?
@@ -529,6 +583,7 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
                     tokio::task::spawn_blocking(move || c.capture(&path, &thread, &turn))
                         .await
                         .map_err(|_| "session capture interrupted")??;
+                    eprintln!("codex_turn run={run} stage=checkpoint_captured");
                 }
                 return match err {
                     None => Ok(output),
@@ -702,6 +757,7 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             rx,
             None,
+            "test",
         )
         .await
         .unwrap();
@@ -804,6 +860,7 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             abort_rx,
             None,
+            "test",
         )
         .await;
         assert_eq!(res, Err("Codex turn interrupted"));
@@ -903,6 +960,7 @@ mod tests {
                     },
                     receiver,
                     Some(saved.clone()),
+                    "test",
                 ),
             )
             .await;
