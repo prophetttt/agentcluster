@@ -1,5 +1,6 @@
--- Node-local SQLite schema for a single NixOS runtime host.
--- Central Auth, Control Plane / Router, and LLM Gateway own their own remote databases.
+-- Stateless execution node SQLite schema.
+-- Stores ONLY ephemeral execution leases, public Nix revision hashes, tenant network/quota, and outbox.
+-- Never stores user files, S3 URLs, credentials, or personal profiles.
 
 CREATE TABLE node_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -10,23 +11,7 @@ CREATE TABLE node_meta (
 
 INSERT INTO node_meta(id, draining) VALUES (1, 0);
 
--- 1. Local workspaces pinned to this node with monotonic fencing epoch.
-CREATE TABLE local_workspaces (
-    workspace_id TEXT PRIMARY KEY NOT NULL,
-    tenant_id TEXT NOT NULL,
-    storage_key TEXT NOT NULL UNIQUE
-        CHECK (length(storage_key) = 32 AND storage_key NOT GLOB '*[^0-9a-f]*'),
-    epoch INTEGER NOT NULL CHECK (epoch >= 1),
-    disk_quota_bytes INTEGER CHECK (disk_quota_bytes IS NULL OR disk_quota_bytes > 0),
-    state TEXT NOT NULL DEFAULT 'active'
-        CHECK (state IN ('active', 'migrating', 'deleted')),
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-) STRICT;
-
-CREATE INDEX idx_local_workspaces_tenant ON local_workspaces(tenant_id, state);
-
--- 2. Node-local tenant bridge IPv4 (/32) and cgroup resource budget.
+-- 1. Node-local tenant bridge IPv4 (/32) and cgroup resource budget.
 CREATE TABLE local_tenant_networks (
     tenant_id TEXT PRIMARY KEY NOT NULL,
     network_address INTEGER UNIQUE
@@ -46,7 +31,7 @@ CREATE TABLE local_tenant_networks (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
--- 3. Immutable environment revision hashes. Source is supplied per request.
+-- 2. Immutable public Nix environment revision hashes. Never contains user config or secrets.
 CREATE TABLE revision_cache (
     revision_id TEXT PRIMARY KEY NOT NULL,
     package_hash TEXT NOT NULL,
@@ -55,12 +40,10 @@ CREATE TABLE revision_cache (
     last_used_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
--- 4. Container instances and their active cgroup resource ceilings.
+-- 3. Ephemeral container / microVM instances and active resource ceilings.
 CREATE TABLE instances (
     instance_id TEXT PRIMARY KEY NOT NULL,
     tenant_id TEXT NOT NULL REFERENCES local_tenant_networks(tenant_id),
-    workspace_id TEXT NOT NULL REFERENCES local_workspaces(workspace_id),
-    storage_key TEXT NOT NULL,
     pool_key TEXT NOT NULL,
     revision_id TEXT NOT NULL REFERENCES revision_cache(revision_id),
     container_name TEXT NOT NULL UNIQUE,
@@ -76,21 +59,17 @@ CREATE TABLE instances (
     retired_at INTEGER
 ) STRICT;
 
-CREATE INDEX idx_instances_pool ON instances(tenant_id, workspace_id, pool_key, state, retired_at);
+CREATE INDEX idx_instances_pool ON instances(tenant_id, pool_key, state, retired_at);
 CREATE INDEX idx_instances_tenant_state ON instances(tenant_id, state);
-CREATE INDEX idx_instances_workspace_state ON instances(workspace_id, state);
 
-
--- 5. A Run owns its instance for the entire lease.
+-- 4. A Run owns its ephemeral instance for the entire lease.
 CREATE TABLE executions (
     run_id TEXT PRIMARY KEY NOT NULL,
     instance_id TEXT NOT NULL UNIQUE REFERENCES instances(instance_id),
     tenant_id TEXT NOT NULL,
-    workspace_id TEXT NOT NULL,
-    workspace_epoch INTEGER NOT NULL CHECK (workspace_epoch >= 1),
     user_id TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('reserved','leased','ended')),
-    outcome TEXT CHECK (outcome IN ('succeeded','failed','cancelled','expired','interrupted','lost')),
+    state TEXT NOT NULL CHECK (state IN ('reserved', 'leased', 'ended')),
+    outcome TEXT CHECK (outcome IN ('succeeded', 'failed', 'cancelled', 'expired', 'interrupted', 'lost')),
     deadline INTEGER NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     started_at INTEGER,
@@ -105,8 +84,8 @@ CREATE INDEX idx_executions_expiry ON executions(deadline) WHERE ended_at IS NUL
 CREATE TRIGGER close_lost_executions AFTER UPDATE OF state ON instances
 WHEN NEW.state IN ('stopped', 'failed')
 BEGIN
-    UPDATE executions SET state='ended', outcome='lost', ended_at=unixepoch()
-    WHERE instance_id=NEW.instance_id AND ended_at IS NULL;
+    UPDATE executions SET state = 'ended', outcome = 'lost', ended_at = unixepoch()
+    WHERE instance_id = NEW.instance_id AND ended_at IS NULL;
 END;
 
 CREATE TABLE run_event_outbox (
@@ -116,8 +95,6 @@ CREATE TABLE run_event_outbox (
     node_id TEXT NOT NULL,
     run_id TEXT NOT NULL REFERENCES executions(run_id),
     tenant_id TEXT NOT NULL,
-    workspace_id TEXT NOT NULL,
-    workspace_epoch INTEGER NOT NULL CHECK (workspace_epoch >= 1),
     outcome TEXT NOT NULL CHECK (outcome IN (
         'succeeded', 'failed', 'cancelled', 'expired', 'interrupted', 'lost'
     )),
@@ -135,14 +112,13 @@ CREATE TABLE run_event_outbox (
 
 CREATE INDEX idx_run_event_outbox_due ON run_event_outbox(status, next_attempt_at, seq)
     WHERE status = 'pending';
-CREATE INDEX idx_run_event_outbox_workspace ON run_event_outbox(workspace_id, status);
 
 CREATE TRIGGER enqueue_run_ended_outbox AFTER UPDATE OF state ON executions
 WHEN OLD.state <> 'ended' AND NEW.state = 'ended'
 BEGIN
     INSERT OR IGNORE INTO run_event_outbox(
         event_id, event_type, node_id, run_id, tenant_id,
-        workspace_id, workspace_epoch, outcome, ended_at, payload_json
+        outcome, ended_at, payload_json
     )
     SELECT
         eid,
@@ -150,8 +126,6 @@ BEGIN
         nid,
         NEW.run_id,
         NEW.tenant_id,
-        NEW.workspace_id,
-        NEW.workspace_epoch,
         COALESCE(NEW.outcome, 'failed'),
         ts,
         json_object(
@@ -160,8 +134,6 @@ BEGIN
             'nodeId', nid,
             'runId', NEW.run_id,
             'tenantId', NEW.tenant_id,
-            'workspaceId', NEW.workspace_id,
-            'workspaceEpoch', NEW.workspace_epoch,
             'outcome', COALESCE(NEW.outcome, 'failed'),
             'endedAt', ts
         )

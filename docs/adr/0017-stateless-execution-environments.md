@@ -9,7 +9,7 @@
 | 组件 | 职责与持久数据 |
 | --- | --- |
 | Java 控制面 | 鉴权、绑定用户和 workspace、选择节点、批准环境版本、分配 Run、申请受限凭证授权、对账 |
-| 外部 Harness | 模型、Codex/AGY 会话与恢复、Skills、指令、所有 HTTP MCP、stdio MCP 客户端与工具策略。独立保管会话和模型授权 |
+| 控制面 Harness | Java Client 投递任务引用，Python PydanticAI Worker 执行全部 Workflow 和 Activity，通过私有接口回写结果。会话、指令、Skills、HTTP MCP 和工具策略归控制面，stdio 令牌仅交给可信传输进程 |
 | NixOS 节点 | Nix 构建、网络和资源限额、临时容器、进程 stdio、只读共享目录、发布产物、终态事件 |
 | 受信凭证服务 | 对接 Vault / 1Password / Secure Form，独立持有浏览器 profile、Cookie 和 CLI 登录态，执行获准动作 |
 
@@ -17,7 +17,7 @@
 
 ## 环境声明
 
-见 [media](../../environments/media/agent.nix) 和 [stdio 探针](../../tests/nix/environment/agent.nix)。用 `agentcluster pack environments/media` 生成 package。只收单个 `agent.nix`，版本为 2。允许 metadata、software、stdioMcp、network.dns。每个 stdio 工具有唯一名称、顶层 pkgs 包、包内可执行文件名和固定 args。保留名称 shell。节点解析静态子集，将解析结果交给固定 flake 构建，拒绝 engine、skills、llm、HTTP MCP、额外文件、挂载、环境变量及 secrets。Nix 将入口链接到 `/run/current-system/sw/bin/ac-mcp-<name>`。
+见 [media](../../environments/media/agent.nix) 和 [stdio 探针](../../tests/nix/environment/agent.nix)。用 `agentcluster pack environments/media` 生成 package。只收单个 `agent.nix`，版本为 2。允许 metadata、software、stdioMcp、network.dns。software 和 stdioMcp.package 均须来自[节点白名单](../../nix/allowed-packages.txt)。变更清单后同步重建 Rust 和 flake。每个 stdio 工具有唯一名称、顶层 pkgs 包、包内可执行文件名和固定 args。保留名称 shell。节点解析静态子集，将解析结果交给固定 flake 构建，拒绝 engine、skills、llm、HTTP MCP、额外文件、挂载、环境变量及 secrets。Nix 将入口链接到 `/run/current-system/sw/bin/ac-mcp-<name>`。
 
 节点仅保存包摘要和构建路径。环境声明中的参数可能进入 Nix store 和进程列表。只允许控制面提交已审核、无秘密的环境版本，包括注释与参数。静态校验不能识别任意字符串中藏着的秘密，也不限制通用 Shell 自行下载或运行程序。该接口不能直接开放给模型或公网。
 
@@ -54,6 +54,13 @@
 4. 只接受三个字节 `OK\n` 加 EOF，对外返回 204。其他回复拒绝且不透传。未配置或通信失败返回 503。10 秒超时或异常响应后动作可能已经执行，按 grantId 查询受信服务，禁止盲重试。当前仓库只实现节点端协议，未实现 Vault、1Password、Secure Form、受控浏览器或 CLI 代理。
 
 ## 部署与验证
+
+从已提交的发布版本导出节点源码。只把该目录交付给 NixOS，避免 `path:.` 连同控制面源码、角色和本地虚拟环境一起复制进 Nix store。后面的构建命令均在导出目录运行。
+
+```sh
+node_src="$(bash scripts/node-source.sh)"
+cd "$node_src"
+```
 
 节点只支持 `serve` 和同义入口 `control` 启动的环境服务，禁止免认证。切换前先 drain、等待任务结束、停止旧服务，再备份数据库及实例目录。不要让两台节点并行管理同一地址池。
 

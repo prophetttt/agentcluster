@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Agentcluster Environment Node API",
+    "title": "Agentcluster Stateless Execution Node API",
     "description": "NixOS container runtime and workspace node agent for Agentcluster",
     "contact": {
       "name": "prophetttt"
@@ -10,7 +10,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "paths": {
     "/healthz": {
@@ -132,7 +132,7 @@
         ],
         "responses": {
           "204": {
-            "description": "Cancel lease and schedule destruction"
+            "description": "Cancel lease and schedule destruction without uploading artifacts"
           }
         },
         "security": [
@@ -158,11 +158,38 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteEnvironmentInput"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
-          "204": {
-            "description": "Publish artifacts and close lease"
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompleteEnvironmentResult"
+                }
+              }
+            }
           },
           "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
             "description": "",
             "content": {
               "application/json": {
@@ -238,6 +265,168 @@
         ]
       }
     },
+    "/internal/v1/environments/{runId}/profiles": {
+      "get": {
+        "tags": [
+          "profiles"
+        ],
+        "operationId": "list_profiles",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MountedProfileListView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
+    "/internal/v1/environments/{runId}/profiles/{name}": {
+      "put": {
+        "tags": [
+          "profiles"
+        ],
+        "operationId": "mount_profile",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileMountInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MountedProfileView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "profiles"
+        ],
+        "operationId": "unmount_profile",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Profile unmounted and wiped from ephemeral memory"
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "node_bearer": []
+          }
+        ]
+      }
+    },
     "/internal/v1/environments/{runId}/stdio/{tool}": {
       "get": {
         "tags": [
@@ -264,7 +453,7 @@
         ],
         "responses": {
           "101": {
-            "description": "WebSocket: binary stdin, text eof. Output binary tagged 1=stdout or 2=stderr. Final text JSON exitCode."
+            "description": "WebSocket: binary stdin, text eof or JSON control frame. Output binary tagged 1=stdout or 2=stderr. Final text JSON exitCode."
           },
           "401": {
             "description": "",
@@ -764,189 +953,6 @@
           }
         ]
       }
-    },
-    "/internal/v1/workspaces": {
-      "get": {
-        "tags": [
-          "workspaces"
-        ],
-        "operationId": "list_workspaces",
-        "parameters": [
-          {
-            "name": "tenantId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          {
-            "name": "includeDeleted",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkspaceListView"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
-    },
-    "/internal/v1/workspaces/{workspaceId}": {
-      "get": {
-        "tags": [
-          "workspaces"
-        ],
-        "operationId": "get_workspace",
-        "parameters": [
-          {
-            "name": "workspaceId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkspaceView"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "put": {
-        "tags": [
-          "workspaces"
-        ],
-        "operationId": "upsert_workspace",
-        "parameters": [
-          {
-            "name": "workspaceId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpsertWorkspaceInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkspaceView"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "workspaces"
-        ],
-        "operationId": "delete_workspace",
-        "parameters": [
-          {
-            "name": "workspaceId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Workspace marked deleted and local directory purged"
-          },
-          "409": {
-            "description": "",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "node_bearer": []
-          }
-        ]
-      }
     }
   },
   "components": {
@@ -959,6 +965,64 @@
           "cli_operation"
         ]
       },
+      "ArtifactUploadTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "files",
+              "mode"
+            ],
+            "properties": {
+              "files": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PresignedUpload"
+                }
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "presigned_put"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "endpoint",
+              "mode"
+            ],
+            "properties": {
+              "endpoint": {
+                "type": "string"
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "http_put"
+                ]
+              },
+              "objectPrefix": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        ]
+      },
       "BTreeMap": {
         "type": "object",
         "additionalProperties": {
@@ -966,6 +1030,44 @@
         },
         "propertyNames": {
           "type": "string"
+        }
+      },
+      "CompleteEnvironmentInput": {
+        "type": "object",
+        "properties": {
+          "outputUpload": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ArtifactUploadTarget"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompleteEnvironmentResult": {
+        "type": "object",
+        "required": [
+          "runId",
+          "outcome",
+          "artifacts"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublishedArtifact"
+            }
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          }
         }
       },
       "CredentialAction": {
@@ -1002,15 +1104,35 @@
           "runId",
           "tenantId",
           "userId",
-          "workspaceId",
-          "workspaceEpoch",
           "revisionId",
           "package",
           "ttlSeconds"
         ],
         "properties": {
+          "inputs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InputArtifact"
+            }
+          },
+          "limits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Limits"
+              }
+            ]
+          },
           "package": {
             "$ref": "#/components/schemas/Package"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileMountInput"
+            }
           },
           "revisionId": {
             "type": "string"
@@ -1027,13 +1149,6 @@
           },
           "userId": {
             "type": "string"
-          },
-          "workspaceEpoch": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "workspaceId": {
-            "type": "string"
           }
         },
         "additionalProperties": false
@@ -1044,11 +1159,15 @@
           "runId",
           "instanceId",
           "containerName",
+          "driver",
           "expiresAt",
           "stdioToken",
           "workDir",
           "artifactDir",
-          "stdioMcp"
+          "inputDir",
+          "profileDir",
+          "stdioMcp",
+          "mountedProfiles"
         ],
         "properties": {
           "artifactDir": {
@@ -1057,11 +1176,26 @@
           "containerName": {
             "type": "string"
           },
+          "driver": {
+            "type": "string"
+          },
           "expiresAt": {
             "type": "integer",
             "format": "int64"
           },
+          "inputDir": {
+            "type": "string"
+          },
           "instanceId": {
+            "type": "string"
+          },
+          "mountedProfiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MountedProfileView"
+            }
+          },
+          "profileDir": {
             "type": "string"
           },
           "runId": {
@@ -1118,6 +1252,59 @@
             "type": "string"
           }
         }
+      },
+      "InputArtifact": {
+        "type": "object",
+        "required": [
+          "artifactId",
+          "version",
+          "mountName",
+          "sha256",
+          "downloadUrl"
+        ],
+        "properties": {
+          "artifactId": {
+            "type": "string"
+          },
+          "downloadUrl": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "mediaType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mountName": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "InstanceAllocationView": {
         "type": "object",
@@ -1184,6 +1371,44 @@
           }
         },
         "additionalProperties": false
+      },
+      "MountedProfileListView": {
+        "type": "object",
+        "required": [
+          "profiles"
+        ],
+        "properties": {
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MountedProfileView"
+            }
+          }
+        }
+      },
+      "MountedProfileView": {
+        "type": "object",
+        "required": [
+          "name",
+          "mountPath",
+          "readOnly",
+          "mountedAt"
+        ],
+        "properties": {
+          "mountPath": {
+            "type": "string"
+          },
+          "mountedAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "readOnly": {
+            "type": "boolean"
+          }
+        }
       },
       "NodeStats": {
         "type": "object",
@@ -1321,6 +1546,35 @@
         },
         "additionalProperties": false
       },
+      "PresignedUpload": {
+        "type": "object",
+        "required": [
+          "fileName",
+          "objectKey",
+          "uploadUrl"
+        ],
+        "properties": {
+          "fileName": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "objectKey": {
+            "type": "string"
+          },
+          "uploadUrl": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "Problem": {
         "type": "object",
         "required": [
@@ -1354,26 +1608,121 @@
           }
         }
       },
+      "ProfileMountInput": {
+        "type": "object",
+        "required": [
+          "name",
+          "source"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "readOnly": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ProfileSource"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProfileSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "url",
+              "mode"
+            ],
+            "properties": {
+              "fileName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "http_get"
+                ]
+              },
+              "sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "files",
+              "mode"
+            ],
+            "properties": {
+              "files": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "inline_files"
+                ]
+              }
+            }
+          }
+        ]
+      },
       "PublishedArtifact": {
         "type": "object",
         "required": [
           "originalName",
-          "path",
-          "sizeBytes"
+          "objectKey",
+          "sha256",
+          "mediaType",
+          "sizeBytes",
+          "producerRunId"
         ],
         "properties": {
-          "originalName": {
-            "type": "string",
-            "description": "Original producer filename, for display only."
+          "mediaType": {
+            "type": "string"
           },
-          "path": {
-            "type": "string",
-            "description": "Read-only absolute path inside containers sharing this workspace."
+          "objectKey": {
+            "type": "string"
+          },
+          "originalName": {
+            "type": "string"
+          },
+          "producerRunId": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
           },
           "sizeBytes": {
             "type": "integer",
             "format": "int64",
-            "description": "File length at publication.",
             "minimum": 0
           }
         }
@@ -1505,108 +1854,13 @@
             "format": "int64"
           }
         }
-      },
-      "UpsertWorkspaceInput": {
-        "type": "object",
-        "required": [
-          "tenantId",
-          "epoch"
-        ],
-        "properties": {
-          "diskQuotaBytes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "epoch": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "state": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "storageKey": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "tenantId": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "WorkspaceListView": {
-        "type": "object",
-        "required": [
-          "workspaces"
-        ],
-        "properties": {
-          "workspaces": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/WorkspaceView"
-            }
-          }
-        }
-      },
-      "WorkspaceView": {
-        "type": "object",
-        "required": [
-          "workspaceId",
-          "tenantId",
-          "storageKey",
-          "epoch",
-          "state",
-          "createdAt",
-          "updatedAt"
-        ],
-        "properties": {
-          "createdAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "diskQuotaBytes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "epoch": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "state": {
-            "type": "string"
-          },
-          "storageKey": {
-            "type": "string"
-          },
-          "tenantId": {
-            "type": "string"
-          },
-          "updatedAt": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "workspaceId": {
-            "type": "string"
-          }
-        }
       }
     },
     "securitySchemes": {
       "node_bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Shared control-plane to node-agent bearer token"
+        "description": "Shared service-to-node bearer token"
       },
       "stdio_bearer": {
         "type": "http",

@@ -28,6 +28,7 @@ jobs:
         run: |
           cargo test --locked --test node_runtime_api environment_websocket -- --ignored
           cargo test --locked --lib broker_never_forwards -- --ignored
+          cargo test --locked --lib loopback_http_put_and_get -- --ignored
 
   nix:
     name: Nix Flake Check
@@ -37,4 +38,6 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Run flake checks
-        run: nix flake check --print-build-logs path:.
+        run: |
+          cd "$(bash scripts/node-source.sh)"
+          nix flake check --print-build-logs path:.

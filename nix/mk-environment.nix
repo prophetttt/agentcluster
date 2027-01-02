@@ -3,6 +3,8 @@
 definition:
 let
   inherit (pkgs) lib;
+  allowed = lib.splitString "\n" (lib.removeSuffix "\n" (builtins.readFile ./allowed-packages.txt));
+  approved = pkg: lib.isDerivation pkg && lib.any (name: pkgs.${name}.outPath == pkg.outPath) allowed;
   software = definition.software or [ ];
   tools = definition.stdioMcp or [ ];
   names = map (tool: tool.name) tools;
@@ -10,7 +12,7 @@ let
   validTool = tool:
     lib.subtractLists [ "name" "package" "executable" "args" ] (builtins.attrNames tool) == [ ]
     && id tool.name && tool.name != "shell" && id tool.executable
-    && lib.isDerivation tool.package && lib.all builtins.isString (tool.args or [ ]);
+    && approved tool.package && lib.all builtins.isString (tool.args or [ ]);
   manifest = pkgs.writeTextDir "share/agentcluster/manifest.json" (builtins.toJSON {
     inherit (definition) schemaVersion metadata;
     inherit nixpkgsRev;
@@ -29,9 +31,10 @@ let
 in
 assert definition.schemaVersion == 2;
 assert lib.subtractLists [ "schemaVersion" "metadata" "software" "stdioMcp" "network" ] (builtins.attrNames definition) == [ ];
+assert lib.subtractLists [ "name" "version" "displayName" "description" "author" ] (builtins.attrNames definition.metadata) == [ ];
 assert lib.subtractLists [ "dns" ] (builtins.attrNames (definition.network or { })) == [ ];
 assert lib.all validTool tools && lib.unique names == names;
-assert lib.all lib.isDerivation software;
+assert lib.all approved software;
 pkgs.symlinkJoin {
   name = "environment-${definition.metadata.name}-${definition.metadata.version}";
   paths = [ manifest binaries ] ++ software;

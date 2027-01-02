@@ -1,5 +1,7 @@
 # Agentcluster 项目设计
 
+> 历史设计。文中的节点模型、会话、引擎及凭证注入方式已停用。当前边界见 [ADR 0017](adr/0017-stateless-execution-environments.md) 和 Java / PydanticAI 控制面。
+
 本文描述目标架构。部署与调度遵循 [ADR 0007](adr/0007-user-networks-and-scale-out.md)，实现进度和验收步骤见[执行路线图](agent-runtime-roadmap.md)。另见[术语](../GLOSSARY.md)、[设计访谈](design-interview.md)和[共享资源生命周期](agent-cluster-shared-resource-design.md)。
 
 ## 产品与首版范围

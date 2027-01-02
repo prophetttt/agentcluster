@@ -11,8 +11,7 @@ additional terms or conditions (see Section 5 of `LICENSE`).
 
 ## Development Checks
 
-On x86_64 or ARM64 NixOS with flakes enabled, run the suite from the repository root.
-Add new source files and migrations to Git first so the flake can see them.
+From the checkout, run `bash scripts/node-source.sh`. Run the Nix suite from the exported directory on x86_64 or ARM64 NixOS with flakes enabled. Keep the control plane out of the node flake. Java and Python integration tests live in the independent agentcluster-control repository.
 
 ```sh
 nix develop .#tests -c bash tests/nixos.sh

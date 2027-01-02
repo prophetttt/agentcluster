@@ -1,5 +1,4 @@
-mod stdio_client;
-use agentcluster::{artifact_publish, blueprint, node_api, ownership};
+use agentcluster::implementation::{self, blueprint, http, ownership, stdio_client};
 use std::{env, error::Error, path::Path};
 
 #[tokio::main]
@@ -7,7 +6,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let command = args
         .next()
-        .ok_or("usage: agentcluster serve|control|pack|openapi|publish|stdio [options]")?;
+        .ok_or("usage: agentcluster serve|control|pack|openapi|stdio [options]")?;
 
     if command == "stdio" {
         let (Some(run), Some(tool), None) = (args.next(), args.next(), args.next()) else {
@@ -16,29 +15,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         std::process::exit(stdio_client::run(&run, &tool).await?);
     }
 
-    if command == "publish" {
-        const USAGE: &str = "usage: agentcluster publish DIRECTORY CONTAINER_ID EXTENSION < input";
-        let directory = args.next().ok_or(USAGE)?;
-        let container_id = args.next().ok_or(USAGE)?;
-        let extension = args.next().ok_or(USAGE)?;
-        if args.next().is_some() {
-            return Err(USAGE.into());
-        }
-        let path = artifact_publish::publish_readonly(
-            Path::new(&directory),
-            &container_id,
-            &extension,
-            std::io::stdin().lock(),
-        )?;
-        println!("{}", path.display());
-        return Ok(());
-    }
-
     if command == "openapi" {
         if args.next().is_some() {
             return Err("usage: agentcluster openapi".into());
         }
-        println!("{}", node_api::openapi_json());
+        println!("{}", http::openapi_json());
         return Ok(());
     }
 
@@ -51,9 +32,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if !matches!(command.as_str(), "serve" | "control") {
-        return Err(
-            "usage: agentcluster serve|control|pack|openapi|publish|stdio [options]".into(),
-        );
+        return Err("usage: agentcluster serve|control|pack|openapi|stdio [options]".into());
     }
 
     let mut host = "127.0.0.1".to_owned();
@@ -87,7 +66,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let db_path = ownership::database_path();
     let _owner = ownership::acquire(Path::new(&db_path), ownership::Service::Node)?;
-    let app = node_api::router_with_options(Path::new(&db_path), token)?;
+    let app = implementation::router_with_options(Path::new(&db_path), token)?;
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("agentcluster node listening on {}", listener.local_addr()?);

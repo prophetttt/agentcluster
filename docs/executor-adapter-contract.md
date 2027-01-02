@@ -1,5 +1,7 @@
 # 专业 Agent 执行适配契约
 
+> 历史设计。文中的节点模型、会话、引擎及凭证注入方式已停用。当前边界见 [ADR 0017](adr/0017-stateless-execution-environments.md) 和 Java / PydanticAI 控制面。
+
 工单 04 先定义 `ExecutionAdapter` 的提交任务、按游标读取事件、读取结果、停止和恢复接口。每次执行使用独立 `run_id`。能力声明明确报告会话恢复、MCP 调用和动态模型绑定是否受支持。
 
 目前仓库中没有使用者定制的 Codex fork 可执行文件或协议。`MemoryExecutor` 是受控替身，可以模拟工具请求与返回、结果提交和停止，并始终声明不支持真实 MCP、会话恢复和模型热切换。模拟事件不证明外部工具真的执行过。

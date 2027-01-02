@@ -1,6 +1,6 @@
 # 0016 持久化 Agent Session、双向通信与容器回收后恢复
 
-**历史记录**　下文保留原实机验收结果。节点侧会话保存与恢复已由 [ADR 0017](0017-stateless-execution-environments.md) 取代。当前 Session 归外部 Harness 管理，双向通信见 [Java 控制面交接](../java-control-plane-readme.md#agent-session-开发交接)。
+**历史记录**　下文保留原实机验收结果。节点侧会话保存与恢复已由 [ADR 0017](0017-stateless-execution-environments.md) 取代。当前 Session 归外部 Harness 管理，双向通信见 外部 agentcluster-control 的 docs/design.md。
 
 ## 1. 身份与生命周期
 
@@ -157,7 +157,7 @@ P0 在安全边界暂停。Scheduler 在 goal 中约定返回以下结构，Agen
 
 **节点执行顺序**
 
-1. [创建执行](../java-control-plane-readme.md#codex-原生恢复) 时，在 SQLite 写事务内绑定 sessionId、用户、工作区代次、角色与配置。唯一索引阻止同会话并发写入。版本 0 表示无成功检查点。Java 管理跨节点互斥，原生历史不跨机同步。
+1. 创建执行 时，在 SQLite 写事务内绑定 sessionId、用户、工作区代次、角色与配置。唯一索引阻止同会话并发写入。版本 0 表示无成功检查点。Java 管理跨节点互斥，原生历史不跨机同步。
 2. 独占实例启动新的 app-server，照常注入本次凭证。首次使用 `thread/start` 且 `ephemeral=false`。后续由节点解密历史，通过 `systemd-run --machine=… --uid=agent --pipe` 在 guest 中写入当前 CODEX_HOME。先 initialize，再导入，随后 `thread/resume`，核对 thread.id、最后的 turn.id 和完成状态后才允许 `turn/start`。每个 Run 只执行一轮。
 3. Rust 在 `turn/completed` 后、停服务前读取该线程的 rollout，限制为 16 MiB。检查路径、旧历史前缀、线程及本轮完成标记。仅保留选定元数据、回合边界、用户和助手消息，省略工具调用、工具输出、推理记录和环境配置。文本本身可能含敏感信息，禁止在提示词或回答中传递凭证。仅使用可信角色。节点已有的 executions 输入与输出仍按原方式保存，快照加密不覆盖整库。
 4. 使用 AES-256-GCM 和随机 nonce 加密，认证数据绑定 sessionId 与下一版本。清理服务、发布产物后，按输入版本条件更新检查点，与 Run 成功终态同事务提交。仅保留最新成功版本。取消或失败不会推进。无法恢复时禁止自动切换空线程。先对账已发生的外部操作，再决定是否按 P0 另建会话。

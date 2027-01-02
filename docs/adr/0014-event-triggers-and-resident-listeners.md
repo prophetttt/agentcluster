@@ -10,11 +10,11 @@
 | --- | --- | --- |
 | Trigger Service（Java + Apache Camel） | 订阅配置、来源凭证引用、验签、连接、游标、过滤、去重、防抖和事件发件箱 | 每次有效触发生成稳定的 eventId，投递给 Scheduler |
 | Scheduler 服务（Java 控制面） | 授权、绑定版本、工作区归属、节点选择、预算、Run 映射和回调收件箱 | 校验并持久化请求，通过 Temporal Client 启动或通知 Workflow。派发 Activity 调用节点 HTTP API |
-| Temporal Worker（Java 编排组） | ProjectWorkflow 的计划版本、依赖、等待、超时和业务尝试 | 应用已校验的计划，决定何时执行步骤。通过 Activity 调用调度、模型和外部服务，更新用户可查询的进度 |
+| Temporal Worker（Python PydanticAI） | ProjectWorkflow 的计划版本、依赖、等待、超时和业务尝试 | 应用已校验的计划，决定何时执行步骤。通过 Activity 调用调度、模型和外部服务，更新用户可查询的进度 |
 | NixOS Runtime（Rust 节点） | 节点 SQLite、容器与 systemd 服务、资源配额、工作区挂载、产物发布、本地发件箱 | 执行分配到本节点的工作，向 Scheduler 投递 Run 终态 |
 | Scheduler AI | 工作流规划、需要语义判断的审核和重新规划 | 由 Scheduler 服务按需调用，返回结构化计划。服务校验权限、预算和依赖后再派发 |
 
-NixOS 节点只需本地 SQLite、容器管理和 HTTPS 客户端。Temporal SDK、命名空间、Task Queue 名称、Worker 和 Temporal 访问凭证统一归 Java 控制面组管理。首版可把 Java Worker 与 Scheduler 打包在一起。PostgreSQL 保存业务记录和查询视图，Workflow 保存计划执行进度。依赖推进只有 Workflow 一个入口。
+NixOS 节点只需本地 SQLite、容器管理和 HTTPS 客户端。控制面统一管理 Temporal 命名空间、队列和访问凭证。Java Scheduler 使用 Temporal Client，独立部署的 Python PydanticAI Worker 执行 Workflow 和 Activity。PostgreSQL 保存业务记录和查询视图，Workflow 保存计划执行进度。依赖推进只有 Workflow 一个入口。
 
 ```mermaid
 flowchart LR
@@ -26,7 +26,7 @@ flowchart LR
   S -->|创建 Run / 下发 Turn| R[NixOS Runtime]
   R -->|Run 终态| S
   S -->|Start / Signal| TS[Temporal Service]
-  TS -->|通过 Task Queue 调度| W[Java Worker]
+  TS -->|通过 Task Queue 调度| W[Python PydanticAI Worker]
   W -->|派发 Activity| S
   W <-->|规划或审核 Activity| AI[Scheduler AI]
 ```
@@ -151,7 +151,7 @@ Java 独立核算订阅、连接、轮询和事件预算。全局设连接、内
 
 ### 6.1 现阶段可直接联调
 
-使用 [节点 OpenAPI](../api/openapi.json) 和 [Java 控制面接入说明](../java-control-plane-readme.md)。下例假设节点已登记 ws_sales 的 epoch 7 和 rev_reply。Scheduler 先持久化 taskId、尝试序号、runId、nodeId、Workspace 和 epoch。
+使用 [节点 OpenAPI](../api/openapi.json) 和 外部 agentcluster-control 的接入说明。下例假设节点已登记 ws_sales 的 epoch 7 和 rev_reply。Scheduler 先持久化 taskId、尝试序号、runId、nodeId、Workspace 和 epoch。
 
 ```http
 POST /internal/v1/executions
@@ -191,7 +191,7 @@ Content-Type: application/json
 
 ### 6.3 Java 控制面如何交给 Temporal
 
-**接口边界**　Runtime 的 HTTPS 请求在 Java 收件接口结束。Java 使用 [Temporal Client 消息接口](https://docs.temporal.io/develop/java/message-passing) 定位 Workflow，Temporal Service 记录事件并调度 [Workflow Task](https://docs.temporal.io/tasks)，Java Worker 轮询 Task Queue 执行。节点无需知道 Workflow ID 或队列名。
+**接口边界**　Runtime 的 HTTPS 请求在 Java 收件接口结束。Java 使用 [Temporal Client 消息接口](https://docs.temporal.io/develop/java/message-passing) 定位 Workflow，Temporal Service 记录事件并调度 [Workflow Task](https://docs.temporal.io/tasks)，Python PydanticAI Worker 轮询 Task Queue 执行。节点无需知道 Workflow ID 或队列名。
 
 | 输入 | 接收方的动作 | Temporal 调用 |
 | --- | --- | --- |
@@ -235,7 +235,7 @@ Content-Type: application/json
 
 | 阶段 | Trigger 组 | Scheduler 组 | NixOS Runtime 组 |
 | --- | --- | --- | --- |
-| 第一轮 | Webhook、Cron 和投递，使用第 4.2 节样例模拟上报 | 绑定、inbox、Temporal Client、Java Worker、固定计划、节点派发与轮询转 Signal | 提供测试节点、Workspace 和角色包，验证清单可读 |
+| 第一轮 | Webhook、Cron 和投递，使用第 4.2 节样例模拟上报 | 绑定、inbox、Temporal Client、Python PydanticAI Worker、固定计划、节点派发与轮询转 Signal | 提供测试节点、Workspace 和角色包，验证清单可读 |
 | 第二轮 | poll 游标、防抖、失败重投 | run-events 收件、依赖推进、低频对账 | SQLite outbox、投递与重启恢复 |
 | 第三轮 | Camel 长连接、配额、断线恢复和多副本交接 | 版本核对、限流与回放对账 | 验证无事件时节点零实例、配额不变 |
 

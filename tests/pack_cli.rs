@@ -140,7 +140,9 @@ fn openapi_exposes_only_environment_and_node_management() {
     let doc: Value = serde_json::from_slice(&result.stdout).unwrap();
     let paths = doc["paths"].as_object().unwrap();
     assert!(paths.contains_key("/internal/v1/environments"));
+    assert!(paths.contains_key("/internal/v1/environments/{runId}/profiles/{name}"));
     for name in [
+        "/workspaces",
         "/executions",
         "/llm-credentials",
         "/jwks.json",
@@ -151,7 +153,10 @@ fn openapi_exposes_only_environment_and_node_management() {
     }
     let schemas = doc["components"]["schemas"].as_object().unwrap();
     assert!(schemas.contains_key("EnvironmentInput"));
+    assert!(schemas.contains_key("ArtifactUploadTarget"));
+    assert!(schemas.contains_key("ProfileMountInput"));
     assert!(!schemas.contains_key("TurnInput"));
+    assert!(!schemas.contains_key("WorkspaceView"));
     for cmd in ["serve", "control", "openapi"] {
         let output = Command::new(env!("CARGO_BIN_EXE_agentcluster"))
             .args([cmd, "--unsupported"])

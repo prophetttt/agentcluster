@@ -1,5 +1,7 @@
 # 多用户网络、实例调度与任务执行路线图
 
+> 历史设计。文中的节点模型、会话、引擎及凭证注入方式已停用。当前边界见 [ADR 0017](adr/0017-stateless-execution-environments.md) 和 Java / PydanticAI 控制面。
+
 目标见 [ADR 0007](adr/0007-user-networks-and-scale-out.md)。0011 已实现部分单机能力，未勾选条目仍有待实施或验收内容。表名、接口名和参数示例是实现建议。
 
 ## 当前调用链

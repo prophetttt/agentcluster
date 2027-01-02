@@ -1,0 +1,7 @@
+coreutils
+curl
+ffmpeg
+jq
+python3
+wget
+yt-dlp
